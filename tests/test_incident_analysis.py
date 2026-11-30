@@ -35,6 +35,85 @@ def test_queue_modulates_only_supported_techniques_and_full_equals_compact():
                for stage in busy["kill_chain"] if stage["status"] == "hypothesis")
 
 
+@pytest.mark.parametrize("reverse_rows", [False, True])
+def test_overlapping_readings_with_the_same_fields_survive_two_releases_and_resets(reverse_rows):
+    from src.gnet9.koopman import KoopmanOnlineAnalyzer
+    from src.gnet9.runtime_metrics import EDGE_METRICS, VERTEX_METRICS
+
+    state = {"metric_names": ["OBS.legitimate_loss_ratio"], "vector": [0.]}
+    local = {"node_ids": ["C1", "C2"], "vertex_metric_names": list(VERTEX_METRICS),
+             "vertex_vectors": [[1.] * len(VERTEX_METRICS)] * 2, "edge_ids": [("C1", "C2")],
+             "edge_metric_names": list(EDGE_METRICS), "edge_vectors": [[1.] * len(EDGE_METRICS)]}
+    analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, state, runtime_state=local, step_seconds=2)
+    syn = {"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .9, "dhcp_service_pressure_ratio": .01}}
+    dhcp = {"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .01, "dhcp_service_pressure_ratio": .9}}
+    scan = {"sensor_node_id": "C2", "signals": {"distinct_probed_services_count": 12}}
+
+    def observe(step, readings):
+        report = analyzer.analyze_step(
+            MODEL, state, step_index=step, time_seconds=2 * step, runtime_state=local,
+            attack_state={"signature_observations": readings[::-1] if reverse_rows else readings},
+        )
+        incident = report["incident_forecast"]
+        reset = report["kalman_filter"]["local_observation"]["window"]["global_reset_reasons"]
+        assert reset == (["post_incident_forecast"] if incident["status"] == "issued" else [])
+        return incident
+
+    assert observe(0, [])["status"] == "monitoring"
+    assert observe(1, [syn])["status"] == "pending"
+    first = observe(2, [syn, dhcp, scan])
+    assert first["detected_step"] == 1 and first["issued_step"] == 2
+    assert first["pending_target_ids"] == ["C1", "C2"]
+    previous, = first["interpretation"]["classifications"]
+    assert (previous["target_id"], previous["step_index"], previous["technique_id"]) == ("C1", 1, "T1499.001")
+
+    second = observe(3, [scan, dhcp, syn])
+    assert second["detected_step"] == 2 and second["issued_step"] == 3 and second["pending_target_ids"] == []
+    classes = second["interpretation"]["classifications"]
+    assert [(row["target_id"], row["step_index"], row["kind"]) for row in classes] == [
+        ("C1", 2, "syn_flood"), ("C1", 2, "dhcp_flood"), ("C2", 3, "network_discovery"),
+    ]
+    assert all("previous_signals" not in row for row in classes if row["target_id"] == "C1")
+    assert observe(4, [dhcp])["status"] == "active"
+
+
+def test_duplicate_sensor_delivery_updates_the_existing_observation_without_an_extra_release():
+    from src.gnet9.incident_forecast import IncidentMonitor, measured_signatures
+
+    monitor = IncidentMonitor()
+
+    def observe(step, counts):
+        readings = [{"sensor_node_id": "C1", "signals": {"distinct_probed_services_count": count},
+                     "attack_id": index, "kind": "user_execution"} for index, count in enumerate(counts)]
+        return monitor.observe(step=step, time=step * 2, signatures=measured_signatures({"signature_observations": readings}),
+                               geometric_targets=[], local=None, runtime_state={}, model=MODEL)
+
+    observe(1, [4])
+    report, due = observe(2, [12, 12])
+    assert report["pending_target_ids"] == []
+    refreshed, = due["evidence"]
+    assert refreshed["step_index"] == 2 and refreshed["signals"] == {"distinct_probed_services_count": 12.}
+    assert refreshed["previous_signals"] == {"distinct_probed_services_count": 4.}
+    assert "attack_id" not in refreshed and "kind" not in refreshed
+    assert observe(3, [7])[0]["status"] == "active"
+
+
+@pytest.mark.parametrize(("probes", "control", "kind", "technique"), [
+    (12, .36, "unknown_degradation_or_attack", None),
+    (12, .72, "unknown_degradation_or_attack", None),
+    (12, .20, "network_discovery", "T1046"),
+    (8, .36, "power_attack", "T0831"),
+])
+def test_independent_power_evidence_survives_the_sensor_signature_ranking(probes, control, kind, technique):
+    readings = [{"sensor_node_id": "C1", "signals": {"distinct_probed_services_count": probes,
+                                                     "power_control_anomaly_ratio": control}}]
+    row, = sample(readings, .5)["classifications"]
+    assert set(row["mitre_technique_candidates"]) == {"T0831", "T1046"}
+    assert (row["kind"], row["technique_id"]) == (kind, technique)
+    if technique is None:
+        assert row["technique_probabilities"]["T1046"] == row["technique_probabilities"]["T0831"]
+
+
 def test_same_node_observations_stay_separate_and_labels_cannot_name_technique():
     raw = [{"sensor_node_id": "C1", "signals": {"user_launched_process_count": 2}},
            {"sensor_node_id": "C1", "signals": {"endpoint_cpu_rise_ratio": 0.80},

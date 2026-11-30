@@ -10,6 +10,66 @@ from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
 
+@pytest.mark.parametrize("period", [1, 2, 5, 10])
+def test_free_recovery_after_twenty_seconds_is_independent_of_sample_period(period):
+    model = GNetBaselineBuilder().build()
+    initial = {"metric_names": ["OBS.legitimate_loss_ratio"], "vector": [0.]}
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, initial, step_seconds=period)
+    event = {"signature_observations": [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .8}}]}
+    for i in range(3):
+        result = analyzer.analyze_step(model, {**initial, "vector": [0.4 if i else 0.]},
+                                       attack_state=event if i else {}, step_index=i, time_seconds=i*period)
+    last = result["incident_forecast"]["horizons"][-1]
+    assert last["horizon_seconds"] == 20
+    # Десять интервалов по 2 с оставляют 0,85^10 от исходного отклонения.
+    assert last["unforced_metrics"]["OBS.legitimate_loss_ratio"] == pytest.approx(.4 * .85**10)
+
+
+def test_target_forecast_preserves_measured_level_and_handles_missing_telemetry():
+    model = GNetBaselineBuilder().build()
+    metric = "OBS.maximum_target_utilization_percent"
+    initial = {"metric_names": [metric], "vector": [0.]}
+    unrelated = {"target_id": "C2", "estimated_resource_utilization_percent": 99.}
+    measured = {"target_id": "C1", "estimated_resource_utilization_percent": 75.}
+    for fields, has_target in (({"target_observations": [measured, unrelated]}, True),
+                               ({"target_observations": [unrelated]}, False),
+                               ({"target_observations": [measured, None]}, False),
+                               ({"target_observations": None}, False),
+                               ({"target_observations": []}, False), ({}, False)):
+        analyzer = KoopmanOnlineAnalyzer.from_t0(model, initial, step_seconds=5)
+        signal = {"signature_observations": [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .8}}]}
+        analyzer.analyze_step(model, {**initial, "vector": [10.]}, attack_state=signal, step_index=1, time_seconds=5)
+        result = analyzer.analyze_step(model, {**initial, "vector": [99.]},
+                                       attack_state={**signal, **fields}, step_index=2, time_seconds=10)
+        incident = result["incident_forecast"]
+        assert incident["target_utilization_ids"] == (["C1"] if has_target else [])
+        for point in incident["horizons"]:
+            if has_target:
+                assert point["metrics"][metric] == 75.
+                assert point["unforced_metrics"][metric] < 75.
+            else:
+                assert metric not in point["metrics"] and metric not in point["unforced_metrics"]
+
+
+def test_concurrent_loads_decay_per_node_before_taking_the_group_maximum():
+    model = GNetBaselineBuilder().build()
+    metric = "OBS.maximum_target_utilization_percent"
+    state = {"metric_names": [metric], "vector": [0.]}
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=2)
+    sensor = {"signature_observations": [{"sensor_node_id": node, "signals": {"syn_backlog_growth_ratio": .8}}
+                                        for node in ("C1", "C2")]}
+    analyzer.analyze_step(model, state, attack_state=sensor, step_index=1, time_seconds=2)
+    loads = [{"target_id": n, "estimated_resource_utilization_percent": value}
+             for n, value in [("C1", 0.), ("C2", 70.), ("C1", 100.)]]
+    result = analyzer.analyze_step(model, {**state, "vector": [100.]},
+                                   attack_state={**sensor, "target_observations": loads}, step_index=2, time_seconds=4)
+    incident = result["incident_forecast"]
+    assert incident["target_load_ranges_percent"] == {"C1": [0., 100.], "C2": [70., 70.]}
+    assert incident["target_load_assumption"] == "decaying_excess_above_concurrent_minimum"
+    assert incident["horizons"][0]["metrics"][metric] == pytest.approx(85.)
+    assert incident["horizons"][-1]["metrics"][metric] == pytest.approx(70.)
+
+
 def test_observation_then_single_forecast_then_reset_with_new_episode():
     model = GNetBaselineBuilder().build()
     metric = "OBS.legitimate_loss_ratio"
@@ -35,15 +95,14 @@ def test_observation_then_single_forecast_then_reset_with_new_episode():
     assert (issued["detected_step"], issued["issued_step"]) == (2, 3)
     assert issued["status"] == "issued" and issued["target_ids"] == ["C1"]
     assert [row["target_time_seconds"] for row in issued["horizons"]] == [12, 15, 18, 21, 24, 27]
-    # K=.85, последний возмущающий импульс u=.3-.85*.2=.13.
-    # На следующем интервале неизвестный новый импульс принимается за 0.
+    # За 3 с K = 0,85^(3/2). Последний импульс u = 0,3 − 0,2K.
     first, second = issued["horizons"][:2]
-    assert first["metrics"][metric] == pytest.approx(.385)
-    assert second["metrics"][metric] == pytest.approx(.32725)
-    assert second["sustained_metrics"][metric] == pytest.approx(.45725)
-    assert first["unforced_metrics"][metric] == pytest.approx(.255)
-    assert issued["lyapunov_stability_factor"] == pytest.approx(.85 ** 2)
-    assert issued["spectrum"]["spectral_radius"] == pytest.approx(.85)
+    assert first["metrics"][metric] == pytest.approx(.378366128)
+    assert second["metrics"][metric] == pytest.approx(.296510884)
+    assert second["sustained_metrics"][metric] == pytest.approx(.439778628)
+    assert first["unforced_metrics"][metric] == pytest.approx(.235098384)
+    assert issued["lyapunov_stability_factor"] == pytest.approx(.614125)
+    assert issued["spectrum"]["spectral_radius"] == pytest.approx(.783661279)
     assert observe(4, .4, event)["status"] == "active"
     assert observe(5, 0., {})["status"] == "monitoring"
     assert observe(6, .1, event)["status"] == "pending"
@@ -114,7 +173,8 @@ def test_nominal_training_changes_forecast_of_line_load_without_changing_damage_
                "OBS.gold_sla_compliance_ratio", "OBS.silver_delivery_ratio",
                "OBS.bronze_delivery_ratio", "OBS.maximum_target_utilization_percent", load]
     reference = {"metric_names": metrics, "vector": [0., 1., 1., 1., 1., 0., .1]}
-    signal = {"signature_observations": [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .8}}]}
+    signal = {"signature_observations": [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .8}}],
+              "target_observations": [{"target_id": "C1", "estimated_resource_utilization_percent": 0.}]}
 
     def project(last_healthy_load):
         analyzer = KoopmanOnlineAnalyzer.from_t0(
@@ -164,3 +224,17 @@ def test_missing_sample_does_not_form_a_training_transition_or_delayed_release()
     with pytest.raises(ValueError):
         observe(5, {})
     assert analyzer.analysis_revision == before
+
+
+def test_wrong_timestamp_cannot_consume_pending_forecast():
+    model = GNetBaselineBuilder().build()
+    state = {"metric_names": ["OBS.legitimate_loss_ratio"], "vector": [0.]}
+    sensor = {"signature_observations": [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .8}}]}
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=5)
+    analyzer.analyze_step(model, state, attack_state=sensor, step_index=1, time_seconds=105)
+    for t in (105, 107, float("nan")):
+        with pytest.raises(ValueError, match="Время"):
+            analyzer.analyze_step(model, state, attack_state=sensor, step_index=2, time_seconds=t)
+    issued = analyzer.analyze_step(model, state, attack_state=sensor, step_index=2, time_seconds=110)
+    assert issued["incident_forecast"]["issued_time_seconds"] == 110
+    assert issued["incident_forecast"]["horizons"][-1]["target_time_seconds"] == 130

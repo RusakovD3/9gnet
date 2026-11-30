@@ -15,7 +15,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
 from matplotlib.transforms import blended_transform_factory
 import numpy as np
-from .run_report import _observed_metrics
+from .run_report import TARGET_LOAD, _observed_metrics, evaluate_consequences
 from .constants import DETAILED_CHART_FILES, DYNAMICS_CHART_FILES, RESPONSE_STAGE_DISPLAY_NAMES
 from .flow_details import TRAFFIC_LABELS
 from .chart_style import BACKGROUND, TEXT, MUTED, BLUE, GREEN, AMBER, RED, PURPLE, style_axis
@@ -289,14 +289,39 @@ def _plot_overview(series, snapshots, run, path):
     _save_time(fig, axes, run, path, bottom=.12, top=.90, hspace=.63)
 
 
+def _plot_target_load(ax, snapshots):
+    records = evaluate_consequences(snapshots)["records"]
+    groups = sorted({tuple(r["target_utilization_ids"]) for r in records})
+    show_names = len(groups) <= 3 and all(len(", ".join(ids)) <= 32 for ids in groups)
+    group_colors = dict(zip(groups, (BLUE, PURPLE, GREEN))) if show_names and len(groups) > 1 else {}
+    labels = set()
+    for record in records:
+        points = record["horizons"]
+        if not any(TARGET_LOAD in p["metrics"] for p in points):
+            continue
+        ids = record["target_utilization_ids"]
+        suffix = " · " + ", ".join(ids) if show_names and ids else ""
+        group_color = group_colors.get(tuple(ids))
+        times = [record["issued_time_seconds"], *(p["target_time_seconds"] for p in points)]
+        start = record["issue_observed_metrics"].get(TARGET_LOAD, np.nan)
+        for field, title, color, style in (("observed_metrics", "Факт по целям выпуска", BLUE, "-"),
+                                           ("metrics", "Прогноз", AMBER, "--")):
+            values = np.asarray([start, *(p[field].get(TARGET_LOAD, np.nan) for p in points)], dtype=float)
+            if np.isfinite(values).any():
+                label = title + suffix
+                _plot_line(ax, times, values, label if label not in labels else "_nolegend_",
+                           group_color or color, linestyle=style)
+                labels.add(label)
+
+
 def _plot_koopman(snapshots, run, path):
     fig, axes = plt.subplots(2, 1, figsize=(14, 6.5), sharex=True)
-    _plot_projected_metric(axes[0], snapshots, "OBS.maximum_target_utilization_percent")
+    _plot_target_load(axes[0], snapshots)
     _plot_projected_metric(axes[1], snapshots, "OBS.gold_sla_compliance_ratio", scale=100)
-    _style_axes(axes[0], "Загрузка цели", "% ресурса")
+    _style_axes(axes[0], "Максимальная загрузка целей выпуска", "% ресурса")
     _style_axes(axes[1], "Выполнение SLA золотого класса", "% потоков")
-    fig.text(.24, .032, "Пунктир показывает основной прогноз после сигнала. "
-             "Каждая траектория начинается на шаге выпуска.", color=MUTED, fontsize=8)
+    fig.text(.24, .032, "Пунктир начинается на шаге выпуска прогноза. "
+             "Разрыв линии факта означает, что для части целей нет измерений.", color=MUTED, fontsize=8)
     _save_time(fig, axes, run, path, bottom=.15, top=.88, hspace=.52)
 
 

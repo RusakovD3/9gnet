@@ -18,7 +18,6 @@ from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.koopman import (
     KoopmanOnlineAnalyzer,
     _discrete_lyapunov_matrix,
-    _operator_from_covariances,
     forecast_horizon_steps_for_sample_period,
 )
 from src.gnet9.metrics import (
@@ -249,7 +248,7 @@ def test_koopman_exports_energy_metric_with_matching_operator_revision() -> None
         assert koopman["lyapunov_solver"]["operator_revision"] == koopman[
             "operator_revision_used"
         ]
-        assert koopman["lyapunov_solver"]["method"] == "smith_doubling_iteration"
+        assert koopman["lyapunov_solver"]["method"] == "diagonal_closed_form"
         assert koopman["operator_revision_after_update"] == (
             koopman["operator_revision_used"]
             + int(koopman["update_applied_for_next_step"])
@@ -479,19 +478,17 @@ def test_seed_changes_reachable_server_power_and_dos_targets() -> None:
     assert {"core-router", "aggregation-switch", "service-server"}.issubset(dos_roles)
 
 
-def test_dmd_operator_matches_a_known_linear_transition() -> None:
-    """Ковариационная DMD-формула должна восстанавливать K на полном ранге."""
-    expected = np.asarray([[0.82, 0.08], [-0.03, 0.91]], dtype=float)
-    observations = np.asarray(
-        [[1.0, 0.0, 1.0, -0.5], [0.0, 1.0, 1.0, 0.75]],
-        dtype=float,
-    )
-    gram = observations @ observations.T
-    cross = (expected @ observations) @ observations.T
-
-    actual = _operator_from_covariances(gram, cross, regularization=0.0)
-
-    assert np.allclose(actual, expected, rtol=1e-12, atol=1e-12)
+def test_online_dmd_recovers_independent_decay_and_preserves_unmeasured_prior() -> None:
+    state = {"metric_names": ["L2.cpu_load_percent.max", "EDGE.utilization.mean", "L1.sla_margin.min"],
+             "vector": [15., .25, 1.]}
+    analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, state, step_seconds=2)
+    prior = analyzer.ideal_operator.copy()
+    for previous in (np.array([2., 4., 0.]), np.array([4., -2., 0.])):
+        analyzer._update_observed_operator(previous, previous * [.5, .75, 1.])
+    expected = np.diag([.5, .75, prior[2, 2]])
+    # На каждой измеренной оси сумма квадратов входа 20; вклад априорных данных < 0,000005.
+    np.testing.assert_allclose(analyzer.observed_operator, expected, atol=5e-6, rtol=0.)
+    np.testing.assert_array_equal(analyzer.ideal_operator, prior)
 
 
 def test_discrete_lyapunov_solver_matches_diagonal_closed_form() -> None:
@@ -501,10 +498,18 @@ def test_discrete_lyapunov_solver_matches_diagonal_closed_form() -> None:
 
     matrix, iterations, residual = _discrete_lyapunov_matrix(operator)
 
-    assert iterations <= 32
+    assert iterations == 0
     assert residual < 1e-9
     assert np.allclose(matrix, expected, rtol=1e-10, atol=1e-10)
     assert np.all(np.linalg.eigvalsh(matrix) > 0.0)
+
+
+def test_coupled_lyapunov_uses_full_operator():
+    # K² = 0, поэтому P = I + KᵀK.
+    k = np.array([[0., .5], [0., 0.]])
+    matrix, iterations, residual = _discrete_lyapunov_matrix(k)
+    np.testing.assert_allclose(matrix, np.diag([1., 1.25]))
+    assert iterations > 0 and residual < 1e-12
 
 
 def test_hausdorff_functions_match_an_elementary_geometry() -> None:

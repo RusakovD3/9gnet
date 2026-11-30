@@ -9,7 +9,8 @@ import pytest
 from main import _dynamics_export_view, export_step_log, export_stationary_dynamics
 from src.gnet9.decision_dialogue import build_algorithm_dialogue
 from src.gnet9.dynamics import _resilience_evaluation
-from src.gnet9.run_report import build_run_summary, export_run_summary
+from src.gnet9.incident_analysis import observed_target_loads
+from src.gnet9.run_report import build_run_summary, evaluate_consequences, export_run_summary
 
 
 def _snapshot(step, accepted, compliant=9, total=10):
@@ -66,6 +67,137 @@ def test_replayed_forecast_cannot_score_its_own_or_an_earlier_observation():
              "metrics": {loss: .1}} for t in (1, 2, 3)]}
     metrics = build_run_summary({"snapshots": snapshots})["consequence_forecast"]
     assert metrics["scored_points"] == 1 and metrics["missing_points"] == 2
+
+
+@pytest.mark.parametrize("issue", [{"issued_step": 3}, {"issued_time_seconds": 4}])
+def test_replayed_forecast_must_match_its_issue_snapshot(issue):
+    loss = "OBS.legitimate_loss_ratio"
+    snapshots = [{"step_index": i, "time_seconds": i,
+                  "state_vector": {"metric_names": [loss], "vector": [.1]}} for i in (2, 3)]
+    snapshots[0]["incident_forecast"] = {
+        "status": "issued", "issued_step": 2, "issued_time_seconds": 2, **issue,
+        "horizons": [{"horizon_seconds": 1, "target_step": 3, "target_time_seconds": 3,
+                      "metrics": {loss: .1}}]}
+    score = evaluate_consequences(snapshots)
+    assert score["missing_points"] == 1
+    assert score["scored_points"] == score["right_censored_points"] == 0
+
+
+def test_timestamp_beyond_record_is_a_mismatch_when_target_step_is_already_in_record():
+    loss = "OBS.legitimate_loss_ratio"
+    snapshots = [{"step_index": i, "time_seconds": i, "state_vector": {"metric_names": [loss], "vector": [.1]}}
+                 for i in (1, 2)]
+    snapshots[0]["incident_forecast"] = {"status": "issued", "issued_step": 1, "issued_time_seconds": 1,
+        "horizons": [{"horizon_seconds": 3, "target_step": 2, "target_time_seconds": 4, "metrics": {loss: .1}}]}
+    score = evaluate_consequences(snapshots)
+    assert score["missing_points"] == 1 and score["right_censored_points"] == 0
+
+
+def test_partial_coverage_uses_observed_populations_and_paired_errors():
+    loss, delivery = "OBS.legitimate_loss_ratio", "OBS.legitimate_delivery_ratio"
+    gold, silver = "OBS.gold_sla_compliance_ratio", "OBS.silver_delivery_ratio"
+    target, load = "OBS.maximum_target_utilization_percent", "EDGE.utilization.mean"
+    names = [loss, delivery, gold, silver, target, load]
+    rows = [
+        (1, [.2, .8, .7, 1., 95., .5], 100, 8, 0, [("A", 40), ("B", 95)]),
+        (2, [0., 0., 1., .9, 0., 1.2], 0, 0, 10, []),
+        (3, [.25, .75, .9, 1., 95., .8], 100, 8, 10, [("A", 65), ("B", 95)]),
+    ]
+    snapshots = [{"step_index": i, "time_seconds": i, "state_vector": {"metric_names": names, "vector": values},
+                  "attacks": {"legitimate_packet_count": packets, "target_observations": [
+                                  {"target_id": node, "estimated_resource_utilization_percent": load_pct}
+                                  for node, load_pct in targets],
+                              "sla_restoration": {"tiers": [{"sla_grade": "gold", "flow_count": g},
+                                                            {"sla_grade": "silver", "flow_count": s}]}}}
+                 for i, values, packets, g, s, targets in rows]
+    forecasts = dict(zip(names, [.15, .85, .8, .95, 55., .9]))
+    snapshots[0]["incident_forecast"] = {"status": "issued", "issued_step": 1, "issued_time_seconds": 1,
+        "target_utilization_ids": ["A"],
+        "horizons": [{"horizon_seconds": h, "target_step": 1 + h, "target_time_seconds": 1 + h,
+                      "metrics": forecasts} for h in (1, 2, 3)]}
+    score = evaluate_consequences(snapshots)
+    first, second, censored = score["records"][0]["horizons"]
+    assert score["records"][0]["target_utilization_ids"] == ["A"]
+    assert score["records"][0]["issue_observed_metrics"][target] == 40.
+    assert silver not in score["records"][0]["issue_observed_metrics"]
+    assert first["observed_metrics"] == {silver: .9, load: 1.2}
+    assert first["evaluation_status"] == second["evaluation_status"] == "scored"
+    assert score["partially_scored_points"] == score["scored_points"] == 2
+    assert score["right_censored_points"] == 1 and score["missing_points"] == 0
+    assert censored["observed_metrics"] == {}
+    by_horizon = score["by_horizon_seconds"]
+    assert by_horizon["1"]["metrics"][silver]["count"] == 0
+    assert by_horizon["1"]["metrics"][silver]["missing_count"] == 1
+    assert by_horizon["1"]["metrics"][load]["mae"] == pytest.approx(.3)
+    assert by_horizon["2"]["metrics"][target]["mae"] == 10.
+    assert by_horizon["2"]["metrics"][target]["persistence_mae"] == 25.
+    assert by_horizon["3"]["metrics"][target]["right_censored_count"] == 1
+
+
+def test_target_load_requires_all_issue_targets_even_when_another_node_is_visible():
+    metric = "OBS.maximum_target_utilization_percent"
+    snapshots = [{"step_index": i, "time_seconds": i, "state_vector": {"metric_names": [metric], "vector": [80.]},
+                  "attacks": {"target_observations": [
+                      {"target_id": node, "estimated_resource_utilization_percent": 80.}
+                      for node in nodes]}} for i, nodes in [(0, ["A", "B"]), (1, ["B", "C"])]]
+    snapshots[0]["incident_forecast"] = {"status": "issued", "issued_step": 0, "issued_time_seconds": 0,
+        "target_load_assumption": "fixed_targets",
+        "horizons": [{"horizon_seconds": 1, "target_step": 1, "target_time_seconds": 1, "metrics": {metric: 80.}}]}
+    score = evaluate_consequences(snapshots)
+    assert score["records"][0]["target_utilization_ids"] == ["A", "B"]
+    assert score["records"][0]["target_load_assumption"] == "fixed_targets"
+    assert score["scored_points"] == 0 and score["missing_points"] == 1
+    assert score["by_horizon_seconds"]["1"]["metrics"][metric]["mae"] is None
+
+
+def test_target_loads_preserve_absence_and_validate_percentages():
+    assert observed_target_loads({}) is None
+    assert observed_target_loads({"target_observations": []}) == {}
+    valid = {"target_id": "A", "estimated_resource_utilization_percent": 0.}
+    for invalid in (None, True, float("nan"), float("inf"), -.1, 100.1):
+        readings = [valid, {**valid, "target_id": "B"},
+                    {"target_id": "B", "estimated_resource_utilization_percent": invalid}]
+        for order in (readings, readings[::-1]):
+            assert observed_target_loads({"target_observations": order}) == {"A": 0.}
+    for unidentified in (None, {}, {"target_id": "  ", "estimated_resource_utilization_percent": 84.}):
+        assert observed_target_loads({"target_observations": [valid, unidentified]}) == {}
+    assert observed_target_loads({"target_observations": [valid, {**valid, "estimated_resource_utilization_percent": 100.},
+                                                           {**valid, "target_id": "B"}]}) == {"A": 100., "B": 0.}
+
+
+def test_unrelated_invalid_sensor_does_not_remove_a_scoped_target_from_forecast_scoring():
+    metric = "OBS.maximum_target_utilization_percent"
+    snapshots = [{"step_index": t, "time_seconds": t,
+                  "state_vector": {"metric_names": [metric], "vector": [90.]},
+                  "attacks": {"target_observations": [
+                      {"target_id": "A", "estimated_resource_utilization_percent": value},
+                      {"target_id": "B", "estimated_resource_utilization_percent": None}]}}
+                 for t, value in ((1, 75.), (2, 65.))]
+    snapshots[0]["incident_forecast"] = {
+        "status": "issued", "issued_step": 1, "issued_time_seconds": 1, "target_utilization_ids": ["A"],
+        "horizons": [{"horizon_seconds": 1, "target_step": 2, "target_time_seconds": 2, "metrics": {metric: 70.}}],
+    }
+    result = evaluate_consequences(snapshots)
+    assert result["scored_points"] == 1
+    record, = result["records"]
+    assert record["issue_observed_metrics"][metric] == 75.
+    assert record["horizons"][0]["observed_metrics"][metric] == 65.
+    assert result["by_horizon_seconds"]["1"]["metrics"][metric]["mae"] == 5.
+
+
+@pytest.mark.parametrize("scope", [[], ["A", "absent"]])
+def test_empty_or_unmeasured_explicit_scope_does_not_use_another_target(scope):
+    metric = "OBS.maximum_target_utilization_percent"
+    snapshots = [{"step_index": i, "time_seconds": i,
+                  "attacks": {"target_observations": [{"target_id": "A", "estimated_resource_utilization_percent": 20.}]},
+                  "state_vector": {"metric_names": [metric], "vector": [20.]}} for i in (0, 1)]
+    snapshots[0]["incident_forecast"] = {"status": "issued", "issued_step": 0, "issued_time_seconds": 0,
+        "target_utilization_ids": scope,
+        "horizons": [{"horizon_seconds": 1, "target_step": 1, "target_time_seconds": 1, "metrics": {metric: 20.}}]}
+    score = evaluate_consequences(snapshots)
+    assert score["scored_points"] == 0 and score["missing_points"] == 1
+    record = score["records"][0]
+    assert metric not in record["issue_observed_metrics"] and metric not in record["horizons"][0]["observed_metrics"]
 
 
 def test_link_load_above_capacity_is_scored_in_capacity_units(tmp_path):

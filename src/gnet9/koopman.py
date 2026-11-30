@@ -11,6 +11,7 @@ import numpy as np
 
 from .kalman import DiagonalKalmanFilter, DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE
 from .local_observation import LocalObservationFilter, is_smoothable_metric
+from .incident_analysis import observed_target_load_ranges
 from .incident_forecast import IncidentMonitor, geometric_alarm, issue_consequences, measured_signatures
 from .arbitrator import build_trigger_card, evaluate_defense_game
 from .metrics import gold_threat_proximity_view
@@ -59,6 +60,8 @@ LYAPUNOV_REMAP_RESPONSE_SCALE_PER_SECOND = 0.025
 
 # При такте 2 с один прогноз последствий содержит десять следующих отсчётов.
 KOOPMAN_MAXIMUM_FORECAST_SECONDS = 20
+# Доля отклонения, остающаяся за две секунды свободного восстановления.
+THREAT_RETENTION_AT_TWO_SECONDS = 0.85
 INPUT_SINGULAR_VALUE_TOLERANCE = 1e-7
 DIAGONAL_RIDGE = 1e-4
 MAXIMUM_NOMINAL_COEFFICIENT = 0.995
@@ -158,8 +161,8 @@ class KoopmanOnlineAnalyzer:
     training_residual: float
     step_seconds: int
     reference_context: dict[str, Any]
-    online_gram: np.ndarray
-    online_cross: np.ndarray
+    input_sum_squares: np.ndarray
+    transition_sum_products: np.ndarray
     observed_input_qr: np.ndarray
     observed_input_low: np.ndarray
     observed_input_high: np.ndarray
@@ -168,6 +171,8 @@ class KoopmanOnlineAnalyzer:
     lyapunov_solver_residual: float
     maximum_forecast_horizon_steps: int = 5
     previous_vector: np.ndarray | None = None
+    previous_time_seconds: int | None = None
+    previous_target_ranges: dict[str, tuple[float, float]] | None = None
     previous_analysis_operator_revision: int | None = None
     analysis_revision: int = 0
     operator_revision: int = 0
@@ -192,6 +197,8 @@ class KoopmanOnlineAnalyzer:
         kalman_measurement_variance: float = DEFAULT_MEASUREMENT_VARIANCE,
     ) -> "KoopmanOnlineAnalyzer":
         metric_names = list(state_vector["metric_names"])
+        if not isinstance(step_seconds, (int, np.integer)) or isinstance(step_seconds, bool) or step_seconds <= 0:
+            raise ValueError("Период наблюдений должен быть положительным целым числом секунд")
         reference = np.array(state_vector["vector"], dtype=float, copy=True)
         if (not metric_names or len(set(metric_names)) != len(metric_names)
                 or reference.shape != (len(metric_names),) or not np.isfinite(reference).all()):
@@ -203,7 +210,7 @@ class KoopmanOnlineAnalyzer:
         y = normalized_training[1:].T
         diagonal = np.sum(x * y, axis=1) / (np.sum(x * x, axis=1) + DIAGONAL_RIDGE)
         operator = np.diag(np.clip(diagonal, 0.0, MAXIMUM_NOMINAL_COEFFICIENT))
-        operator = _stabilize_threat_dimensions(operator, metric_names)
+        operator = _stabilize_threat_dimensions(operator, metric_names, step_seconds)
         residual = _training_residual(operator, normalized_training)
         lyapunov_matrix, lyapunov_iterations, lyapunov_residual = _discrete_lyapunov_matrix(operator)
         return cls(
@@ -230,8 +237,8 @@ class KoopmanOnlineAnalyzer:
                 training_rank=int(np.linalg.matrix_rank(normalized_training)),
                 input_spectrum=_input_spectrum(x.T),
             ),
-            online_gram=np.zeros_like(operator),
-            online_cross=np.zeros_like(operator),
+            input_sum_squares=np.zeros_like(reference),
+            transition_sum_products=np.zeros_like(reference),
             observed_input_qr=np.empty((0, len(reference))),
             observed_input_low=np.full_like(reference, np.inf),
             observed_input_high=np.full_like(reference, -np.inf),
@@ -268,6 +275,9 @@ class KoopmanOnlineAnalyzer:
         last_step = self.incident_monitor.last_step
         if last_step is not None and step_index <= last_step:
             raise ValueError("Шаг наблюдения должен расти")
+        if not np.isfinite(time_seconds) or (last_step is not None and
+                time_seconds - self.previous_time_seconds != (step_index - last_step) * self.step_seconds):
+            raise ValueError("Время наблюдения не соответствует шагу и периоду дискретизации")
         adjacent = last_step == step_index - 1
         self.analysis_revision += 1
         # Текущий снимок является атомарным: residual, rollout, спектр и
@@ -286,9 +296,13 @@ class KoopmanOnlineAnalyzer:
         current = raw_current
         raw_normalized = self._normalize(current)
         signatures = measured_signatures(attack_state)
+        target_ranges = observed_target_load_ranges(attack_state)
         sensor_targets = sorted({row["sensor_node_id"] for row in signatures})
-        recovery_observed = any(row.get("power_runtime_phase") in {"rebooting", "health_check", "battery_recharge"}
-                                for row in attack_state.get("target_observations", ()))
+        target_rows = attack_state.get("target_observations")
+        recovery_observed = isinstance(target_rows, (list, tuple)) and any(
+            isinstance(row, dict) and row.get("power_runtime_phase") in ("rebooting", "health_check", "battery_recharge")
+            for row in target_rows
+        )
         route_hausdorff = attack_state.get("route_observation", {
             "metric": "maximum_per_flow_gold_route_hausdorff_latency",
             "distance_ms": 0.0,
@@ -349,6 +363,7 @@ class KoopmanOnlineAnalyzer:
                 scales=self.scale_vector, current=z_current, previous=z_previous, operator=operator_used,
                 energy_matrix=lyapunov_matrix_used, revision=operator_revision_used,
                 step_seconds=self.step_seconds, horizon_steps=self.maximum_forecast_horizon_steps,
+                target_ranges=target_ranges, previous_target_ranges=self.previous_target_ranges,
             )
             if local_observation is not None:
                 self.local_filter.reset_after_forecast(local_observation)
@@ -430,6 +445,8 @@ class KoopmanOnlineAnalyzer:
         # Состояние становится предыдущим только после завершения анализа и
         # потенциального коммита модели для следующего шага.
         self.previous_vector = current.copy()
+        self.previous_time_seconds = time_seconds
+        self.previous_target_ranges = target_ranges
         self.previous_transition_was_nominal = nominal_now
         self.previous_analysis_operator_revision = operator_revision_used
         return {
@@ -554,7 +571,7 @@ class KoopmanOnlineAnalyzer:
             "lyapunov_solver": {
                 "equation": "K.T @ P @ K - P = -I",
                 "applies_to": "unforced_linear_map_with_fixed_operator_revision",
-                "method": "smith_doubling_iteration",
+                "method": "diagonal_closed_form" if lyapunov_solver_iterations_used == 0 else "smith_doubling_iteration",
                 "operator_revision": operator_revision_used,
                 "iterations": lyapunov_solver_iterations_used,
                 "residual_frobenius": round(lyapunov_solver_residual_used, 8),
@@ -623,18 +640,19 @@ class KoopmanOnlineAnalyzer:
     def _update_observed_operator(self, previous: np.ndarray, current: np.ndarray) -> bool:
         # Рабочий оператор учится и на небольших изменениях исправного трафика.
         # reference_vector и ideal_operator остаются неизменным эталоном t0.
-        self.online_gram += np.outer(previous, previous)
-        self.online_cross += np.outer(current, previous)
+        # Диагональная DMD использует только пары одной координаты.
+        self.input_sum_squares += previous * previous
+        self.transition_sum_products += current * previous
         self.observed_input_low = np.minimum(self.observed_input_low, previous)
         self.observed_input_high = np.maximum(self.observed_input_high, previous)
         # R имеет те же сингулярные числа, что и все накопленные входные строки.
         self.observed_input_qr = np.linalg.qr(np.vstack((self.observed_input_qr, previous)), mode="r")
         prior = np.diag(self.ideal_operator)
-        xx = self.online_gram.diagonal()
-        coefficients = (self.online_cross.diagonal() + DIAGONAL_RIDGE * prior) / (xx + DIAGONAL_RIDGE)
+        xx = self.input_sum_squares
+        coefficients = (self.transition_sum_products + DIAGONAL_RIDGE * prior) / (xx + DIAGONAL_RIDGE)
         coefficients = np.where(xx > INPUT_SINGULAR_VALUE_TOLERANCE ** 2, coefficients, prior)
         candidate = np.diag(np.clip(coefficients, 0.0, MAXIMUM_NOMINAL_COEFFICIENT))
-        self.observed_operator = _stabilize_threat_dimensions(candidate, self.metric_names)
+        self.observed_operator = _stabilize_threat_dimensions(candidate, self.metric_names, self.step_seconds)
         (
             self.lyapunov_matrix,
             self.lyapunov_solver_iterations,
@@ -762,33 +780,25 @@ def apply_koopman_to_arbitrator(
         recommendation["source_confirmation_required"] = True
 
 
-def _operator_from_covariances(
-    gram: np.ndarray,
-    cross: np.ndarray,
-    regularization: float = 1e-4,
-) -> np.ndarray:
-    """Оценить DMD-оператор по накопленным ковариациям H @ pinv(G)."""
-    stabilized_gram = gram + regularization * np.eye(gram.shape[0])
-    return cross @ np.linalg.pinv(stabilized_gram)
-
-
 def _discrete_lyapunov_matrix(
     operator: np.ndarray,
     *,
     maximum_iterations: int = 32,
     tolerance: float = 1e-9,
 ) -> tuple[np.ndarray, int, float]:
-    """Решить ``K.T P K - P = -I`` удваивающей итерацией Смита.
+    """Решить ``K.T P K - P = -I`` для устойчивой матрицы перехода.
 
-    Для устойчивого дискретного оператора решение равно
-    ``P = sum((K**j).T @ (K**j), j=0..inf)``. На каждой итерации уже
-    накопленная сумма удваивает покрытый диапазон степеней: 1, 2, 4, 8, … .
-    Это математически эквивалентно последовательному суммированию, но требует
-    логарифмического числа матричных умножений и не добавляет зависимость SciPy.
+    Для диагональной K каждая ось даёт P_ii = 1/(1 − K_ii²).
+    Для связанной системы удвоение Смита суммирует вклады степеней K блоками.
     """
     dimension = int(operator.shape[0])
     if dimension == 0:
         return np.zeros_like(operator), 0, 0.0
+    diagonal = np.diag(operator)
+    if np.count_nonzero(operator) == np.count_nonzero(diagonal) and np.all(np.abs(diagonal) < 1):
+        p = 1.0 / ((1.0 - diagonal) * (1.0 + diagonal))
+        residual = np.linalg.norm(diagonal * p * diagonal - p + 1) / np.sqrt(dimension)
+        return np.diag(p), 0, float(residual)
     identity = np.eye(dimension, dtype=float)
     power = operator.copy()
     matrix = identity.copy()
@@ -830,12 +840,14 @@ def _finite_time_energy_growth_rate(previous: float, current: float, step_second
     return float(np.log((max(current, 0.0) + epsilon) / (max(previous, 0.0) + epsilon)) / (2.0 * interval))
 
 
-def _stabilize_threat_dimensions(operator: np.ndarray, metric_names: list[str]) -> np.ndarray:
+def _stabilize_threat_dimensions(operator: np.ndarray, metric_names: list[str], step_seconds: int) -> np.ndarray:
+    """Свободная динамика: за 4 с остаётся 0,85² отклонения при любом разбиении времени."""
     stabilized = operator.copy()
+    retention = THREAT_RETENTION_AT_TWO_SECONDS ** (step_seconds / 2)
     for index, name in enumerate(metric_names):
         if name in THREAT_METRICS:
             stabilized[index, :] = 0.0
-            stabilized[index, index] = 0.85
+            stabilized[index, index] = retention
     return stabilized
 
 

@@ -13,7 +13,11 @@ from .constants import (ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
                         NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES)
 from .decision_dialogue import describe_defense_choice
 from .flow_details import TRAFFIC_LABELS
+from .incident_analysis import observed_target_loads
 from .security_dashboard import peak_security_step
+
+
+TARGET_LOAD = "OBS.maximum_target_utilization_percent"
 
 
 def _number(value):
@@ -48,50 +52,94 @@ def _sla_by_class(snapshots):
 
 def _observed_metrics(snapshot):
     state = snapshot.get("state_vector", {})
-    return {name: value for name, value in zip(state.get("metric_names", ()), state.get("vector", ()))
-            if name in CONSEQUENCE_METRICS and _number(value) is not None}
+    values = {name: value for name, value in zip(state.get("metric_names", ()), state.get("vector", ()))
+              if name in CONSEQUENCE_METRICS and _number(value) is not None}
+    attacks = snapshot.get("attacks", {})
+    packet_source = attacks if "legitimate_packet_count" in attacks else snapshot.get("traffic", {})
+    if "legitimate_packet_count" in packet_source and (_number(packet_source["legitimate_packet_count"]) or 0) <= 0:
+        values.pop("OBS.legitimate_loss_ratio", None)
+        values.pop("OBS.legitimate_delivery_ratio", None)
+    tiers = attacks.get("sla_restoration", {}).get("tiers")
+    if tiers is not None:
+        class_sizes = {row.get("sla_grade"): _number(row.get("flow_count")) for row in tiers}
+        for grade, name in (("gold", "OBS.gold_sla_compliance_ratio"), ("silver", "OBS.silver_delivery_ratio"),
+                            ("bronze", "OBS.bronze_delivery_ratio")):
+            if (class_sizes.get(grade) or 0) <= 0:
+                values.pop(name, None)
+    if attacks.get("target_observations") == []:
+        values.pop(TARGET_LOAD, None)
+    return values
 
 
 def evaluate_consequences(snapshots):
     """Сравнить выпущенные точки с измерением ровно в указанном шаге и времени."""
-    observed = {(s.get("step_index"), s["time_seconds"]): _observed_metrics(s)
+    observed = {(s.get("step_index"), s["time_seconds"]): (_observed_metrics(s), observed_target_loads(s.get("attacks", {})) or {})
                 for s in snapshots if _number(s.get("time_seconds")) is not None}
     last_time = max((t for _, t in observed), default=None)
+    last_step = max((s for s, _ in observed if _number(s) is not None), default=None)
     records = []
     by_horizon = {}
-    counts = {"scored_points": 0, "right_censored_points": 0, "missing_points": 0}
+    counts = {"scored_points": 0, "right_censored_points": 0, "missing_points": 0, "partially_scored_points": 0}
     for snapshot in snapshots:
         forecast = snapshot.get("incident_forecast", {})
         if forecast.get("status") != "issued":
             continue
+        issue_key = (snapshot.get("step_index"), snapshot.get("time_seconds"))
         baseline = _observed_metrics(snapshot)
+        issue_loads = observed_target_loads(snapshot.get("attacks", {})) or {}
+        scope = forecast.get("target_utilization_ids", issue_loads.keys())
+        issue_targets = set(scope or ())
+        if issue_targets and issue_targets <= issue_loads.keys():
+            baseline[TARGET_LOAD] = max(issue_loads[node] for node in issue_targets)
+        else:
+            baseline.pop(TARGET_LOAD, None)
+        issue_matches = (forecast.get("issued_step", issue_key[0]) == issue_key[0]
+                         and forecast.get("issued_time_seconds", issue_key[1]) == issue_key[1])
         record = {key: forecast.get(key) for key in ("detected_step", "detected_time_seconds",
                   "issued_step", "issued_time_seconds", "target_ids", "detection", "spectrum", "lyapunov_stability_factor",
                   "forcing_assumption", "interpretation", "game_theory")}
         record["recommendation"] = snapshot.get("arbitrator", {}).get("recommendation", {})
+        if "target_load_assumption" in forecast:
+            record["target_load_assumption"] = forecast["target_load_assumption"]
+        if "target_load_ranges_percent" in forecast:
+            record["target_load_ranges_percent"] = forecast["target_load_ranges_percent"]
+        record["target_utilization_ids"] = sorted(issue_targets)
+        record["issue_observed_metrics"] = baseline if issue_matches else {}
         record["horizons"] = []
         for point in forecast.get("horizons", ()):
             horizon = point["horizon_seconds"]
             summary = by_horizon.setdefault(f"{horizon:g}", {k: 0 for k in counts} | {"metrics": {}})
             target = point["target_time_seconds"]
-            future_point = (horizon > 0 and point["target_step"] > snapshot["step_index"]
+            future_point = (issue_matches and horizon > 0 and point["target_step"] > snapshot["step_index"]
                             and point["target_time_seconds"] > snapshot["time_seconds"]
                             and math.isclose(target - snapshot["time_seconds"], horizon, rel_tol=0, abs_tol=1e-9))
-            actual = observed.get((point["target_step"], target), {}) if future_point else {}
+            actual, target_loads = observed.get((point["target_step"], target), ({}, {})) if future_point else ({}, {})
+            censored = (future_point and last_time is not None and last_step is not None
+                        and target > last_time and point["target_step"] > last_step)
             measured = {}
-            for name, predicted in point["metrics"].items():
-                if name not in CONSEQUENCE_METRICS:
-                    continue
-                metric = summary["metrics"].setdefault(name, {"count": 0, "mae": 0.0, "persistence_mae": 0.0,
+            predictions = {k: v for k, v in point["metrics"].items() if k in CONSEQUENCE_METRICS}
+            paired = 0
+            for name, predicted in predictions.items():
+                metric = summary["metrics"].setdefault(name, {"count": 0, "missing_count": 0, "right_censored_count": 0,
+                                                             "mae": 0.0, "persistence_mae": 0.0,
                                                              "unit": CONSEQUENCE_METRICS[name][1]})
-                if name not in actual or name not in baseline or _number(predicted) is None:
+                value = actual.get(name)
+                if name == TARGET_LOAD:
+                    value = (max(target_loads[node] for node in issue_targets)
+                             if name in baseline and issue_targets <= target_loads.keys() else None)
+                if value is not None:
+                    measured[name] = value
+                if value is None or name not in baseline or _number(predicted) is None:
+                    metric["right_censored_count" if censored else "missing_count"] += 1
                     continue
-                measured[name] = actual[name]
+                paired += 1
                 metric["count"] += 1
-                metric["mae"] += abs(predicted - actual[name])
-                metric["persistence_mae"] += abs(baseline[name] - actual[name])
-            status = ("scored" if measured else "right_censored" if future_point and last_time is not None and target > last_time
-                      else "missing")
+                metric["mae"] += abs(predicted - value)
+                metric["persistence_mae"] += abs(baseline[name] - value)
+            status = "scored" if paired else "right_censored" if censored else "missing"
+            if 0 < paired < len(predictions):
+                summary["partially_scored_points"] += 1
+                counts["partially_scored_points"] += 1
             summary[f"{status}_points"] += 1
             counts[f"{status}_points"] += 1
             record["horizons"].append({**point, "observed_metrics": measured, "evaluation_status": status})
@@ -310,9 +358,10 @@ def write_run_summary(summary, directory: Path):
         lines.append("За время наблюдения прогноз последствий не выпущен.")
     else:
         lines += [f"Выпущено прогнозов — {prediction['issued_count']}. "
-                  f"Точек горизонта с измерением — {prediction['scored_points']}, "
-                  f"за концом прогона — {prediction['right_censored_points']}, "
-                  f"с пропуском измерения — {prediction['missing_points']}.", "",
+                  f"Точек горизонта с парной оценкой — {prediction['scored_points']}, "
+                  f"из них с частью показателей — {_display(prediction.get('partially_scored_points'))}. "
+                  f"За концом прогона — {prediction['right_censored_points']}, "
+                  f"без сравнимых данных внутри записи — {prediction['missing_points']}.", "",
                   "| Сигнал, шаг / с | Выпуск, шаг / с | Цель | Техника MITRE | Горизонт, с | Потери к концу горизонта, прогноз / факт |",
                   "|---|---|---|---|---:|---|"]
         for record in prediction["records"]:
@@ -348,12 +397,15 @@ def write_run_summary(summary, directory: Path):
             lines.append("")
         lines += ["</details>", "", "<details>", "<summary>Ошибки по каждому горизонту и показателю</summary>", "",
                   "Средняя абсолютная ошибка (MAE) приведена в единицах показателя. "
-                  "Базовый прогноз сохраняет значение на момент выпуска. Для обеих ошибок использованы одни и те же пары.", "",
-                  "| Горизонт, с | Показатель | Единица | Пар | MAE Купмана | MAE базового прогноза |",
-                  "|---:|---|---|---:|---:|---:|"]
+                  "Базовый прогноз сохраняет значение на момент выпуска. Для обеих ошибок использованы одни и те же пары. "
+                  "Для загрузки цели в процентах абсолютная ошибка выражена в процентных пунктах. "
+                  "Максимум сравнивается на том же наборе узлов, что и в момент выдачи.", "",
+                  "| Горизонт, с | Показатель | Единица показателя | Пар | Пропусков | За концом записи | MAE Купмана | MAE базового прогноза |",
+                  "|---:|---|---|---:|---:|---:|---:|---:|"]
         for h, row in sorted(prediction["by_horizon_seconds"].items(), key=lambda item: float(item[0])):
             for name, metric in row["metrics"].items():
                 lines.append(f"| {h} | {CONSEQUENCE_METRICS[name][0]} | {metric['unit']} | {metric['count']} "
+                             f"| {_display(metric.get('missing_count'))} | {_display(metric.get('right_censored_count'))} "
                              f"| {_display(metric['mae'])} | {_display(metric['persistence_mae'])} |")
         lines += ["", "</details>"]
     if prediction["pending_target_ids_at_end"]:

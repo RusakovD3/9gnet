@@ -38,6 +38,21 @@ def _measurements(values, fields):
             and value >= 0}
 
 
+def distinct_sensor_readings(observations):
+    """Одинаковые показания одного узла за шаг учитываются один раз, без меток сценария."""
+    readings = {}
+    for row in observations:
+        target = row.get("sensor_node_id")
+        values = row.get("signals") or {}
+        if not target or not isinstance(values, dict):
+            continue
+        signals = _measurements(values, SENSOR_FIELDS)
+        target = str(target)
+        key = target, tuple(sorted(signals.items()))
+        readings[key] = {"sensor_node_id": target, "signals": signals}
+    return [readings[key] for key in sorted(readings)]
+
+
 def observation_channel(target, signals):
     """Различить каналы по месту измерения и наблюдаемым ненулевым признакам."""
     return str(target), tuple(sorted(key for key, value in signals.items() if value > 0))
@@ -45,7 +60,7 @@ def observation_channel(target, signals):
 
 def capture_incident_evidence(observations, runtime_state, model, *, target_ids=(), step_index=None):
     """Скопировать доступные на шаге обнаружения значения для конкретных датчиков."""
-    samples = [item for item in observations if item.get("sensor_node_id")]
+    samples = distinct_sensor_readings(observations)
     measured = {str(item["sensor_node_id"]) for item in samples}
     samples.extend({"sensor_node_id": target} for target in sorted(set(target_ids) - measured))
     targets = {str(item["sensor_node_id"]) for item in samples}
@@ -64,7 +79,7 @@ def capture_incident_evidence(observations, runtime_state, model, *, target_ids=
         level = model.graph.nodes[target].get("level") if model is not None and target in model.graph else None
         evidence.append({
             "target_id": target, "level": level, "step_index": step_index,
-            "signals": _measurements(item.get("signals") or {}, SENSOR_FIELDS),
+            "signals": item.get("signals", {}),
             "queue_evidence": _measurements(queues.get(target, {}), QUEUE_FIELDS),
         })
     return evidence
@@ -99,8 +114,9 @@ def _classify(row, step_seconds, spectral_radius):
     signals, queue = row["signals"], row["queue_evidence"]
     history = [row["previous_signals"]] if "previous_signals" in row else []
     match = match_attack_signature(signals, history=history, step_seconds=step_seconds) or {}
+    matching_kinds = match.get("matching_kinds", [])
     scores = dict(match.get("weighted_technique_scores", {}))
-    if match.get("kind") == "power_attack" and signals.get("power_control_anomaly_ratio", 0) >= POWER_CONTROL_THRESHOLD:
+    if "power_attack" in matching_kinds and signals.get("power_control_anomaly_ratio", 0) >= POWER_CONTROL_THRESHOLD:
         scores["T0831"] = min(1.0, signals["power_control_anomaly_ratio"] / (2 * POWER_CONTROL_THRESHOLD))
     # q/(q+1 пакет) — насыщаемая мера длины очереди. За один шаг её вклад
     # дисконтирует ограниченный спектральный радиус используемого оператора.
@@ -128,9 +144,11 @@ def _classify(row, step_seconds, spectral_radius):
     if winner is not None and weights[winner] <= max(value for key, value in weights.items() if key != winner):
         winner = None
     kind = "unknown_degradation_or_attack"
-    if winner:
-        kind = next((k for k in match["matching_kinds"] if TECHNIQUE_BY_KIND.get(k) == winner), match["kind"])
-    elif match.get("kind") in {"power_attack", "bgp_hijack"}:
+    if winner == "T0831":
+        kind = "power_attack"
+    elif winner:
+        kind = next(k for k in matching_kinds if TECHNIQUE_BY_KIND.get(k) == winner)
+    elif len(matching_kinds) == 1 and match.get("kind") in {"power_attack", "bgp_hijack"}:
         kind = match["kind"]
     return {
         **row, "kind": kind, "technique_id": winner, "mitre_technique_candidates": candidates,
@@ -142,7 +160,7 @@ def _classify(row, step_seconds, spectral_radius):
 
 
 def interpret_incident(evidence, *, step_seconds, spectral_radius):
-    """Ранжировать гипотезы после спектрального анализа, по данным на шаге сигнала."""
+    """Ранжировать гипотезы по наблюдениям, доступным к моменту выдачи прогноза."""
     if not math.isfinite(spectral_radius) or spectral_radius < 0:
         raise ValueError("Спектральный радиус должен быть конечным и неотрицательным")
     rows = [_classify(item, step_seconds, spectral_radius) for item in evidence]
@@ -162,3 +180,33 @@ def interpret_incident(evidence, *, step_seconds, spectral_radius):
         "classifications": rows, "kill_chain": chain, "probability_is_calibrated": False,
         "probability_model": "equal_priors_normalized_engineering_likelihoods_with_unknown",
     }
+
+
+def observed_target_load_ranges(attack_state: dict) -> dict[str, tuple[float, float]] | None:
+    """Минимум и максимум одновременных оценок каждого узла в процентах ресурса."""
+    if "target_observations" not in attack_state:
+        return None
+    rows = attack_state["target_observations"]
+    if not isinstance(rows, (list, tuple)):
+        return {}
+    loads = {}
+    invalid_targets = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return {}
+        target = row.get("target_id")
+        if not isinstance(target, str) or not target.strip():
+            return {}
+        value = row.get("estimated_resource_utilization_percent")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+            invalid_targets.add(target)
+            continue
+        low, high = loads.get(target, (value, value))
+        loads[target] = (min(low, value), max(high, value))
+    return {node: bounds for node, bounds in loads.items() if node not in invalid_targets}
+
+
+def observed_target_loads(attack_state: dict) -> dict[str, float] | None:
+    """Максимум по узлу. У старого снимка без поля область измерений неизвестна."""
+    ranges = observed_target_load_ranges(attack_state)
+    return {node: high for node, (_, high) in ranges.items()} if ranges is not None else None

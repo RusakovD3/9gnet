@@ -1,10 +1,11 @@
 """Обнаружение по текущей телеметрии и прогноз последствий на следующем отсчёте."""
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
 from .constants import CONSEQUENCE_METRICS
-from .incident_analysis import (SENSOR_FIELDS, capture_incident_evidence, interpret_incident,
+from .incident_analysis import (capture_incident_evidence, distinct_sensor_readings, interpret_incident,
                                 observation_channel, refresh_incident_evidence)
 
 def measured_signatures(attack_state):
@@ -13,16 +14,7 @@ def measured_signatures(attack_state):
     if "signature_observations" not in attack_state:
         rows = [{"sensor_node_id": row.get("target_id"), "signals": row.get("sensor_signals")}
                 for row in attack_state.get("events", ())]
-    result = []
-    for row in rows or ():
-        if not row.get("sensor_node_id") or not isinstance(row.get("signals"), dict):
-            continue
-        signals = {key: float(value) for key, value in row["signals"].items()
-                   if key in SENSOR_FIELDS and isinstance(value, (float, int))
-                   and np.isfinite(value) and value >= 0.}
-        if any(signals.values()):
-            result.append({"sensor_node_id": str(row["sensor_node_id"]), "signals": signals})
-    return result
+    return [row for row in distinct_sensor_readings(rows or ()) if any(row["signals"].values())]
 
 
 def geometric_alarm(local, *, degraded):
@@ -47,7 +39,7 @@ def geometric_alarm(local, *, degraded):
 
 @dataclass
 class IncidentMonitor:
-    previous_channels: set = field(default_factory=set)
+    previous_channels: Counter = field(default_factory=Counter)
     pending: dict | None = None
     last_step: int | None = None
 
@@ -65,11 +57,13 @@ class IncidentMonitor:
                 due["evidence"], signatures, runtime_state, model, step_index=step,
             )
         # Сравниваются каналы измерения, а не скрытые идентификаторы сценария.
-        channels = {observation_channel(row["sensor_node_id"], row["signals"]) for row in signatures}
-        channels.update((target, ()) for target in geometric_targets)
+        channels = Counter(observation_channel(row["sensor_node_id"], row["signals"]) for row in signatures)
+        channels.update((target, ()) for target in set(geometric_targets))
         if due:
             due["continued"] = bool(due["channels"].intersection(channels))
-        new = channels - self.previous_channels
+        # При росте числа разных показаний одного канала нельзя достоверно связать
+        # старую строку с новой. На следующую выдачу сохраняются все строки этой группы.
+        new = set(channels - self.previous_channels)
         self.previous_channels = channels
         targets = sorted({target for target, _ in new})
         if new:
@@ -102,23 +96,47 @@ class IncidentMonitor:
 
 
 def issue_consequences(report, due, *, names, reference, scales, current, previous, operator,
-                       energy_matrix, revision, step_seconds, horizon_steps):
+                       energy_matrix, revision, step_seconds, horizon_steps,
+                       target_ranges=None, previous_target_ranges=None):
     """На нормированных координатах z[h+1] = K z[h] + u.
 
     При продолжающемся сигнале последний наблюдённый импульс u = z[n+1] − K z[n]
-    действует на первом интервале. Далее основной ряд продолжается свободно.
+    действует на первом интервале. Далее сетевые показатели затухают свободно.
+    Для нагрузки цели отдельно затухает превышение над нижней из её одновременных оценок.
     Например, K=0,85, z[n]=0,2 и z[n+1]=0,3 дают 0,385, затем 0,32725.
     Сценарии показывают постоянное воздействие и свободное затухание. Доли
     и проценты ограничиваются физической областью в исходных единицах.
     """
-    metrics = [name for name in CONSEQUENCE_METRICS if name in names]
+    target_metric = "OBS.maximum_target_utilization_percent"
+    scope = sorted(set(report["target_ids"]))
+    # На n+1 может появиться другой инцидент. Без привязки к узлам общий максимум
+    # (в том числе из старого формата) нельзя приписать целям этого выпуска.
+    if target_metric not in names or not set(scope).issubset(target_ranges or {}):
+        scope = []
+    report["target_utilization_ids"] = scope
+    report["target_load_assumption"] = "unavailable"
+    metrics = [name for name in CONSEQUENCE_METRICS if name in names and (name != target_metric or scope)]
     indices = [names.index(name) for name in metrics]
     block = operator[np.ix_(indices, indices)]
     p = energy_matrix[np.ix_(indices, indices)]
     base, scale = reference[indices], scales[indices]
     z = current[indices]
+    z_previous = previous[indices]
+    target_index = None
+    if scope:
+        target_index = metrics.index(target_metric)
+        low, high = np.asarray([target_ranges[t] for t in scope], dtype=float).T
+        excess = high - low
+        report["target_load_assumption"] = ("decaying_excess_above_concurrent_minimum"
+                                            if np.any(excess) else "last_measured_level")
+        report["target_load_ranges_percent"] = {t: list(target_ranges[t]) for t in scope}
+        observed = float(high.max())
+        z[target_index] = (observed - base[target_index]) / scale[target_index]
+        earlier = (max(previous_target_ranges[t][1] for t in scope)
+                   if previous_target_ranges and all(t in previous_target_ranges for t in scope) else observed)
+        z_previous[target_index] = (earlier - base[target_index]) / scale[target_index]
     continuation = due["continued"]
-    forcing = z - block @ previous[indices] if continuation else np.zeros_like(z)
+    forcing = z - block @ z_previous if continuation else np.zeros_like(z)
     projected, sustained, free = z.copy(), z.copy(), z.copy()
     upper = np.asarray([np.inf if name == "EDGE.utilization.mean" else
                         100. if name.endswith("_percent") else 1. for name in metrics])
@@ -138,6 +156,11 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
         projected = block @ projected
         if h == 1:
             projected += forcing
+        if target_index is not None:
+            # Перекрывающиеся воздействия дают несколько оценок одного узла.
+            # Нижний уровень сохраняем, превышение затухает по той же временной шкале K.
+            load = np.max(low + excess * block[target_index, target_index] ** h)
+            projected[target_index] = (load - base[target_index]) / scale[target_index]
         sustained = block @ sustained + forcing
         free = block @ free
         values = np.clip(base + projected * scale, 0., upper)

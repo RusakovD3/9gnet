@@ -169,10 +169,12 @@ def test_koopman_and_lyapunov_read_saved_values_and_use_seconds(tmp_path, monkey
     for snapshot, derivative in zip(snapshots, [-.025, 0, .025, .05]):
         snapshot["state_vector"] = {"metric_names": ["OBS.maximum_target_utilization_percent"],
                                     "vector": [30.]}
+        snapshot["attacks"]["target_observations"] = [
+            {"target_id": "A", "estimated_resource_utilization_percent": 30.}]
         snapshot["koopman"].update(lyapunov_derivative_per_second=derivative,
                                    lyapunov_remap_response_scale_per_second=.025)
     snapshots[2]["incident_forecast"] = {"status": "issued", "issued_time_seconds": 4,
-        "horizons": [{"horizon_seconds": 2, "target_time_seconds": 6,
+        "horizons": [{"horizon_seconds": 2, "target_step": 3, "target_time_seconds": 6,
                       "metrics": {"OBS.maximum_target_utilization_percent": 76.}}]}
     dynamics = {"snapshots": snapshots}
     series = charts.extract_dynamics_chart_series(dynamics)
@@ -182,7 +184,8 @@ def test_koopman_and_lyapunov_read_saved_values_and_use_seconds(tmp_path, monkey
     try:
         load, growth = (figure.axes[0] for figure in captured)
         assert growth.get_ylim() == (-1, 1)
-        np.testing.assert_array_equal(load.lines[0].get_ydata(), [30.] * 4)
+        np.testing.assert_array_equal(load.lines[0].get_xdata(), [4, 6])
+        np.testing.assert_array_equal(load.lines[0].get_ydata(), [30., 30.])
         np.testing.assert_array_equal(load.lines[1].get_xdata(), [4, 6])
         np.testing.assert_array_equal(load.lines[1].get_ydata(), [30., 76.])
         np.testing.assert_array_equal(growth.lines[0].get_xdata(), [0, 2, 4, 6])
@@ -190,6 +193,43 @@ def test_koopman_and_lyapunov_read_saved_values_and_use_seconds(tmp_path, monkey
     finally:
         for figure in captured:
             plt.close(figure)
+
+
+def test_target_load_chart_compares_fixed_issue_nodes_and_gaps(tmp_path, monkeypatch):
+    figures = []
+    monkeypatch.setattr(charts, "save_figure", lambda fig, *args, **kwargs: figures.append(fig))
+    metric = "OBS.maximum_target_utilization_percent"
+    snapshots = _snapshots()
+    samples = [{"A": 50, "B": 40}, {"A": 20, "B": 30, "C": 90}, {"B": 0, "C": 95},
+               {"A": 0, "B": 0, "C": 99}]
+    for snapshot, loads in zip(snapshots, samples):
+        snapshot["state_vector"] = {"metric_names": [metric], "vector": [max(loads.values())]}
+        snapshot["attacks"]["target_observations"] = [
+            {"target_id": node, "estimated_resource_utilization_percent": value} for node, value in loads.items()]
+    for step, predictions in [(0, [45, 35, 25]), (2, [98])]:
+        snapshots[step]["incident_forecast"] = {
+            "status": "issued", "issued_step": step, "issued_time_seconds": 2 * step,
+            "horizons": [{"horizon_seconds": 2*h, "target_step": step+h, "target_time_seconds": 2*(step+h),
+                          "metrics": {metric: pred}} for h, pred in enumerate(predictions, 1)],
+        }
+    charts._plot_koopman(snapshots, charts.RunTimeAxis.from_result({"snapshots": snapshots}),
+                         tmp_path / "target-load.png")
+    fig, = figures
+    try:
+        ax = fig.axes[0]
+        facts = [line for line in ax.lines if line.get_linestyle() == "-"]
+        forecasts = [line for line in ax.lines if line.get_linestyle() == "--"]
+        assert len(facts) == len(forecasts) == 2
+        np.testing.assert_equal(facts[0].get_ydata(), [50, 30, np.nan, 0])
+        np.testing.assert_equal(facts[1].get_xdata(), [4, 6])
+        np.testing.assert_equal(facts[1].get_ydata(), [95, 99])
+        np.testing.assert_equal(forecasts[0].get_ydata(), [50, 45, 35, 25])
+        np.testing.assert_equal(forecasts[1].get_ydata(), [95, 98])
+        assert [line.get_color() for line in facts] == [line.get_color() for line in forecasts]
+        assert facts[0].get_color() != facts[1].get_color()
+        assert any("A, B" in text.get_text() for text in ax.get_legend().get_texts())
+    finally:
+        plt.close(fig)
 
 
 def test_event_rates_and_target_sla_follow_observed_flows():
