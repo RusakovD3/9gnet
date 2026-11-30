@@ -11,7 +11,8 @@ from typing import Any
 import math
 
 from .attacks import MITRE_TACTICS_BY_TECHNIQUE
-from .l1_d0sl import weighted_sla_compliance
+from .constants import SLA_COMPLIANCE_METRICS, SLA_PRIORITY_ORDER
+from .l1_d0sl import measured_sla_ratios, measured_tier_compliance, sla_flow_count, weighted_sla_compliance
 from .models import NetworkModel, StateTensor
 
 
@@ -203,6 +204,59 @@ def critical_node_hierarchy(model: NetworkModel, *, limit: int = 12) -> list[dic
     return sorted(rows, key=lambda row: (row["kvu_rank"], row["node_id"]))[:limit]
 
 
+def _sla_priority_at_issue(tiers, horizons, horizon_seconds):
+    """Сопоставить учтённые потоки с основной траекторией, доступной при выдаче."""
+    by_grade = {}
+    complete_tiers = []
+    exposed_by_time = {}
+    rows = {row["sla_grade"]: row for row in tiers if row.get("sla_grade") in SLA_COMPLIANCE_METRICS}
+    for grade, metric in SLA_COMPLIANCE_METRICS.items():
+        row = rows.get(grade, {})
+        count = sla_flow_count(row.get("flow_count"))
+        observed = measured_tier_compliance(row)
+        minimum = None
+        when = None
+        if count:
+            curve = {}
+            for point in horizons:
+                seconds = point["horizon_seconds"]
+                value = point["metrics"].get(metric)
+                if (0 < seconds <= horizon_seconds and isinstance(value, (float, int))
+                        and not isinstance(value, bool) and 0 <= value <= 1):
+                    curve[seconds] = min(value, curve.get(seconds, value))
+            if curve:
+                minimum, when = min((value, seconds) for seconds, value in curve.items())
+            if observed is not None:
+                curve[0] = observed
+                complete_tiers.append(row)
+            for seconds, ratio in curve.items():
+                exposed_by_time.setdefault(seconds, {})[grade] = count * (1.0 - ratio)
+        available = [value for value in (observed, minimum) if value is not None]
+        by_grade[grade] = {
+            "flow_count": count, "observed_compliance": observed,
+            "forecast_minimum_compliance": minimum, "forecast_minimum_horizon_seconds": when,
+            "deficit": round(1.0 - min(available), 12) if available else None,
+        }
+    first_at_risk = next((grade for grade in SLA_PRIORITY_ORDER if by_grade[grade]["deficit"]), None)
+    priority = {"order": list(SLA_PRIORITY_ORDER), "first_at_risk": first_at_risk, "by_grade": by_grade}
+    return priority, exposed_by_time, weighted_sla_compliance(complete_tiers)
+
+
+def _residual_sla_deficit(by_grade, exposed_by_time, multiplier, effectiveness):
+    """В каждом отсчёте распределить эффект по приоритету, затем взять худшую долю класса."""
+    worst = {}
+    for exposed in exposed_by_time.values():
+        remaining_capacity = effectiveness * math.fsum(exposed.values()) * multiplier
+        for grade in SLA_PRIORITY_ORDER:
+            if grade in exposed:
+                loss = exposed[grade] * multiplier
+                covered = min(remaining_capacity, loss)
+                remaining_capacity -= covered
+                residual = (loss - covered) / by_grade[grade]["flow_count"]
+                worst[grade] = max(worst.get(grade, 0.), residual)
+    return {grade: round(value, 12) for grade, value in worst.items()}
+
+
 def evaluate_defense_game(
     model: NetworkModel,
     *,
@@ -210,6 +264,7 @@ def evaluate_defense_game(
     threat_pressure: float,
     matrix_koopman_pressure: float,
     sla_tiers: list[dict[str, Any]] | None = None,
+    forecast_horizons: list[dict[str, Any]] | None = None,
     classifications: list[dict[str, Any]] | None = None,
     horizon_seconds: float = 20.0,
 ) -> dict[str, Any]:
@@ -224,9 +279,15 @@ def evaluate_defense_game(
     hierarchy = critical_node_hierarchy(model, limit=100)
     max_gold = max((row["gold_subscriber_count"] for row in hierarchy), default=0)
     target_rows = []
+    gold_paths = {}
     for target_id in target_ids:
         attrs = model.graph.nodes[target_id] if target_id in model.graph else {}
         protection = attrs.get("critical_protection", {})
+        # Один поток может одновременно учитываться как транзитный и обслуживаемый.
+        gold_flows = max(protection.get("gold_transit_flow_count", 0), protection.get("gold_service_flow_count", 0),
+                         int(attrs.get("level") == "L1" and attrs.get("sla_grade") == "gold"))
+        if gold_flows:
+            gold_paths[target_id] = gold_flows
         target_rows.append(
             {
                 "target_id": target_id,
@@ -249,7 +310,8 @@ def evaluate_defense_game(
         default=(0.25 if hierarchy else 0.0),
     )
     target_criticality = min(1.0, max(0.0, target_criticality))
-    compliance = weighted_sla_compliance(sla_tiers or [])
+    priority, exposed, compliance = _sla_priority_at_issue(sla_tiers or [], forecast_horizons or [], horizon_seconds)
+    priority["gold_path_target_ids"] = sorted(gold_paths, key=lambda target: (-gold_paths[target], target))
     sla_risk = 1.0 - compliance if compliance is not None else None
     effective_threat = min(
         1.0,
@@ -287,21 +349,22 @@ def evaluate_defense_game(
                     "attacker_action": attack_name,
                     "defender_payoff": round(1.0 - damage - action_cost, 6),
                     "attacker_payoff": round(damage, 6),
+                    "residual_sla_deficit": _residual_sla_deficit(priority["by_grade"], exposed,
+                                                                 attack_multiplier, effectiveness),
                 }
             )
 
     return {
         "model": "finite_defender_attacker_normal_form_game",
         "semantics_ru": (
-            "Для каждой меры сравниваются ущерб и стоимость при трёх вариантах нагрузки. "
-            "При единой распознанной технике арбитр выбирает чистое равновесие Нэша, если оно есть. "
-            "Из равновесий выбирается наибольший выигрыш защитника, при равенстве — менее затратная "
-            "мера, затем первая пара кодов меры и сценария по алфавиту. "
-            "В остальных случаях критерий Вальда выбирает наибольший из минимальных выигрышей. "
-            "Взвешенный показатель SLA использует веса классов 3/2/1. "
-            "Порядок проверки услуг человеком задаётся отдельно."
+            "Арбитр сравнивает остаточные доли нарушений по очереди для Gold, Silver и Bronze. "
+            "При равенстве сравнивает выигрыш с учётом ущерба и затрат. Для единой распознанной "
+            "техники выбирает чистое равновесие Нэша, если оно есть. В остальных случаях выбирает "
+            "лучшую гарантию по Вальду."
         ),
+        "sla_priority": priority,
         "scenario_multipliers": dict(attacker_actions),
+        "assumed_effectiveness_by_action": {name: effect for name, effect, _, _ in defender_actions},
         "economics": {
             "horizon_seconds": horizon_seconds, "unit": "model_cost_points",
             "budget_points": budget_points, "costs_by_action": costs,
@@ -323,17 +386,28 @@ def evaluate_defense_game(
 def _solve_defense_game(matrix: list[dict[str, Any]], costs: dict[str, float], *,
                         target_ids: list[str], classifications: list[dict[str, Any]]) -> dict[str, Any]:
     """Решить конечную биматричную игру по таблице выигрышей и измеренным классификациям."""
-    # Все сравнения используют одни и те же значения, записанные в выходной таблице.
+    grades = [grade for grade in SLA_PRIORITY_ORDER if grade in matrix[0].get("residual_sla_deficit", {})]
+
+    def defender_rank(cell):
+        """Меньший кортеж лучше. После дефицитов SLA сравнивается выигрыш с учётом цены."""
+        deficits = cell.get("residual_sla_deficit", {})
+        return tuple(deficits[grade] for grade in grades) + (-cell["defender_payoff"],)
+
+    # Оба участника сравнивают исходы при фиксированном выборе другого участника.
     scenarios = {cell["attacker_action"] for cell in matrix}
-    defender_best = {scenario: max(cell["defender_payoff"] for cell in matrix if cell["attacker_action"] == scenario)
+    defender_best = {scenario: min(defender_rank(cell) for cell in matrix if cell["attacker_action"] == scenario)
                      for scenario in scenarios}
-    attacker_best = {action: max(cell["attacker_payoff"] for cell in matrix if cell["defender_action"] == action)
-                     for action in costs}
-    pure_equilibria = [cell for cell in matrix if cell["defender_payoff"] == defender_best[cell["attacker_action"]]
+    # При равенстве худших исходов Вальда выбирается первый код сценария.
+    ordered = sorted(matrix, key=lambda cell: cell["attacker_action"])
+    by_action = {action: [cell for cell in ordered if cell["defender_action"] == action] for action in costs}
+    attacker_best = {action: max(cell["attacker_payoff"] for cell in outcomes) for action, outcomes in by_action.items()}
+    pure_equilibria = [cell for cell in matrix if defender_rank(cell) == defender_best[cell["attacker_action"]]
                        and cell["attacker_payoff"] == attacker_best[cell["defender_action"]]]
-    worst_case = {action: min(cell["defender_payoff"] for cell in matrix if cell["defender_action"] == action)
-                  for action in costs}
-    wald_action = min(costs, key=lambda action: (-worst_case[action], costs[action], action))
+    worst_outcomes = {action: max(outcomes, key=defender_rank) for action, outcomes in by_action.items()}
+    wald_action = min(costs, key=lambda action: (defender_rank(worst_outcomes[action]), costs[action], action))
+    # Скалярный минимакс потерь сравнивает наихудшие денежно-рисковые выигрыши каждой меры.
+    worst_case = {action: min(cell["defender_payoff"] for cell in outcomes) for action, outcomes in by_action.items()}
+    minimax_action = min(costs, key=lambda action: (-worst_case[action], costs[action], action))
 
     targets = set(target_ids)
     rows = [row for row in classifications if row.get("target_id") in targets]
@@ -355,17 +429,17 @@ def _solve_defense_game(matrix: list[dict[str, Any]], costs: dict[str, float], *
 
     if reason == "recognized_technique":
         mode = "pure_nash"
-        selected = min(pure_equilibria, key=lambda cell: (-cell["defender_payoff"], costs[cell["defender_action"]],
+        selected = min(pure_equilibria, key=lambda cell: (defender_rank(cell), costs[cell["defender_action"]],
                                                           cell["defender_action"], cell["attacker_action"]))
     else:
         mode = "wald_maximin_fixed_load_scenarios"
-        selected = min((cell for cell in matrix if cell["defender_action"] == wald_action),
-                       key=lambda cell: (cell["defender_payoff"], cell["attacker_action"]))
+        selected = worst_outcomes[wald_action]
     return {
         "pure_nash_equilibria": pure_equilibria,
-        "wald_maximin": {"action": wald_action, "worst_payoff_by_action": worst_case},
+        "wald_maximin": {"action": wald_action, "worst_payoff_by_action": worst_case,
+                         "worst_outcome_by_action": worst_outcomes},
         "minimax_loss": {
-            "action": wald_action, "value": round(1.0 - worst_case[wald_action], 6),
+            "action": minimax_action, "value": round(1.0 - worst_case[minimax_action], 6),
             "worst_loss_by_action": {key: round(1.0 - value, 6) for key, value in worst_case.items()},
         },
         "equilibrium_found": bool(pure_equilibria),
@@ -420,10 +494,12 @@ def build_state_vector(
     observation = observation or {}
     attacks = observation.get("attacks", {})
     traffic = observation.get("traffic", {})
-    sla_tiers = {
-        str(item.get("sla_grade")): item
-        for item in attacks.get("sla_restoration", {}).get("tiers", [])
-    }
+    ratios = measured_sla_ratios(attacks)
+    missing = [axis for grade, axis in SLA_COMPLIANCE_METRICS.items() if ratios[grade] is None]
+    if ratios["gold"] is None:
+        missing.append("OBS.gold_delivery_ratio")
+    # Единицы сохраняют размерность исправного эталона; доступность хранится отдельно.
+    sla_values = {grade: value if value is not None else 1.0 for grade, value in ratios.items()}
     observed_names = [
         "OBS.legitimate_loss_ratio", "OBS.legitimate_delivery_ratio",
         "OBS.gold_sla_compliance_ratio",
@@ -446,7 +522,7 @@ def build_state_vector(
     observed_vector = [
         float(attacks.get("legitimate_loss_ratio", traffic.get("observed_loss_ratio", 0.0))),
         float(attacks.get("legitimate_delivery_ratio", 1.0)),
-        float(attacks.get("gold_sla_compliance_ratio", 1.0)),
+        sla_values["gold"],
         float(attacks.get("maximum_target_utilization_percent", 0.0)),
         float(attacks.get("suspicious_source_count", 0.0)),
         float(attacks.get("source_entropy_ratio", 0.0)),
@@ -465,25 +541,16 @@ def build_state_vector(
         float((state_hausdorff or {}).get("coordinate_hausdorff_distance") or 0.0),
         # Зарезервированные оси прежней схемы: управление удалено.
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        _tier_compliance_ratio(sla_tiers, "gold"),
-        _tier_compliance_ratio(sla_tiers, "silver"),
-        _tier_compliance_ratio(sla_tiers, "bronze"),
+        sla_values["gold"], sla_values["silver"], sla_values["bronze"],
     ]
     return {
+        **({"unavailable_metric_names": missing} if missing else {}),
         "metric_names": metric_names + observed_names + ["OBS.normal_arrival_rate_pps",
             "OBS.dns_query_pressure_ratio", "OBS.application_work_pressure_ratio"],
         "vector": vector + observed_vector + [float(traffic.get("normal_arrival_rate_pps", 0.0)),
             float(attacks.get("dns_query_pressure_ratio", 0.0)),
             float(attacks.get("application_work_pressure_ratio", 0.0))],
     }
-
-
-def _tier_compliance_ratio(tiers: dict[str, dict[str, Any]], grade: str) -> float:
-    """Вернуть долю SLA-совместимых потоков уровня, сохранив идеальный t0=1."""
-    tier = tiers.get(grade)
-    if not tier:
-        return 1.0
-    return float(tier.get("sla_compliant_flow_count", 0.0)) / max(float(tier.get("flow_count", 0.0)), 1.0)
 
 
 def remap_pressure_from_tensors(
@@ -523,12 +590,13 @@ def remap_pressure_from_tensors(
     return round(pressure, 6)
 
 
-def _attack_signals(observation: dict[str, Any]) -> dict[str, float]:
+def _attack_signals(observation: dict[str, Any]) -> dict[str, float | None]:
     attacks = observation.get("attacks", {})
     utilization = float(attacks.get("maximum_target_utilization_percent", 0.0)) / 100.0
     loss = float(attacks.get("legitimate_loss_ratio", 0.0))
-    gold_compliance = float(attacks.get("gold_sla_compliance_ratio", 1.0))
-    attack_pressure = min(1.0, max(0.0, utilization, loss * 4.0, 1.0 - gold_compliance))
+    gold_compliance = measured_sla_ratios(attacks)["gold"]
+    gold_deficit = 1.0 - gold_compliance if gold_compliance is not None else 0.0
+    attack_pressure = min(1.0, max(0.0, utilization, loss * 4.0, gold_deficit))
     return {
         "attack_pressure": round(attack_pressure, 6),
         "gold_sla_compliance_ratio": gold_compliance,

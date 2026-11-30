@@ -43,6 +43,8 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
                       "classifications": interpretation.get("classifications", []),
                       "kill_chain": interpretation.get("kill_chain", []),
                       "game_theory": incident.get("game_theory", {}),
+                      "primary_action_ru": recommendation.get("primary_action_ru"),
+                      "source_confirmation_required": recommendation.get("source_confirmation_required"),
                       "steps_ru": recommendation.get("steps_ru", []),
                       "response_stage": recommendation.get("response_stage"),
                       "source_confirmed": snapshot.get("arbitrator", {}).get("trigger_card", {}).get("source_confirmed", False)})

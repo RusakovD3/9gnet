@@ -186,12 +186,10 @@ class SecurityPanel:
         requires = rec.get("requires_human_action")
         title = "НУЖНО РЕШЕНИЕ ЧЕЛОВЕКА" if requires else "ДЕЙСТВИЯ · НАБЛЮДЕНИЕ"
         ax = self._base("recommendations", title, AMBER if requires else GREEN)
-        ax.text(.03, .79, "Для текущего шага · приоритет: золотой → серебряный → бронзовый",
-                color=MUTED, fontsize=8.8, va="top")
         lines = self._recommendation_lines()
         self.recommendation_offset = min(self.recommendation_offset, max(0, len(lines) - 6))
         visible = lines[self.recommendation_offset:self.recommendation_offset + 6]
-        ax.text(.03, .67, "\n".join(visible), fontsize=9.7, color=TEXT, va="top", linespacing=1.35)
+        ax.text(.03, .78, "\n".join(visible), fontsize=9.7, color=TEXT, va="top", linespacing=1.35)
         suffix = f"Строки {self.recommendation_offset + 1}–{min(len(lines), self.recommendation_offset + 6)} из {len(lines)} · колесо / клик ‹ ›"
         ax.text(.03, .08, suffix, color=MUTED, fontsize=8.5, va="bottom")
         ax.text(.97, .08, "‹    ›", color=BLUE, fontsize=12, ha="right", va="bottom")

@@ -214,11 +214,14 @@ def test_unclassified_targets_and_candidates_do_not_enable_nash():
     assert arbitrator.evaluate_defense_game(MODEL, **args, classifications=[partial])["selection_reason"] == "mixed_classifications"
 
 
-def _solve_example(payoffs, *, costs=(0.1, 0.1), technique="T1046", reverse=False):
+def _solve_example(payoffs, *, costs=(0.1, 0.1), technique="T1046", reverse=False, deficits=None):
     cells = [
         {"defender_action": action, "attacker_action": scenario, "defender_payoff": defender, "attacker_payoff": attacker}
         for (action, scenario), (defender, attacker) in zip([("A", "X"), ("A", "Y"), ("B", "X"), ("B", "Y")], payoffs)
     ]
+    if deficits is not None:
+        for cell, deficit in zip(cells, deficits):
+            cell["residual_sla_deficit"] = deficit
     return arbitrator._solve_defense_game(
         cells[::-1] if reverse else cells, dict(zip(("A", "B"), costs)),
         target_ids=["C1"], classifications=[{"target_id": "C1", "technique_id": technique}],
@@ -254,3 +257,59 @@ def test_no_pure_nash_equilibrium_uses_wald_even_for_a_recognized_technique():
     assert (game["selection_mode"], game["selection_reason"]) == ("wald_maximin_fixed_load_scenarios", "no_pure_equilibrium")
     assert game["recommended_action"] == game["wald_maximin"]["action"]
     assert game["selected"]["defender_payoff"] == 0
+
+
+@pytest.mark.parametrize(("a", "b"), [
+    ({"bronze": 0., "silver": 0., "gold": .02}, {"bronze": 1., "silver": 1., "gold": .01}),
+    ({"gold": .2, "silver": .1, "bronze": 0.}, {"gold": .2, "silver": .09, "bronze": 1.}),
+    ({"bronze": 0., "silver": .1}, {"bronze": 1., "silver": .09}),
+    ({"bronze": .1}, {"bronze": .09}),
+])
+def test_best_responses_and_wald_respect_available_service_priority_before_payoff(a, b):
+    # A приносит больше денег при обоих сценариях. B лучше по первому различающемуся классу.
+    payoffs = [(.95, 1), (.9, 0), (.4, 0), (.3, 1)]
+    for technique in ("T1046", None):
+        game = _solve_example(payoffs, technique=technique, deficits=[a, a, b, b])
+        assert game["recommended_action"] == "B"
+        assert game["selected"]["attacker_action"] == "Y"
+        assert [(cell["defender_action"], cell["attacker_action"]) for cell in game["pure_nash_equilibria"]] == [("B", "Y")]
+        assert game["wald_maximin"]["action"] == "B"
+        assert game["minimax_loss"]["action"] == "A"
+        assert game["minimax_loss"]["value"] == pytest.approx(.1)
+
+
+def test_nash_prefers_lower_gold_deficit_among_two_equilibria_before_payoff_or_price():
+    payoffs = [(.9, 1), (.85, 0), (.3, 0), (.4, 1)]
+    deficits = [{"gold": x} for x in (.1, .3, .2, .05)]
+    for reverse in (False, True):
+        game = _solve_example(payoffs, deficits=deficits, costs=(.01, .6), reverse=reverse)
+        assert {(c["defender_action"], c["attacker_action"]) for c in game["pure_nash_equilibria"]} == {
+            ("A", "X"), ("B", "Y")}
+        assert game["recommended_action"] == "B" and game["selected"]["attacker_action"] == "Y"
+
+
+def test_wald_uses_one_real_worst_scenario_per_action_and_keeps_economic_minimax_separate():
+    payoffs = [(.9, 1), (.1, 0), (.8, 0), (.7, 1)]
+    deficits = [dict(gold=.2, silver=0., bronze=0.), dict(gold=.19, silver=1., bronze=1.),
+                dict(gold=.2, silver=.1, bronze=0.), dict(gold=.2, silver=.1, bronze=.1)]
+    for reverse in (False, True):
+        game = _solve_example(payoffs, deficits=deficits, technique=None, reverse=reverse)
+        wald = game["wald_maximin"]
+        # X опаснее для Gold у A; именно его Silver=0 сравнивается с Silver=.1 у B/Y.
+        assert game["recommended_action"] == wald["action"] == "A"
+        assert game["selected"] == wald["worst_outcome_by_action"]["A"]
+        assert {a: c["attacker_action"] for a, c in wald["worst_outcome_by_action"].items()} == {"A": "X", "B": "Y"}
+        assert wald["worst_outcome_by_action"]["A"]["residual_sla_deficit"] == deficits[0]
+        assert wald["worst_payoff_by_action"] == {"A": .1, "B": .7}
+        assert game["minimax_loss"]["action"] == "B" and game["minimax_loss"]["value"] == pytest.approx(.3)
+
+
+def test_wald_tied_guarantees_use_stable_scenario_cost_then_action_also_without_sla():
+    payoffs = [(.5, 1)] * 4
+    for deficits in (None, [{}] * 4, [{"silver": .2}] * 4):
+        for reverse in (False, True):
+            for costs, expected in (((.2, .1), "B"), ((.2, .2), "A")):
+                game = _solve_example(payoffs, deficits=deficits, technique=None, reverse=reverse, costs=costs)
+                assert (game["recommended_action"], game["selected"]["attacker_action"]) == (expected, "X")
+                assert game["minimax_loss"]["action"] == expected
+                assert game["wald_maximin"]["worst_outcome_by_action"][expected] == game["selected"]

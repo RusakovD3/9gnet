@@ -24,6 +24,7 @@ from .attack_signatures import (
     MITRE_T1110_001_ATTEMPTS_PER_SECOND, SIGNATURE_LIMITS, flood_fields,
 )
 from .models import NetworkModel
+from .constants import SLA_PRIORITY_ORDER
 from .routing import has_data_path, shortest_data_path
 from .service_catalog import LL_HLS_PIPELINE_DELAY_MS
 from .transport_queue import apply_transport_queues
@@ -579,7 +580,7 @@ TRAFFIC_SERVICE_NODES = {
 
 
 # Порядок отчёта по классам услуг.
-SLA_RESTORATION_PRIORITY = {"gold": 1, "silver": 2, "bronze": 3}
+SLA_RESTORATION_PRIORITY = {grade: rank for rank, grade in enumerate(SLA_PRIORITY_ORDER, 1)}
 
 # Не паспортные значения Cisco/Dell, а калибруемые пороги стенда для трафика,
 # адресованного самой цели (control plane, приложение, SYN backlog). Линейная
@@ -3298,7 +3299,7 @@ def _sensor_summary(signals: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _sla_restoration_summary(model: NetworkModel, flows: list[dict[str, Any]]) -> dict[str, Any]:
     tiers: list[dict[str, Any]] = []
-    for grade in ("gold", "silver", "bronze"):
+    for grade in SLA_PRIORITY_ORDER:
         all_grade_flows = [flow for flow in flows if flow.get("sla_grade") == grade]
         excluded = [
             flow

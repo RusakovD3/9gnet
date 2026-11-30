@@ -99,16 +99,18 @@ def test_partial_coverage_uses_observed_populations_and_paired_errors():
     target, load = "OBS.maximum_target_utilization_percent", "EDGE.utilization.mean"
     names = [loss, delivery, gold, silver, target, load]
     rows = [
-        (1, [.2, .8, .7, 1., 95., .5], 100, 8, 0, [("A", 40), ("B", 95)]),
+        (1, [.2, .8, .7, 1., 95., .5], 100, 10, 0, [("A", 40), ("B", 95)]),
         (2, [0., 0., 1., .9, 0., 1.2], 0, 0, 10, []),
-        (3, [.25, .75, .9, 1., 95., .8], 100, 8, 10, [("A", 65), ("B", 95)]),
+        (3, [.25, .75, .9, 1., 95., .8], 100, 10, 10, [("A", 65), ("B", 95)]),
     ]
     snapshots = [{"step_index": i, "time_seconds": i, "state_vector": {"metric_names": names, "vector": values},
                   "attacks": {"legitimate_packet_count": packets, "target_observations": [
                                   {"target_id": node, "estimated_resource_utilization_percent": load_pct}
                                   for node, load_pct in targets],
-                              "sla_restoration": {"tiers": [{"sla_grade": "gold", "flow_count": g},
-                                                            {"sla_grade": "silver", "flow_count": s}]}}}
+                              "sla_restoration": {"tiers": [{"sla_grade": "gold", "flow_count": g,
+                                                             "sla_compliant_flow_count": round(values[2] * g)},
+                                                            {"sla_grade": "silver", "flow_count": s,
+                                                             "sla_compliant_flow_count": round(values[3] * s)}]}}}
                  for i, values, packets, g, s, targets in rows]
     forecasts = dict(zip(names, [.15, .85, .8, .95, 55., .9]))
     snapshots[0]["incident_forecast"] = {"status": "issued", "issued_step": 1, "issued_time_seconds": 1,

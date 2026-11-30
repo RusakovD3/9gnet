@@ -97,7 +97,8 @@ class IncidentMonitor:
 
 def issue_consequences(report, due, *, names, reference, scales, current, previous, operator,
                        energy_matrix, revision, step_seconds, horizon_steps,
-                       target_ranges=None, previous_target_ranges=None):
+                       target_ranges=None, previous_target_ranges=None,
+                       unavailable_metrics=(), previously_unavailable_metrics=()):
     """На нормированных координатах z[h+1] = K z[h] + u.
 
     При продолжающемся сигнале последний наблюдённый импульс u = z[n+1] − K z[n]
@@ -115,7 +116,8 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
         scope = []
     report["target_utilization_ids"] = scope
     report["target_load_assumption"] = "unavailable"
-    metrics = [name for name in CONSEQUENCE_METRICS if name in names and (name != target_metric or scope)]
+    metrics = [name for name in CONSEQUENCE_METRICS
+               if name in names and name not in unavailable_metrics and (name != target_metric or scope)]
     indices = [names.index(name) for name in metrics]
     block = operator[np.ix_(indices, indices)]
     p = energy_matrix[np.ix_(indices, indices)]
@@ -137,6 +139,8 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
         z_previous[target_index] = (earlier - base[target_index]) / scale[target_index]
     continuation = due["continued"]
     forcing = z - block @ z_previous if continuation else np.zeros_like(z)
+    if previously_unavailable_metrics:
+        forcing[np.isin(metrics, list(previously_unavailable_metrics))] = 0.
     projected, sustained, free = z.copy(), z.copy(), z.copy()
     upper = np.asarray([np.inf if name == "EDGE.utilization.mean" else
                         100. if name.endswith("_percent") else 1. for name in metrics])

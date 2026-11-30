@@ -10,6 +10,64 @@ from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
 
+def test_missing_sla_counter_cannot_create_an_outage_in_forecast_game_or_report():
+    from src.gnet9.arbitrator import build_state_vector, evaluate_defense_game
+    from src.gnet9.run_report import evaluate_consequences
+
+    model = GNetBaselineBuilder().build()
+    silver = "OBS.silver_delivery_ratio"
+    gold = "OBS.gold_sla_compliance_ratio"
+    sig = [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .8}}]
+    def frame(step, passed, signal=False):
+        tiers = [{"sla_grade": grade, "flow_count": 10.0, "sla_compliant_flow_count": 10}
+                 for grade in ("gold", "silver", "bronze")]
+        if passed is None:
+            tiers[1].pop("sla_compliant_flow_count")
+        else:
+            tiers[1]["sla_compliant_flow_count"] = passed
+        attacks = {"sla_restoration": {"tiers": tiers}, "signature_observations": sig if signal else []}
+        vector = build_state_vector({}, observation={"attacks": attacks})
+        return {"step_index": step, "time_seconds": step * 2, "attacks": attacks, "state_vector": vector}
+
+    frames = [frame(0, 10), frame(1, None), frame(2, 10), frame(3, None, True), frame(4, None, True),
+              frame(5, 10), frame(6, None, True), frame(7, 5, True), frame(8, 11)]
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, frames[0]["state_vector"], step_seconds=2)
+    for f in frames:
+        analysis = analyzer.analyze_step(model, f["state_vector"], attack_state=f["attacks"],
+                                         step_index=f["step_index"], time_seconds=f["time_seconds"])
+        f["analysis"] = analysis
+        f["incident_forecast"] = analysis["incident_forecast"]
+    missing = frames[4]["incident_forecast"]
+    assert silver in frames[4]["state_vector"]["unavailable_metric_names"]
+    assert all(silver not in p[key] for p in missing["horizons"] for key in ("metrics", "sustained_metrics", "unforced_metrics"))
+    assert missing["consequence_pressure"] == 0.
+    for step in (1, 2):
+        assert not frames[step]["analysis"]["nominal_training"]["transition_accepted"]
+        assert frames[step]["analysis"]["lyapunov_delta"] == 0.
+    game = evaluate_defense_game(model, target_ids=["C1"], threat_pressure=0., matrix_koopman_pressure=0.,
+                                 sla_tiers=frames[4]["attacks"]["sla_restoration"]["tiers"],
+                                 forecast_horizons=missing["horizons"])
+    assert game["sla_priority"]["by_grade"]["silver"]["deficit"] is None
+    restored = frames[7]["incident_forecast"]["horizons"][0]
+    assert restored["metrics"][silver] == restored["unforced_metrics"][silver] == pytest.approx(1. - .5 * .85)
+    assert frames[7]["analysis"]["lyapunov_delta"] == 0.
+    score = evaluate_consequences(frames)
+    assert silver not in score["records"][-1]["horizons"][0]["observed_metrics"]
+    assert gold in score["records"][-1]["horizons"][0]["observed_metrics"]
+    current = frame(0, 10)["attacks"]
+    current["sla_restoration"]["tiers"][0]["sla_compliant_flow_count"] = 7.
+    state = build_state_vector({}, observation={"attacks": current})
+    assert dict(zip(state["metric_names"], state["vector"]))[gold] == .7
+    current["gold_sla_compliance_ratio"] = .99
+    state = build_state_vector({}, observation={"attacks": current})
+    assert dict(zip(state["metric_names"], state["vector"]))[gold] == .7
+    old_state = {"metric_names": [gold], "vector": [1.]}
+    recorded = [{"step_index": n, "time_seconds": n, "state_vector": old_state, "attacks": current} for n in (1, 2)]
+    recorded[0]["incident_forecast"] = {"status": "issued", "issued_step": 1, "issued_time_seconds": 1,
+        "horizons": [{"horizon_seconds": 1, "target_step": 2, "target_time_seconds": 2, "metrics": {gold: .7}}]}
+    assert evaluate_consequences(recorded)["by_horizon_seconds"]["1"]["metrics"][gold]["mae"] == 0.
+
+
 @pytest.mark.parametrize("period", [1, 2, 5, 10])
 def test_free_recovery_after_twenty_seconds_is_independent_of_sample_period(period):
     model = GNetBaselineBuilder().build()

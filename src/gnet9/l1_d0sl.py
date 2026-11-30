@@ -30,6 +30,30 @@ class SlaGrade(str, Enum):
 SLA_GRADE_WEIGHTS = {"gold": 3, "silver": 2, "bronze": 1}
 
 
+def sla_flow_count(value):
+    """Неотрицательное целое число потоков в снимке, включая измеренный ноль."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def measured_tier_compliance(tier):
+    """Доля выполнения SLA для учтённого класса, когда известны оба счётчика."""
+    count = sla_flow_count(tier.get("flow_count"))
+    passed = sla_flow_count(tier.get("sla_compliant_flow_count"))
+    return passed / count if count and passed is not None and passed <= count else None
+
+
+def measured_sla_ratios(attacks):
+    tiers = {tier.get("sla_grade"): tier for tier in attacks.get("sla_restoration", {}).get("tiers", [])}
+    ratios = {grade: measured_tier_compliance(tiers.get(grade, {})) for grade in SLA_GRADE_WEIGHTS}
+    gold = attacks.get("gold_sla_compliance_ratio")
+    if ("gold" not in tiers and isinstance(gold, (int, float))
+            and not isinstance(gold, bool) and 0 <= gold <= 1):
+        ratios["gold"] = float(gold)
+    return ratios
+
+
 def weighted_sla_compliance(tiers: list[dict[str, Any]]) -> float | None:
     """Безразмерная доля соблюдения SLA по счётчикам 0 ≤ compliant ≤ flow_count.
 

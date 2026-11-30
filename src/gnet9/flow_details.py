@@ -176,7 +176,7 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
 
     recommendation = snapshot.get("arbitrator", {}).get("recommendation", {})
     steps = recommendation.get("steps_ru", [])
-    actions = [steps[2] if len(steps) > 2 else steps[0] if steps else "Продолжайте наблюдение.",
+    actions = [recommendation.get("primary_action_ru") or (steps[0] if steps else "Продолжайте наблюдение."),
                "Полный список: run_summary.md",
                "Структура сети и маршруты фиксированы."]
 

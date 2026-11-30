@@ -17,7 +17,12 @@ def describe_defense_choice(game: dict[str, Any], action: str) -> str:
         "wald_maximin_fixed_load_scenarios": " по критерию Вальда",
     }.get(game.get("selection_mode"), "")
     message = f"Рекомендация человеку{criterion} — {ACTION_DISPLAY_NAMES.get(action, action)}."
-    return " ".join(filter(None, (message, game.get("selection_reason_ru"))))
+    priority = game.get("sla_priority", {})
+    ranked = [grade.title() for grade in priority.get("order", ())
+              if priority.get("by_grade", {}).get(grade, {}).get("deficit") is not None]
+    ordering = ("Меры сравниваются по остаточным дефицитам SLA в порядке " + " → ".join(ranked)
+                + ". При равных дефицитах учитываются совокупный ущерб и стоимость меры.") if ranked else ""
+    return " ".join(filter(None, (message, game.get("selection_reason_ru"), ordering)))
 
 
 def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
@@ -117,6 +122,7 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
                     "selection_mode": game.get("selection_mode"),
                     "selection_reason": game.get("selection_reason"),
                     "recommended_action": game.get("recommended_action"),
+                    "sla_priority": game.get("sla_priority"),
                     "selected_load": selected_load,
                     "worst_case_load": selected_load if game.get("selection_mode") == "wald_maximin_fixed_load_scenarios" else None,
                     "scenario_multipliers": game.get("scenario_multipliers"),

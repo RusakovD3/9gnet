@@ -92,6 +92,53 @@ def test_reference_scenarios_select_best_worst_case_and_separate_service_priorit
     assert game["selected"]["defender_payoff"] == max(game["wald_maximin"]["worst_payoff_by_action"].values())
 
 
+def test_priority_uses_the_worst_issued_sla_and_assigns_shared_protection_to_gold_first():
+    # Один из десяти Gold и пять из десяти Silver могут нарушить SLA; у Bronze уже десять нарушений.
+    tiers = [{"sla_grade": grade, "flow_count": 10, "sla_compliant_flow_count": passed}
+             for grade, passed in (("bronze", 0), ("silver", 10), ("gold", 10))]
+    forecast = [{"horizon_seconds": h, "metrics": {"OBS.gold_sla_compliance_ratio": gold,
+                 "OBS.silver_delivery_ratio": silver, "OBS.bronze_delivery_ratio": 0.}}
+                for h, gold, silver in ((20, .9, .7), (5, 1., .8), (10, .9, .5))]
+    game = evaluate_defense_game(MODEL, target_ids=["C1"], threat_pressure=.2, matrix_koopman_pressure=0,
+                                 sla_tiers=tiers, forecast_horizons=forecast)
+    priority = game["sla_priority"]
+    assert priority["first_at_risk"] == "gold" and priority["gold_path_target_ids"] == ["C1"]
+    assert priority["by_grade"]["gold"]["forecast_minimum_horizon_seconds"] == 10
+    assert priority["by_grade"]["bronze"]["deficit"] == 1.
+    cell = next(c for c in game["payoff_matrix"] if c["defender_action"] == "VERIFY_INCIDENT"
+                and c["attacker_action"] == "ESCALATE")
+    # 12% от 16 потоков = 1,92. Весь Gold и ещё 0,92 потока Silver укладываются в этот объём.
+    assert cell["residual_sla_deficit"] == {"gold": 0., "silver": .408, "bronze": 1.}
+
+
+def test_later_bronze_losses_cannot_increase_protection_available_to_gold_at_five_seconds():
+    tiers = [{"sla_grade": grade, "flow_count": n, "sla_compliant_flow_count": n}
+             for grade, n in (("gold", 1), ("bronze", 100))]
+    forecast = [{"horizon_seconds": t, "metrics": {"OBS.gold_sla_compliance_ratio": g,
+                 "OBS.bronze_delivery_ratio": b}} for t, g, b in ((5, 0., 1.), (20, 1., 0.))]
+    game = evaluate_defense_game(MODEL, target_ids=[], threat_pressure=1, matrix_koopman_pressure=0,
+                                 sla_tiers=tiers, forecast_horizons=forecast)
+    cell = next(c for c in game["payoff_matrix"] if c["defender_action"] == "VERIFY_INCIDENT"
+                and c["attacker_action"] == "ESCALATE")
+    # В каждый из двух моментов под риском ровно один класс. Защищается 12% его объёма.
+    assert cell["residual_sla_deficit"] == {"gold": .88, "bronze": .88}
+
+
+def test_priority_excludes_unassessed_classes_and_forecasts_outside_the_decision_horizon():
+    tiers = [{"sla_grade": "silver", "flow_count": 4, "sla_compliant_flow_count": 4},
+             {"sla_grade": "gold", "flow_count": 0, "sla_compliant_flow_count": 0}]
+    forecast = [{"horizon_seconds": h, "metrics": {"OBS.gold_sla_compliance_ratio": 0.,
+                 "OBS.bronze_delivery_ratio": 0., "OBS.silver_delivery_ratio": value}}
+                for h, value in ((0, 0.), (5, .75), (25, 0.))]
+    game = evaluate_defense_game(MODEL, target_ids=[], threat_pressure=0., matrix_koopman_pressure=0.,
+                                 sla_tiers=tiers, forecast_horizons=forecast, horizon_seconds=20.)
+    priority = game["sla_priority"]
+    assert priority["first_at_risk"] == "silver"
+    assert priority["by_grade"]["silver"]["deficit"] == .25
+    assert all(priority["by_grade"][grade]["deficit"] is None for grade in ("gold", "bronze"))
+    assert all(set(cell["residual_sla_deficit"]) == {"silver"} for cell in game["payoff_matrix"])
+
+
 def test_attack_catalog_binds_vvh_tth_to_target_capacity_profile() -> None:
     catalog = attack_catalog(MODEL, "mitre-demo")
     c1 = next(item for item in catalog if item["target_id"] == "C1")

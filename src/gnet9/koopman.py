@@ -14,6 +14,8 @@ from .local_observation import LocalObservationFilter, is_smoothable_metric
 from .incident_analysis import observed_target_load_ranges
 from .incident_forecast import IncidentMonitor, geometric_alarm, issue_consequences, measured_signatures
 from .arbitrator import build_trigger_card, evaluate_defense_game
+from .l1_d0sl import measured_tier_compliance, sla_flow_count
+from .constants import SLA_PRIORITY_ORDER
 from .metrics import gold_threat_proximity_view
 from .routing import FixedTopologyRoutes
 from .tensor_matrix import TensorKroneckerKoopman, TensorMatrixView, TensorLevelMatrix
@@ -130,7 +132,8 @@ def _healthy_quality_observation(metric_names, vector, attack_state) -> bool:
         if name in zero_counts and abs(value) > 1e-9:
             return False
     for tier in attack_state.get("sla_restoration", {}).get("tiers", []):
-        if int(tier.get("sla_compliant_flow_count", 0)) < int(tier.get("flow_count", 0)):
+        observed = measured_tier_compliance(tier)
+        if observed is not None and observed < 1.0:
             return False
     return True
 
@@ -171,6 +174,7 @@ class KoopmanOnlineAnalyzer:
     lyapunov_solver_residual: float
     maximum_forecast_horizon_steps: int = 5
     previous_vector: np.ndarray | None = None
+    previous_unavailable_metrics: frozenset = frozenset()
     previous_time_seconds: int | None = None
     previous_target_ranges: dict[str, tuple[float, float]] | None = None
     previous_analysis_operator_revision: int | None = None
@@ -293,7 +297,9 @@ class KoopmanOnlineAnalyzer:
         observed_spectrum["sample_count"] = nominal_observation_count_used
         operator_fingerprint_used = _matrix_fingerprint(operator_used)
         lyapunov_fingerprint_used = _matrix_fingerprint(lyapunov_matrix_used)
-        current = raw_current
+        unavailable = frozenset(state_vector.get("unavailable_metric_names", ()))
+        current = (np.where(np.isin(self.metric_names, list(unavailable)), self.reference_vector, raw_current)
+                   if unavailable else raw_current)
         raw_normalized = self._normalize(current)
         signatures = measured_signatures(attack_state)
         target_ranges = observed_target_load_ranges(attack_state)
@@ -317,7 +323,7 @@ class KoopmanOnlineAnalyzer:
                                   for name in self.metric_names])
         # Наблюдаемая угроза не меняет сохранённую оценку исправной сети.
         # Её текущий ущерб проходит в прогноз без задержки от сглаживания.
-        filter_applied = healthy_quality and not sensor_targets and not recovery_observed
+        filter_applied = healthy_quality and not sensor_targets and not recovery_observed and not unavailable
         local_observation = (
             self.local_filter.analyze(
                 runtime_state, nominal=filter_applied, step_index=step_index,
@@ -342,10 +348,17 @@ class KoopmanOnlineAnalyzer:
         current = np.where(filter_mask & filter_applied, self._denormalize(z_current), current)
         residual = 0.0
         transition_residual_vector = np.zeros_like(z_current)
+        paired_current = z_current
         if adjacent:
             z_previous = self._normalize(self.previous_vector)
+            # Новое или исчезнувшее измерение не задаёт разность между отсчётами.
+            missing_pair = unavailable | self.previous_unavailable_metrics
+            if missing_pair:
+                common = ~np.isin(self.metric_names, list(missing_pair))
+                z_previous = np.where(common, z_previous, 0.)
+                paired_current = np.where(common, z_current, 0.)
             predicted_current = operator_used @ z_previous
-            transition_residual_vector = z_current - predicted_current
+            transition_residual_vector = paired_current - predicted_current
             residual = _rms(transition_residual_vector)
 
         deviation = _rms(z_current)
@@ -364,6 +377,7 @@ class KoopmanOnlineAnalyzer:
                 energy_matrix=lyapunov_matrix_used, revision=operator_revision_used,
                 step_seconds=self.step_seconds, horizon_steps=self.maximum_forecast_horizon_steps,
                 target_ranges=target_ranges, previous_target_ranges=self.previous_target_ranges,
+                unavailable_metrics=unavailable, previously_unavailable_metrics=self.previous_unavailable_metrics,
             )
             if local_observation is not None:
                 self.local_filter.reset_after_forecast(local_observation)
@@ -398,13 +412,15 @@ class KoopmanOnlineAnalyzer:
                 "unforced_delta_raw": -float(z_previous @ z_previous),
                 "cross_term_raw": 2.0 * float(predicted_current @ error_energy),
                 "residual_energy_raw": float(transition_residual_vector @ error_energy),
-                "observed_delta_raw": float(z_current @ lyapunov_matrix_used @ z_current) - previous_raw_energy,
+                "observed_delta_raw": float(paired_current @ lyapunov_matrix_used @ paired_current) - previous_raw_energy,
             }
         lyapunov_raw, lyapunov_value = _lyapunov_state_energy(
             z_current,
             lyapunov_matrix_used,
         )
-        lyapunov_delta = lyapunov_value - comparable_previous_lyapunov if adjacent else 0.
+        paired_value = (lyapunov_value if paired_current is z_current else
+                        _lyapunov_state_energy(paired_current, lyapunov_matrix_used)[1])
+        lyapunov_delta = paired_value - comparable_previous_lyapunov if adjacent else 0.
         lyapunov_derivative = lyapunov_delta / max(float(self.step_seconds), 1e-9)
         lyapunov_remap_pressure = min(
             1.0,
@@ -412,7 +428,7 @@ class KoopmanOnlineAnalyzer:
         )
         finite_time_energy_growth = _finite_time_energy_growth_rate(
             comparable_previous_lyapunov,
-            lyapunov_value,
+            paired_value,
             self.step_seconds,
         ) if adjacent else 0.
         spectral_radius = float(max(abs(np.linalg.eigvals(operator_used)))) if operator_used.size else 0.0
@@ -445,6 +461,7 @@ class KoopmanOnlineAnalyzer:
         # Состояние становится предыдущим только после завершения анализа и
         # потенциального коммита модели для следующего шага.
         self.previous_vector = current.copy()
+        self.previous_unavailable_metrics = unavailable
         self.previous_time_seconds = time_seconds
         self.previous_target_ranges = target_ranges
         self.previous_transition_was_nominal = nominal_now
@@ -771,13 +788,66 @@ def apply_koopman_to_arbitrator(
             threat_pressure=max(float(koopman["forecast_risk_score"]), new_pressure),
             matrix_koopman_pressure=matrix_pressure,
             sla_tiers=attacks.get("sla_restoration", {}).get("tiers"),
+            forecast_horizons=horizons,
             classifications=incident.get("interpretation", {}).get("classifications"),
             horizon_seconds=analysis["prediction_horizon_seconds"],
         )
         game = incident["game_theory"] = arbitrator["game_theory"]
-        recommendation["action"] = game["recommended_action"]
-        recommendation["selection_mode"] = game["selection_mode"]
-        recommendation["source_confirmation_required"] = True
+        _apply_game_recommendation(recommendation, game)
+
+
+def _apply_game_recommendation(recommendation: dict, game: dict) -> None:
+    """Показать выбранную меру и расчёт SLA перед инструкциями по самой угрозе."""
+    action = game["recommended_action"]
+    priority = game["sla_priority"]
+    grade = priority["first_at_risk"]
+    grades = priority["by_grade"]
+    order = priority["order"]
+    if grade:
+        observed = grades[grade]["observed_compliance"]
+        basis = "наблюдаемого" if observed is not None and observed < 1 else "ожидаемого"
+        lead = f"В первую очередь проверьте класс {grade.title()} из-за {basis} нарушения SLA."
+    elif all(grades[g]["flow_count"] == 0 for g in order):
+        lead = "На шаге выдачи ни в одном классе нет учтённых потоков."
+    elif any(row["deficit"] is not None for row in grades.values()):
+        lead = "По доступным данным нарушения SLA по классам не выявлены."
+    else:
+        lead = "Данных для оценки SLA по классам недостаточно."
+    instruction = {
+        "OBSERVE": "Сверьте показания датчика на следующих шагах.",
+        "VERIFY_INCIDENT": "Сверьте показатели потоков с журналами наблюдаемого узла.",
+        "RECOMMEND_REVIEW": "Сопоставьте потери и задержки с требованиями услуг и согласуйте меры защиты с дежурным SOC.",
+        "REVIEW_CONFIRMED_SOURCES": "Сопоставьте нагрузку с журналами и подтвердите источник до решения об ограничении доступа.",
+    }[action]
+    primary = f"{lead} {instruction}"
+    higher_grades = order[:order.index(grade)] if grade else order
+    missing = [g.title() for g in higher_grades if grades[g]["deficit"] is None and grades[g]["flow_count"] != 0]
+    if missing:
+        primary += " Уточните телеметрию SLA для " + ", ".join(missing) + "."
+    steps = [primary]
+    if grade:
+        row = priority["by_grade"][grade]
+        measurements = []
+        for label, value in (("сейчас", row["observed_compliance"]),
+                             ("минимум прогноза", row["forecast_minimum_compliance"])):
+            if value is not None:
+                pct = f"{value:.2%}"
+                if value < 1 and pct == "100.00%":
+                    pct = "менее 100%"
+                measurements.append(f"{label} {pct}")
+        horizon = row["forecast_minimum_horizon_seconds"]
+        if row["forecast_minimum_compliance"] is not None and horizon is not None:
+            measurements[-1] += f" через {horizon:g} с"
+        if measurements:
+            steps.append(f"Доля потоков класса {grade.title()}, выполнивших SLA, — " + ", ".join(measurements) + ".")
+    gold_targets = priority.get("gold_path_target_ids", [])
+    if gold_targets:
+        review = f"Для контроля качества услуг Gold проверьте узлы {', '.join(gold_targets)}."
+        steps.append(review)
+        recommendation["gold_path_review_ru"] = review
+    recommendation.update(action=action, selection_mode=game["selection_mode"], sla_priority=priority,
+                          source_confirmation_required=True, primary_action_ru=primary,
+                          steps_ru=steps + recommendation["steps_ru"])
 
 
 def _discrete_lyapunov_matrix(
@@ -1026,8 +1096,6 @@ def _recommendation(
         steps.append("Проверьте показатели и журналы наблюдаемого узла. Сопоставьте соседние отсчёты.")
     primary_index = 0
     if incident_confirmed:
-        class_review = "Оцените влияние на услуги: сначала золотой, затем серебряный и бронзовый классы."
-        steps.append(class_review)
         specific_start = len(steps)
         if any(kind in observed_kind.split("+") for kind in ("dos", "ddos")):
             steps.append("Сверьте рост входящего трафика с журналами узла и подтвердите источник до решения об ограничении.")
@@ -1068,7 +1136,7 @@ def _recommendation(
         "requires_human_action": incident_confirmed,
         "primary_action_ru": steps[primary_index],
         "steps_ru": steps,
-        "sla_priority_order": ["gold", "silver", "bronze"],
+        "sla_priority_order": list(SLA_PRIORITY_ORDER),
         "sla_observation": _sla_restoration_plan(attack_state),
     }
 
@@ -1084,20 +1152,21 @@ def _sla_restoration_plan(attack_state: dict[str, Any]) -> dict[str, Any]:
         "silver": "review_silver_after_gold",
         "bronze": "review_bronze_after_higher_priorities",
     }
-    for priority, grade in enumerate(("gold", "silver", "bronze"), start=1):
+    for priority, grade in enumerate(SLA_PRIORITY_ORDER, start=1):
         current = current_tiers.get(grade, {})
         tiers.append(
             {
                 "priority": priority,
                 "sla_grade": grade,
                 "action": actions[grade],
-                "affected_flow_count": int(current.get("affected_flow_count", 0)),
-                "sla_compliant_flow_count": int(current.get("sla_compliant_flow_count", 0)),
+                "flow_count": sla_flow_count(current.get("flow_count")),
+                "affected_flow_count": sla_flow_count(current.get("affected_flow_count")),
+                "sla_compliant_flow_count": sla_flow_count(current.get("sla_compliant_flow_count")),
             }
         )
     return {
         "policy": "human_review_in_sla_priority_order",
-        "order": ["gold", "silver", "bronze"],
+        "order": list(SLA_PRIORITY_ORDER),
         "tiers": tiers,
     }
 

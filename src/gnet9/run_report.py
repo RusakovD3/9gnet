@@ -10,10 +10,11 @@ from pathlib import Path
 
 from .constants import (ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
                         DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES,
-                        NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES)
+                        NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES, SLA_COMPLIANCE_METRICS)
 from .decision_dialogue import describe_defense_choice
 from .flow_details import TRAFFIC_LABELS
 from .incident_analysis import observed_target_loads
+from .l1_d0sl import measured_sla_ratios, measured_tier_compliance
 from .security_dashboard import peak_security_step
 
 
@@ -37,11 +38,11 @@ def _sla_by_class(snapshots):
             grade = tier.get("sla_grade")
             count = _number(tier.get("flow_count"))
             compliant = _number(tier.get("sla_compliant_flow_count"))
-            if grade not in result or count is None or count <= 0 or compliant is None:
+            ratio = measured_tier_compliance(tier)
+            if grade not in result or ratio is None:
                 continue
             item = result[grade]
             item["observed_steps"] += 1
-            ratio = compliant / count
             if item["minimum_compliance_ratio"] is None or ratio < item["minimum_compliance_ratio"]:
                 item.update(minimum_compliance_ratio=ratio, worst_step=snapshot.get("step_index"),
                     worst_time_seconds=snapshot.get("time_seconds"),
@@ -52,8 +53,9 @@ def _sla_by_class(snapshots):
 
 def _observed_metrics(snapshot):
     state = snapshot.get("state_vector", {})
+    unavailable = set(state.get("unavailable_metric_names", ()))
     values = {name: value for name, value in zip(state.get("metric_names", ()), state.get("vector", ()))
-              if name in CONSEQUENCE_METRICS and _number(value) is not None}
+              if name in CONSEQUENCE_METRICS and name not in unavailable and _number(value) is not None}
     attacks = snapshot.get("attacks", {})
     packet_source = attacks if "legitimate_packet_count" in attacks else snapshot.get("traffic", {})
     if "legitimate_packet_count" in packet_source and (_number(packet_source["legitimate_packet_count"]) or 0) <= 0:
@@ -61,11 +63,12 @@ def _observed_metrics(snapshot):
         values.pop("OBS.legitimate_delivery_ratio", None)
     tiers = attacks.get("sla_restoration", {}).get("tiers")
     if tiers is not None:
-        class_sizes = {row.get("sla_grade"): _number(row.get("flow_count")) for row in tiers}
-        for grade, name in (("gold", "OBS.gold_sla_compliance_ratio"), ("silver", "OBS.silver_delivery_ratio"),
-                            ("bronze", "OBS.bronze_delivery_ratio")):
-            if (class_sizes.get(grade) or 0) <= 0:
+        ratios = measured_sla_ratios(attacks)
+        for grade, name in SLA_COMPLIANCE_METRICS.items():
+            if ratios[grade] is None:
                 values.pop(name, None)
+            elif name not in unavailable:
+                values[name] = ratios[grade]
     if attacks.get("target_observations") == []:
         values.pop(TARGET_LOAD, None)
     return values
@@ -441,6 +444,8 @@ def write_run_summary(summary, directory: Path):
         primary_action = item.get("primary_action_ru") or next(iter(item.get("steps_ru", ())), None)
         if primary_action:
             lines.append(primary_action)
+        if item.get("gold_path_review_ru"):
+            lines.append(item["gold_path_review_ru"])
         lines += ["", "Полный план действий для каждого шага доступен в [журнале](step_log.csv)."]
     else:
         lines.append("Сигналов, требующих защитных действий человека, не было.")

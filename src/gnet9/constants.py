@@ -146,13 +146,18 @@ DETAILED_CHART_FILES = {
     "resources": "resource_utilization.png",
 }
 
+SLA_COMPLIANCE_METRICS = {
+    "gold": "OBS.gold_sla_compliance_ratio",
+    "silver": "OBS.silver_delivery_ratio",
+    "bronze": "OBS.bronze_delivery_ratio",
+}
+SLA_PRIORITY_ORDER = tuple(SLA_COMPLIANCE_METRICS)
+
 # Порядок координат блока Купмана, подписи показателей и единицы для проверки прогноза.
 CONSEQUENCE_METRICS = {
     "OBS.legitimate_loss_ratio": ("Потери обычных пакетов", "доля"),
     "OBS.legitimate_delivery_ratio": ("Доставка обычных пакетов", "доля"),
-    "OBS.gold_sla_compliance_ratio": ("Выполнение SLA Gold", "доля"),
-    "OBS.silver_delivery_ratio": ("Выполнение SLA Silver", "доля"),
-    "OBS.bronze_delivery_ratio": ("Выполнение SLA Bronze", "доля"),
+    **{metric: (f"Выполнение SLA {grade.title()}", "доля") for grade, metric in SLA_COMPLIANCE_METRICS.items()},
     "OBS.maximum_target_utilization_percent": ("Максимальная загрузка цели", "%"),
     "EDGE.utilization.mean": ("Средняя предложенная нагрузка линий", "доля пропускной способности"),
 }
