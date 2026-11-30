@@ -501,23 +501,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--attack-start-step", type=_positive_int, default=None,
-        help="Шаг начала первой атаки (положительное число после t0).",
+        help="Шаг первой атаки после t0. Для стандартного predictive-demo без явной длины — 70.",
     )
     parser.add_argument(
         "--attack-interval-steps", type=_positive_int, default=None,
-        help="Число шагов между началами атак. Без этого параметра сохраняются интервалы сценария.",
+        help="Интервал в шагах между началами эпизодов выбранного сценария. По умолчанию действует его расписание.",
     )
     parser.add_argument(
         "--attack-seed",
         type=int,
         default=PREDICTIVE_DEMO_DEFAULT_SEED,
-        help="Начальное число воспроизводимого взвешенного распределения атак.",
+        help="Начальное число для расписания predictive-demo и округления потерь от атак (по умолчанию 42).",
     )
     parser.add_argument(
         "--packet-sample-limit",
         type=_non_negative_int,
         default=48,
-        help="Число показательных пакетных событий в каждом снимке динамики.",
+        help="Максимум примеров пакетов на снимок при --packet-detail sample (по умолчанию 48).",
     )
     parser.add_argument(
         "--snapshot-detail",
@@ -550,26 +550,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--debug-diagram",
         action="store_true",
-        help="Записать блок-схему, граф вызовов функций и полную трассу запуска в output/debug.",
+        help="Записать блок-схему, граф вызовов и трассу в debug/ внутри каталога результатов.",
     )
     parser.add_argument(
         "--show-debug",
         action="store_true",
-        help="Открыть окно диагностики и сохранить её результаты в output/debug.",
+        help="Сохранить те же файлы, что --debug-diagram, и открыть окно диагностики.",
     )
     parser.add_argument(
         "--attack-scenario",
         choices=("none", "mitre-demo", "predictive-demo"),
         default="none",
         help=(
-            "Сценарий: none, фиксированный mitre-demo или predictive-demo "
-            "с прогнозом по наблюдениям и рекомендациями человеку по защите услуг."
+            "none — исправная сеть, mitre-demo — фиксированные эпизоды, predictive-demo — вероятностная серия. "
+            "В обоих сценариях с атаками прогноз выдаётся после обнаружения."
         ),
     )
     parser.add_argument("--detailed-output", action="store_true",
-                        help="Дополнительно записать снимки JSON, пояснения решений, правила и справочные данные.")
+                        help="Записать снимки и пояснения в details/. При выводе графиков добавить карты и справочники.")
     parser.add_argument("--reports-only", action="store_true",
-                        help="Сохранить итог и журнал в output/reports без графиков.")
+                        help="Записать отчёт, журнал и план SOC в output/reports/ без графиков и окон.")
     args = parser.parse_args(argv)
     if args.reports_only and (args.show_window or args.show_debug or args.debug_diagram):
         parser.error("--reports-only предназначен для расчёта модели без графики")
