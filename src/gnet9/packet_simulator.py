@@ -16,7 +16,7 @@ from .addressing import NetworkIdentity, build_network_identities
 from .attacks import apply_attack_effects, build_current_attack_flows
 from .models import NetworkModel, StateTensor
 from .normal_traffic import poisson_arrivals
-from .runtime_metrics import network_runtime_metrics
+from .runtime_metrics import OFFERED_LINK_RATE_ORIGIN, network_runtime_metrics
 from .metrics import gold_route_hausdorff_view
 from .routing import FixedTopologyRoutes
 
@@ -130,9 +130,9 @@ def simulate_packet_snapshot(
     time_seconds: int,
     step_seconds: int,
     detail: PacketDetail = "sample",
+    retain_flows: bool = False,
     packet_sample_limit: int = 48,
     attack_events: list[dict[str, Any]] | None = None,
-    attack_precursors: list[dict[str, Any]] | None = None,
     attack_scenario: str | None = None,
     power_runtime_state: dict[str, dict[str, Any]] | None = None,
     routing: FixedTopologyRoutes | None = None,
@@ -168,7 +168,6 @@ def simulate_packet_snapshot(
         model,
         flows,
         attack_events or [],
-        precursor_events=attack_precursors or [],
         identities=identities,
         scenario=attack_scenario,
         power_runtime_state=power_runtime_state,
@@ -185,7 +184,7 @@ def simulate_packet_snapshot(
         "network_state": network_runtime_metrics(model, flows, attack_events or [], detail=detail),
         "attack_state": attack_state,
     }
-    if detail in {"flows", "sample"}:
+    if retain_flows or detail in {"flows", "sample"}:
         result["flows"] = flows
     if detail == "sample":
         result["packet_sample"] = _build_packet_sample(
@@ -339,10 +338,8 @@ def _build_tcp_flow(context: FlowContext) -> dict[str, Any]:
             "file_size_mib": policy.get("file_size_mib"),
             "completion_time_budget_seconds": policy.get("completion_time_budget_seconds"),
             "media_codec": context.app.get("media_codec"),
-            "glass_to_glass_latency_ms": (
-                round(float(context.attrs.get("latency_budget_ms", 0.0)) * 0.65, 3)
-                if context.attrs.get("traffic_kind") == "live_streaming" else None
-            ),
+            # Сквозная задержка прямого эфира станет известна после расчёта очереди.
+            "glass_to_glass_latency_ms": None,
             "startup_time_budget_ms": policy.get("startup_time_budget_ms"),
             "rebuffer_ratio_budget_percent": policy.get("rebuffer_ratio_budget_percent"),
             "segment_deadline_miss_budget_percent": policy.get(
@@ -1114,7 +1111,7 @@ def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel) -> dict[s
     legitimate_latencies = [
         float(flow["one_way_latency_ms"]) for flow in legitimate if not flow.get("isolated")
     ]
-    link_rates: dict[tuple[str, str], float] = {}
+    link_offered_rates: dict[tuple[str, str], float] = {}
     link_packets: dict[tuple[str, str], int] = {}
     link_exposed_drops: dict[tuple[str, str], int] = {}
     for flow in flows:
@@ -1123,7 +1120,7 @@ def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel) -> dict[s
         route = [str(node) for node in flow.get("route", [])]
         for source, target in zip(route, route[1:]):
             edge = tuple(sorted((source, target)))
-            link_rates[edge] = link_rates.get(edge, 0.0) + rate_mbps
+            link_offered_rates[edge] = link_offered_rates.get(edge, 0.0) + rate_mbps
             link_packets[edge] = link_packets.get(edge, 0) + int(flow.get("packet_count", 0))
             # Потеря известна на уровне потока, а не конкретного порта. Поэтому
             # это честно названная экспозиция ребра к end-to-end loss, а не
@@ -1132,14 +1129,14 @@ def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel) -> dict[s
                 flow.get("observed_dropped_packets", 0)
             )
     link_rows = []
-    for (source, target), rate_mbps in link_rates.items():
+    for (source, target), offered_rate_mbps in link_offered_rates.items():
         capacity = float(model.graph.edges[source, target].get("capacity_mbps", 0.0))
-        utilization = rate_mbps / max(capacity, 1e-9) * 100.0
+        utilization = offered_rate_mbps / max(capacity, 1e-9) * 100.0
         link_rows.append(
             {
                 "source": source,
                 "target": target,
-                "rate_mbps": round(rate_mbps, 6),
+                "rate_mbps": round(offered_rate_mbps, 6),
                 "capacity_mbps": round(capacity, 6),
                 "utilization_percent": round(utilization, 6),
                 "end_to_end_flow_loss_exposure_ratio": round(
@@ -1185,6 +1182,7 @@ def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel) -> dict[s
         ),
         "observed_link_count": len(link_rows),
         "observed_links": link_rows,
+        "observed_link_rate_semantics": OFFERED_LINK_RATE_ORIGIN,
         "observed_link_loss_semantics": (
             "flow_weighted_end_to_end_loss_exposure_not_physical_drop_location"
         ),

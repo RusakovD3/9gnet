@@ -37,6 +37,16 @@ def test_t0_reports_missing_access_link():
                for v in result["violations"])
 
 
+def test_packet_t0_requires_positive_consistent_offered_load():
+    snap = simulate_stationary_dynamics(MODEL, DynamicsConfig(step_count=0))["snapshots"][0]
+    summary = snap["traffic"]["summary"]
+    for invalid in ({}, dict(summary, legitimate_packet_count=0, normal_arrival_rate_pps=0),
+                    dict(summary, normal_arrival_rate_pps=summary["normal_arrival_rate_pps"] + 1)):
+        result = validate_ideal_t0(MODEL, {**snap, "traffic": {"summary": invalid}})
+        assert not result["ok"]
+        assert any(item["reason"] == "invalid_normal_offered_load" for item in result["violations"])
+
+
 def test_fixed_distances_match_individual_paths_for_all_endpoint_types():
     graph = nx.Graph()
     graph.add_nodes_from(("a", "b", "c"), role="core-router")
@@ -515,17 +525,18 @@ def test_chart_export_keeps_only_the_compact_current_chart_set(
         "dynamics_remapping.png",
         "attack_arrival_weibull.png",
         "dynamics_overview.png",
+        "service_sla_forecast.png", "link_utilization.png", "resource_utilization.png", "security_dashboard.png",
     )
     for stale_name in stale_names:
         (tmp_path / stale_name).write_bytes(b"obsolete chart")
     monkeypatch.setattr(dynamics_charts, "save_figure",
-                        lambda fig, path: dynamics_charts.plt.close(fig))
+                        lambda fig, path, **kwargs: dynamics_charts.plt.close(fig))
 
     paths = dynamics_charts.export_dynamics_charts(
         {"snapshots": []},
         tmp_path,
     )
 
-    assert set(paths) == {"koopman", "lyapunov", "native_traffic", "attack_traffic", "sla",
-                          "target_sla", "timeline", "arbitrator", "capacity", "links", "resources"}
+    assert set(paths) == {"overview", "koopman", "lyapunov", "native_traffic", "attack_traffic", "sla",
+                          "target_sla", "timeline", "arbitrator", "capacity"}
     assert all(not (tmp_path / stale_name).exists() for stale_name in stale_names)

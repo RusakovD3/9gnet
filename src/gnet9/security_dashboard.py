@@ -10,14 +10,14 @@ from copy import deepcopy
 from typing import Any
 
 from .attacks import MITRE_TACTICS_BY_TECHNIQUE
+from .chart_style import AMBER, BLUE, GREEN, MUTED, PURPLE, RED
 from .constants import ATTACK_KIND_DISPLAY_NAMES
 
 
 ATTACK_COLORS = {
-    "dos": "#ef4444", "ddos": "#fb7185", "syn_flood": "#f472b6",
-    "dns_flood": "#a78bfa", "application_flood": "#fb923c",
-    "brute_force": "#22d3ee", "power_attack": "#facc15",
-    "dhcp_flood": "#2dd4bf",
+    "dos": RED, "ddos": "#8f2752", "syn_flood": "#944077",
+    "dns_flood": PURPLE, "application_flood": "#a44716",
+    "brute_force": BLUE, "power_attack": AMBER, "dhcp_flood": GREEN,
 }
 KIND_LABELS = {
     "dos": "DoS · перегрузка", "ddos": "DDoS · распределённая перегрузка",
@@ -30,18 +30,32 @@ LEVEL_LABELS = {
     "watch": "Проверка", "info": "Наблюдение",
 }
 LEVEL_COLORS = {
-    "critical": "#fb7185", "high": "#fb923c", "warning": "#fbbf24",
-    "watch": "#93c5fd", "info": "#94a3b8",
+    "critical": RED, "high": "#a44716", "warning": AMBER, "watch": BLUE, "info": MUTED,
 }
 STAGE_LEVELS = {
     "observe": "info", "confirm_observation": "watch", "prepare": "warning",
     "protect": "high", "emergency": "critical",
 }
 PHASE_LABELS = {
-    "precursor": "Признаки угрозы", "active": "Наблюдаемое воздействие",
+    "active": "Наблюдаемое воздействие",
     "recovery": "Восстановление после воздействия", "history": "История наблюдений",
 }
 FLOOD_KINDS = {"dos", "ddos", "syn_flood", "dns_flood", "application_flood"}
+
+
+def peak_security_step(snapshots: list[dict[str, Any]]) -> int:
+    """Выбрать индекс самого срочного снимка для иллюстрации после прогона.
+
+    При равной срочности предпочтителен шаг с событием, затем более ранний.
+    """
+    if not snapshots:
+        raise ValueError("Для выбора шага нужен хотя бы один снимок")
+    ranks = {stage: rank for rank, stage in enumerate(STAGE_LEVELS)}
+    return max(range(len(snapshots)), key=lambda i: (
+        ranks.get(_response_stage(snapshots[i]), -1),
+        (snapshots[i]["incident_forecast"].get("status") == "issued"
+         if "incident_forecast" in snapshots[i] else bool(snapshots[i].get("attacks", {}).get("events"))), -i,
+    ))
 
 
 def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -> dict[str, Any]:
@@ -64,22 +78,16 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
         previous_keys = current_keys
         current_keys = set()
         now = float(snapshot.get("time_seconds", 0.0))
-        for alarm in _snapshot_alarms(snapshot):
+        if "incident_forecast" in snapshot:
+            alarms_on_step = _incident_alarms(snapshot, [records[key] for key in sorted(previous_keys)])
+        else:
+            alarms_on_step = _snapshot_alarms(snapshot)
+        for alarm in alarms_on_step:
             key = alarm["key"]
             previous = records.get(key)
-            if alarm["phase"] == "precursor" and key not in previous_keys:
-                previous = None
-            # Сопоставление с предвестником опирается на уже определённый тип
-            # и место измерения. Неизвестный тип не приписывается будущей атаке.
-            precursor_key = _sensor_key(alarm["target_id"], alarm["kind"])
-            precursor = (records.get(precursor_key)
-                         if alarm["phase"] != "precursor" and precursor_key in previous_keys else None)
-            alarm["first_seen_seconds"] = (
-                previous["first_seen_seconds"] if previous else
-                precursor["first_seen_seconds"] if precursor else now
-            )
+            alarm["first_seen_seconds"] = previous["first_seen_seconds"] if previous else now
             alarm["last_seen_seconds"] = now
-            related = previous or precursor or {}
+            related = previous or {}
             history = list(related.get("observation_history", []))
             if not history or history[-1]["phase"] != alarm["phase"]:
                 history.append({"phase": alarm["phase"], "time_seconds": now})
@@ -90,10 +98,6 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
             alarm["mitre_tactic_ids"] = sorted({MITRE_TACTICS_BY_TECHNIQUE[item]
                                                for item in techniques
                                                if item in MITRE_TACTICS_BY_TECHNIQUE})
-            alarm["_precursor_seen"] = bool(
-                alarm["phase"] == "precursor" or precursor or
-                previous and previous.get("_precursor_seen")
-            )
             alarm["_active_seen"] = bool(
                 alarm["phase"] == "active" or previous and previous.get("_active_seen")
             )
@@ -105,9 +109,6 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
             )
             records[key] = alarm
             current_keys.add(key)
-            if precursor and precursor_key != key:
-                records.pop(precursor_key)
-                current_keys.discard(precursor_key)
     alarms = []
     for key, record in records.items():
         alarm = deepcopy(record)
@@ -117,12 +118,14 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
             alarm["evidence_lines"].append(
                 "Сигнал больше не наблюдается; устранение причины не подтверждено."
             )
-        alarm["phase_label"] = PHASE_LABELS[alarm["phase"]]
+        alarm["phase_label"] = (PHASE_LABELS["history"] if alarm["phase"] == "history"
+                                else alarm.get("phase_label", PHASE_LABELS[alarm["phase"]]))
         alarm["severity_label"] = LEVEL_LABELS[alarm["severity"]]
         alarm["severity_color"] = LEVEL_COLORS[alarm["severity"]]
         alarm["severity_scope"] = "network"
         alarm["chain"] = _local_chain(alarm)
-        alarm["classic_chain"] = _classic_chain(alarm)
+        if "classic_chain" not in alarm:
+            alarm["classic_chain"] = _classic_chain(alarm)
         alarms.append({key: value for key, value in alarm.items() if not key.startswith("_")})
     level_order = list(LEVEL_LABELS)
     alarms.sort(key=lambda alarm: (
@@ -137,35 +140,86 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
         },
         "history_count": sum(alarm["phase"] == "history" for alarm in alarms),
         "recommendation": recommendation,
+        "severity_available": _response_stage(current) in STAGE_LEVELS,
         "severity": severity, "severity_label": LEVEL_LABELS[severity],
         "severity_color": LEVEL_COLORS[severity], "severity_scope": "network",
         "level_labels": dict(LEVEL_LABELS), "level_colors": dict(LEVEL_COLORS),
     }
 
 
-def _severity(snapshot: dict[str, Any]) -> str:
+def _response_stage(snapshot: dict[str, Any]) -> str | None:
     arbitrator = snapshot.get("arbitrator", {})
     stage = arbitrator.get("recommendation", {}).get("response_stage")
     if stage is None:
         stage = arbitrator.get("trigger_card", {}).get("response_stage")
-    return STAGE_LEVELS.get(stage, "info")
+    return stage
 
 
-def _sensor_key(target: str, kind: str) -> str:
-    return f"sensor:{target}:{kind}"
+def _severity(snapshot: dict[str, Any]) -> str:
+    return STAGE_LEVELS.get(_response_stage(snapshot), "info")
 
 
 def _base_alarm(key, target, kind, phase, severity, sources, routes, evidence, impact):
     return {
         "key": key, "target_id": target, "kind": kind,
         "kind_label": KIND_LABELS.get(kind, ATTACK_KIND_DISPLAY_NAMES.get(kind, "Тип не определён")),
-        "color": ATTACK_COLORS.get(kind, "#cbd5e1"), "severity": severity,
+        "color": ATTACK_COLORS.get(kind, MUTED), "severity": severity,
         "phase": phase, "source_ids": sorted(set(map(str, sources))),
         "routes": [list(route) for route in routes if len(route) >= 2],
         "mitre_technique_ids": [],
         "mitre_technique_candidates": [],
         "evidence_lines": evidence, "_impact_lines": impact, "_delivery_seen": False,
     }
+
+
+def _incident_alarms(snapshot, previous):
+    """Панель получает тип и этап только из уже выпущенной интерпретации."""
+    incident = snapshot["incident_forecast"]
+    status = incident.get("status")
+    if status == "monitoring":
+        return []
+    severity = _severity(snapshot)
+    interpretation = incident.get("interpretation", {})
+    result = []
+    counts = {}
+    for row in interpretation.get("classifications", []):
+        target = row["target_id"]
+        index = counts.get(target, 0)
+        counts[target] = index + 1
+        key = f"incident:{incident.get('detected_step')}:{target}:{index}"
+        level = row.get("level") or "уровень неизвестен"
+        evidence = [f"Датчик {target} · {level}"]
+        queue = row.get("queue_evidence", {})
+        if "mean_queue_packets" in queue:
+            evidence.append(f"Средняя очередь Геленбе {queue['mean_queue_packets']:.3g} пак.")
+        technique = row.get("technique_id")
+        if technique:
+            probability = row["technique_probabilities"][technique]
+            evidence.append(f"Гипотеза {technique}, модельная вероятность {probability:.0%}.")
+        alarm = _base_alarm(key, target, row["kind"], "active", severity, [], [], evidence, [])
+        alarm.update(phase_label="Прогноз последствий", mitre_technique_candidates=row["mitre_technique_candidates"])
+        alarm["classic_chain"] = [
+            {"key": stage["stage"], "label": stage["label_ru"], "status": stage["status"],
+             "level": stage.get("level")}
+            for stage in interpretation.get("kill_chain", []) if stage.get("target_id", target) == target
+            and (stage["status"] == "unknown" or stage.get("technique_id") == technique)
+        ]
+        result.append(alarm)
+    for target in incident.get("pending_target_ids", []):
+        key = f"incident:{snapshot['step_index']}:{target}:0"
+        alarm = _base_alarm(key, target, "unknown_degradation_or_attack", "active", severity,
+                            [], [], ["Датчик зарегистрировал отклонение."], [])
+        alarm["phase_label"] = "Сигнал обнаружен"
+        result.append(alarm)
+    current_targets = {str(item["sensor_node_id"]) for item in snapshot.get("attacks", {}).get("signature_observations", [])
+                       if item.get("sensor_node_id") and item.get("signals")}
+    if status == "active":
+        current_targets.update(incident.get("target_ids", []))
+    keys = {alarm["key"] for alarm in result}
+    for alarm in previous:
+        if alarm["target_id"] in current_targets and alarm["key"] not in keys:
+            result.append({**alarm, "severity": severity, "phase_label": "Наблюдение продолжается"})
+    return result
 
 
 def _snapshot_alarms(snapshot):
@@ -176,13 +230,11 @@ def _snapshot_alarms(snapshot):
     matches = {(item.get("target_id"), item.get("kind")): item
                for item in koopman.get("signature_entity_records", [])}
     result = []
-    event_pairs = set()
     for index, event in enumerate(attacks.get("events", [])):
         target = str(event.get("target_id", ""))
         if not target:
             continue
         kind = str(event.get("kind", "unknown_degradation_or_attack"))
-        event_pairs.add((target, kind))
         event_id = str(event.get("attack_id") or kind)
         phase = "recovery" if event.get("is_recovery_effect") else "active"
         observation = observations[index] if index < len(observations) else {}
@@ -217,59 +269,7 @@ def _snapshot_alarms(snapshot):
             alarm["mitre_technique_ids"] = [event["mitre_technique_id"]]
         alarm["mitre_technique_candidates"] = numeric_record.get("mitre_technique_candidates", [])
         result.append(alarm)
-    classified = {}
-    for record in koopman.get("forecast_entity_records", []):
-        if record.get("observation_type") == "precursor" and record.get("target_id"):
-            classified.setdefault(str(record["target_id"]), []).append(record)
-    sensors = {}
-    for item in attacks.get("precursors", []):
-        target = str(item.get("sensor_node_id", ""))
-        if target:
-            sensors.setdefault(target, []).append(item)
-    if koopman.get("forecast_is_early_warning"):
-        for target in koopman.get("forecast_target_ids", []):
-            sensors.setdefault(str(target), [])
-    for target, items in sensors.items():
-        kinds = {str(record.get("kind", "unknown_degradation_or_attack")): record
-                 for record in classified.get(target, [{}])}
-        for kind, record in kinds.items():
-            if (target, kind) in event_pairs:
-                continue
-            sources = [source for item in items for source in item.get("observed_source_node_ids", [])]
-            if not sources:
-                sources = record.get("source_ids", [])
-            evidence = ["Место измерения: " + target, "Тип — оценка анализатора по текущим признакам."]
-            if not items:
-                evidence.append("Сохранено раннее предупреждение; исходные показания отсутствуют.")
-            else:
-                evidence.extend(_precursor_evidence(items))
-            alarm = _base_alarm(
-                _sensor_key(target, kind), target, kind, "precursor", severity,
-                sources, [], evidence, [],
-            )
-            alarm["mitre_technique_candidates"] = record.get("mitre_technique_candidates", [])
-            if record.get("attack_label_ru"):
-                alarm["kind_label"] = record["attack_label_ru"]
-            result.append(alarm)
     return result
-
-
-def _precursor_evidence(items):
-    # Сохранённые значения с исходными единицами; без повторной классификации.
-    fields = {
-        "scan_rate_pps": ("Проверочные обращения", "пак./с"),
-        "authentication_failure_rate_per_second": ("Неудачные входы", "1/с"),
-        "syn_backlog_growth_ratio": ("Рост очереди SYN", "доля"),
-        "power_voltage_sag_ratio": ("Просадка входного напряжения", "доля"),
-        "power_control_anomaly_ratio": ("Аномалия управления питанием", "доля"),
-    }
-    lines = []
-    for field, (label, unit) in fields.items():
-        values = [float(item.get("signals", {}).get(field, 0)) for item in items]
-        value = max(values, default=0.0)
-        if value > 0:
-            lines.append(f"{label}: {value:g} {unit}")
-    return lines or ["Датчик зарегистрировал локальную аномалию."]
 
 
 def _event_evidence(event, observation):
@@ -320,13 +320,11 @@ def _event_evidence(event, observation):
 
 def _local_chain(alarm):
     historical = alarm["phase"] == "history"
-    precursor = alarm["_precursor_seen"]
     active = alarm["_active_seen"]
     impact = alarm["_impact_seen"]
     return [
-        {"key": "precursor", "label": "Признаки", "status": (
-            "current" if alarm["phase"] == "precursor" else "observed" if precursor else "unknown"
-        ), "detail": "Зарегистрированы датчиком" if precursor else "Предвестник не наблюдался"},
+        {"key": "detection", "label": "Обнаружение", "status": "observed",
+         "detail": "Зарегистрировано наблюдение"},
         {"key": "active", "label": "Воздействие", "status": (
             "current" if alarm["phase"] == "active" else "observed" if active else "unknown"
         ), "detail": "Сохранено наблюдаемое событие" if active else "Не подтверждено"},

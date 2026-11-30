@@ -80,7 +80,11 @@ def test_future_attack_schedule_does_not_change_clean_prefix(model):
     results = [simulate_stationary_dynamics(model, DynamicsConfig(step_count=30, step_seconds=2,
         attack_scenario="predictive-demo", attack_seed=42, attack_start_step=start))
         for start in (25, 27)]
-    for left, right in zip(results[0]["snapshots"][:15], results[1]["snapshots"][:15]):
-        assert left["traffic"]["summary"]["normal_arrival_rate_pps"] == right["traffic"]["summary"]["normal_arrival_rate_pps"]
-        for field in ("kalman_filter", "forecast_risk_score", "operator_fingerprint_used", "lyapunov_value"):
+    for left, right in zip(results[0]["snapshots"][:25], results[1]["snapshots"][:25]):
+        assert left["traffic"]["summary"] == right["traffic"]["summary"]
+        assert left["state_vector"] == right["state_vector"]
+        assert left["arbitrator"]["recommendation"] == right["arbitrator"]["recommendation"]
+        assert left["incident_forecast"] == right["incident_forecast"]
+        assert left["incident_forecast"]["status"] == "monitoring"
+        for field in ("kalman_filter", "operator_fingerprint_used", "lyapunov_value"):
             assert left["koopman"][field] == right["koopman"][field]

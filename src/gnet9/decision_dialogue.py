@@ -10,6 +10,16 @@ from .constants import ACTION_DISPLAY_NAMES
 from .arbitrator import TRIGGER_BANDS
 
 
+def describe_defense_choice(game: dict[str, Any], action: str) -> str:
+    """Формулировка решения для журнала шага и сводного отчёта."""
+    criterion = {
+        "pure_nash": " по равновесию Нэша",
+        "wald_maximin_fixed_load_scenarios": " по критерию Вальда",
+    }.get(game.get("selection_mode"), "")
+    message = f"Рекомендация человеку{criterion} — {ACTION_DISPLAY_NAMES.get(action, action)}."
+    return " ".join(filter(None, (message, game.get("selection_reason_ru"))))
+
+
 def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
     """Объяснить результаты каждого шага, не выполняя новых расчётов защиты."""
     records: list[dict[str, Any]] = []
@@ -21,9 +31,20 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
         hierarchy = snapshot.get("arbitrator", {}).get("critical_node_hierarchy", [])
         state_hausdorff = analysis.get("state_hausdorff", {})
         normalized_hausdorff = float(state_hausdorff.get("normalized_distance", 0.0) or 0.0)
-        risk = float(koopman.get("forecast_risk_score", 0.0) or 0.0)
+        incident = snapshot.get("incident_forecast", {})
+        horizons = incident.get("horizons", [])
+        forecast_message = "Ожидание сигнала датчиков."
+        if incident.get("status") == "pending":
+            forecast_message = f"Сигнал на шаге {incident['detected_step']}. Прогноз последствий запланирован на следующий шаг."
+        elif horizons:
+            forecast_message = (f"На шаге {incident['issued_step']} выпущен прогноз последствий "
+                                f"до {horizons[-1]['target_time_seconds']:g} с времени модели.")
+        elif incident.get("status") == "active":
+            forecast_message = "Датчики продолжают наблюдать инцидент. Прогноз по этому сигналу уже выдан."
         lyapunov_derivative = float(koopman.get("lyapunov_derivative_per_second", 0.0) or 0.0)
         selected = game.get("selected", {})
+        action = game.get("recommended_action") or recommendation.get("action", "OBSERVE")
+        selected_load = selected.get("attacker_action")
         top_kvu = hierarchy[0] if hierarchy else {}
         card = snapshot.get("arbitrator", {}).get("trigger_card", {})
         training = snapshot.get("training", {})
@@ -57,19 +78,15 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
             {
                 "algorithm": "Прогноз Купмана",
                 "evidence": {
-                    "risk_score": risk,
-                    "early_warning": bool(koopman.get("forecast_is_early_warning")),
-                    "targets": koopman.get("forecast_target_ids", []),
+                    "status": incident.get("status"),
+                    "detected_step": incident.get("detected_step"),
+                    "issued_step": incident.get("issued_step"),
+                    "targets": incident.get("target_ids", []),
+                    "horizons": horizons,
                     "tensor_matrix_residual": koopman.get("tensor_matrix_koopman", {}).get("one_step_residual"),
-                    "window_start_seconds": koopman.get("forecast_window_start_seconds"),
-                    "window_end_seconds": koopman.get("forecast_window_end_seconds"),
                     "nominal_training": koopman.get("nominal_training"),
                 },
-                "message_ru": (
-                    "Оценка риска по текущим и прошлым наблюдениям невысока."
-                    if risk < TRIGGER_BANDS["koopman"][0]
-                    else "Оценка риска выросла; защита требует подтверждённого события или повторяющихся признаков угрозы."
-                ),
+                "message_ru": forecast_message,
             },
             {
                 "algorithm": "Ляпунов",
@@ -98,14 +115,17 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
                 "algorithm": "Выбор защитного действия",
                 "evidence": {
                     "selection_mode": game.get("selection_mode"),
+                    "selection_reason": game.get("selection_reason"),
                     "recommended_action": game.get("recommended_action"),
+                    "selected_load": selected_load,
+                    "worst_case_load": selected_load if game.get("selection_mode") == "wald_maximin_fixed_load_scenarios" else None,
+                    "scenario_multipliers": game.get("scenario_multipliers"),
+                    "economics": game.get("economics"),
+                    "pure_nash_equilibria": game.get("pure_nash_equilibria"),
                     "defender_payoff": selected.get("defender_payoff"),
                     "attacker_payoff": selected.get("attacker_payoff"),
                 },
-                "message_ru": (
-                    f"Рекомендация человеку: {ACTION_DISPLAY_NAMES.get(recommendation.get('action', 'OBSERVE'), 'неизвестное действие')}; "
-                    f"сравнение вариантов рекомендует: {ACTION_DISPLAY_NAMES.get(game.get('recommended_action', 'OBSERVE'), 'неизвестное действие')}."
-                ),
+                "message_ru": describe_defense_choice(game, action),
             },
             {
                 "algorithm": "Рекомендации человеку и качество услуг",
@@ -136,7 +156,7 @@ def export_algorithm_dialogue(dynamics: dict[str, Any], json_path: Path, markdow
     """Сохранить пояснения как данные и как текст для чтения."""
     dialogue = build_algorithm_dialogue(dynamics)
     json_path.write_text(json.dumps(dialogue, ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = ["# Как GNet9 прогнозирует угрозу и рекомендует меры", "", dialogue["semantics_ru"], ""]
+    lines = ["# Прогноз последствий инцидента и рекомендации оператора", "", dialogue["semantics_ru"], ""]
     for record in dialogue["records"]:
         lines.extend(
             [

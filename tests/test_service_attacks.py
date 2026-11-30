@@ -8,9 +8,7 @@ import pytest
 from main import _simulation_timing, parse_args
 from src.gnet9.attacks import (
     SERVICE_REQUEST_ATTACKS, _attack_capacity_context, active_attack_events, attack_catalog,
-    observe_attack_precursors,
 )
-from src.gnet9.koopman import THREAT_METRICS, _classify_precursor_signals, _predicted_precursor_kind
 from src.gnet9.flow_details import FLOW_SHORT_LABELS
 from src.gnet9.flow_visualizer import FLOW_COLORS
 from src.gnet9.packet_simulator import simulate_packet_snapshot
@@ -96,25 +94,6 @@ def test_service_attack_packets_and_scope_preserve_reference(model, kind, step, 
     power = model.graph.nodes[events[0]["target_id"]]["l6_tensor"]
     assert target["estimated_energy_reserve_ratio"] == float(power.data[power.metric_index["energy_reserve_ratio"][0]])
     assert model.to_serializable() == reference
-
-
-@pytest.mark.parametrize("kind", ["dns_flood", "application_flood"])
-def test_service_precursor_classification_has_no_schedule_dependency(model, kind):
-    catalog = attack_catalog(model, "predictive-demo", seed=42, step_seconds=2, step_count=60)
-    profile = next(item for item in catalog if item["kind"] == kind)
-    step = profile["temporal"]["start_step"] - 5
-    records = observe_attack_precursors(model, "predictive-demo", step_index=step,
-              time_seconds=step * 2, step_seconds=2, step_count=60, seed=42)
-    precursor = next(item for item in records if item["sensor_node_id"] == profile["target_id"]
-                     and _classify_precursor_signals(item["signals"]) == kind)
-    assert not {"kind", "attack_id", "start_step", "arrival_schedule"} & precursor.keys()
-    signals = precursor["signals"]
-    assert _classify_precursor_signals(deepcopy(signals)) == kind
-    assert _classify_precursor_signals({}) == "unknown_degradation_or_attack"
-    # Подмена скрытых метаданных не меняет вывод из тех же измерений.
-    poisoned = dict(precursor, kind="power_attack", attack_id="FUTURE", start_step=9999)
-    assert _predicted_precursor_kind({"precursors": [poisoned]}) == kind
-    assert {"OBS.dns_query_pressure_ratio", "OBS.application_work_pressure_ratio"} <= THREAT_METRICS
 
 
 def test_default_mitre_demo_includes_all_events():

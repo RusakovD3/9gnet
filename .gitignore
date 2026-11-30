@@ -11,6 +11,8 @@ env/
 
 # Результаты расчётов и временные файлы
 output/
+/outputs/
+/temp-local/
 __pycache__/
 *.py[cod]
 *.log
@@ -28,5 +30,10 @@ dist/
 *.egg-info/
 
 # Поставляемая документация; остальные исходные материалы остаются локально
+/дипсик_*/
 doc/*
 !doc/full_project_explanation_ru.md
+!doc/incident_overview.png
+!doc/figures/
+doc/figures/*
+!doc/figures/*.png

@@ -1,0 +1,177 @@
+import pytest
+
+from src.gnet9 import arbitrator
+from src.gnet9.topology_builder import GNetBaselineBuilder
+
+
+MODEL = GNetBaselineBuilder().build()
+
+
+def sample(observations, queue, *, compact=False):
+    from src.gnet9.incident_analysis import capture_incident_evidence, interpret_incident
+
+    metrics = {"mean_queue_packets": queue, "mean_delay_ms": 5.0, "utilization_ratio": 0.75}
+    runtime = ({"node_ids": ["C1"], "vertex_metric_names": list(metrics),
+                "vertex_vectors": [list(metrics.values())]} if compact else
+               {"nodes": [{"id": "C1", "metrics": metrics, "attack_profile_name": "power_attack"}]})
+    evidence = capture_incident_evidence(observations, runtime, MODEL, step_index=6)
+    return interpret_incident(evidence, step_seconds=2, spectral_radius=0.8)
+
+
+def test_queue_modulates_only_supported_techniques_and_full_equals_compact():
+    raw = [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": 0.90}}]
+    idle = sample(raw, 0.0)["classifications"][0]
+    busy = sample(raw, 1.0)
+    assert busy == sample(raw, 1.0, compact=True)
+    row, = busy["classifications"]
+    assert row["technique_id"] == "T1499.001"
+    assert row["level"] == "L2" and row["queue_evidence"]["mean_queue_packets"] == 1.0
+    assert row["technique_probabilities"]["T1499.001"] > idle["technique_probabilities"]["T1499.001"]
+    assert sum(row["technique_probabilities"].values()) == pytest.approx(1)
+    assert busy["probability_is_calibrated"] is False
+    assert all(stage["status"] == "unknown" for stage in busy["kill_chain"]
+               if stage["stage"] in {"installation", "weaponization"})
+    assert any(stage["level"] == "L2" and stage["step_index"] == 6
+               for stage in busy["kill_chain"] if stage["status"] == "hypothesis")
+
+
+def test_same_node_observations_stay_separate_and_labels_cannot_name_technique():
+    raw = [{"sensor_node_id": "C1", "signals": {"user_launched_process_count": 2}},
+           {"sensor_node_id": "C1", "signals": {"endpoint_cpu_rise_ratio": 0.80},
+            "kind": "user_execution", "mitre_technique_id": "T1204"}]
+    result = sample(raw, 100)
+    assert len(result["classifications"]) == 2
+    assert all(row["technique_probabilities"] == {"unknown": 1.0} and row["technique_id"] is None
+               for row in result["classifications"])
+
+
+def test_specific_queue_signature_can_distinguish_syn_from_generic_packet_pressure():
+    raw = [{"sensor_node_id": "C1", "signals": {
+        "traffic_acceleration_ratio": 0.70, "target_concentration_ratio": 0.90,
+        "observed_packet_rate_pps": 12000, "observed_ingress_count": 3, "syn_backlog_growth_ratio": 0.88,
+    }}]
+    row, = sample(raw, 1.0)["classifications"]
+    assert row["technique_id"] == "T1499.001" and row["attack_family"] == "ddos"
+    assert row["attack_mechanism"] == "syn_flood"
+    assert row["technique_probabilities"]["T1498.001"] < row["technique_probabilities"]["T1499.001"]
+
+
+def test_equally_supported_techniques_remain_candidates_and_use_wald():
+    signals = {"distinct_probed_services_count": 24, "dhcp_service_pressure_ratio": 1.0}
+    result = sample([{"sensor_node_id": "C1", "signals": signals}], queue=0)
+    row, = result["classifications"]
+    probabilities = row["technique_probabilities"]
+    assert probabilities["T1046"] == probabilities["T1499.002"] > probabilities["unknown"]
+    assert set(row["mitre_technique_candidates"]) == {"T1046", "T1499.002"}
+    assert row["technique_id"] is None
+    assert all(item["status"] == "unknown" for item in result["kill_chain"])
+    game = arbitrator.evaluate_defense_game(MODEL, target_ids=["C1"], classifications=[row],
+                                            threat_pressure=0.5, matrix_koopman_pressure=0.0)
+    assert game["selection_mode"] == "wald_maximin_fixed_load_scenarios"
+
+
+def test_issue_uses_new_measurement_and_previous_mask_lag_without_merging_channels():
+    from src.gnet9.incident_analysis import capture_incident_evidence, interpret_incident, refresh_incident_evidence
+
+    def obs(target, count):
+        return {"sensor_node_id": target, "signals": {"distinct_probed_services_count": count}}
+
+    old = capture_incident_evidence([obs("C1", 3), obs("C2", 4)], {}, MODEL, step_index=7)
+    current = refresh_incident_evidence(old, [obs("C1", 12), obs("C2", 7), obs("C2", 9), obs("C3", 12)],
+                                        {}, MODEL, step_index=8)
+    c1, c2 = interpret_incident(current, step_seconds=2, spectral_radius=1)["classifications"]
+    assert (c1["target_id"], c1["step_index"], c1["technique_id"]) == ("C1", 8, "T1046")
+    assert 0.6 < c1["sensor_mask_scores"]["T1046"] < 0.8
+    assert c2["step_index"] == 7 and c2["signals"] == {"distinct_probed_services_count": 4}
+    assert old[0]["signals"] == {"distinct_probed_services_count": 3}
+
+
+def test_game_charges_capex_once_opex_by_horizon_and_reports_minimax_loss():
+    args = dict(target_ids=["C1"], threat_pressure=1.0, matrix_koopman_pressure=0)
+    short = arbitrator.evaluate_defense_game(MODEL, **args, horizon_seconds=20)
+    long = arbitrator.evaluate_defense_game(MODEL, **args, horizon_seconds=200)
+    a = short["economics"]["costs_by_action"]["RECOMMEND_REVIEW"]
+    b = long["economics"]["costs_by_action"]["RECOMMEND_REVIEW"]
+    assert a["capex_points"] == b["capex_points"] > 0
+    assert b["opex_points"] == pytest.approx(10 * a["opex_points"])
+    assert a["total_cost_points"] == pytest.approx(a["capex_points"] + a["opex_points"])
+    assert short["recommended_action"] != long["recommended_action"]
+    assert short["minimax_loss"]["action"] == short["recommended_action"]
+    assert short["minimax_loss"]["value"] == pytest.approx(1.0 - short["selected"]["defender_payoff"])
+    assert short["pure_nash_equilibria"] and long["pure_nash_equilibria"]
+
+
+def test_change_to_scenario_annotations_does_not_change_measurement_vector_or_pressure():
+    measured = {"maximum_target_utilization_percent": 30.0, "legitimate_loss_ratio": 0.05}
+    annotated = {**measured, "active_count": 123, "maximum_intensity_ratio": 1.0,
+                 "impacted_gold_flow_count": 48, "attack_rate_mbps": 5000.0,
+                 "target_resource_pressure": 0.99}
+    assert arbitrator.build_state_vector({}, observation={"attacks": measured}) == (
+        arbitrator.build_state_vector({}, observation={"attacks": annotated}))
+    assert arbitrator._attack_signals({"attacks": annotated})["attack_pressure"] == pytest.approx(0.30)
+
+
+@pytest.mark.parametrize(("second", "mode", "reason"), [
+    ("T1046", "pure_nash", "recognized_technique"),
+    ("T1204", "wald_maximin_fixed_load_scenarios", "mixed_classifications"),
+    (None, "wald_maximin_fixed_load_scenarios", "mixed_classifications"),
+])
+def test_game_uses_the_classifiers_winning_technique_for_each_target(second, mode, reason):
+    rows = [{"target_id": "C1", "technique_id": "T1046", "mitre_technique_candidates": ["T1046", "T1204"]},
+            {"target_id": "C2", "technique_id": second, "mitre_technique_id": "T1046"}]
+    game = arbitrator.evaluate_defense_game(MODEL, target_ids=["C1", "C2"], classifications=rows,
+                                            threat_pressure=1., matrix_koopman_pressure=.5)
+    assert game["selection_mode"] == mode
+    assert game["selection_reason"] == reason and game["selection_reason_ru"]
+    assert game["recommended_action"] == game["selected"]["defender_action"]
+    assert game["recognized_technique_ids"] == sorted(set(filter(None, ["T1046", second])))
+
+
+def test_unclassified_targets_and_candidates_do_not_enable_nash():
+    args = dict(target_ids=["C1", "C2"], threat_pressure=.5, matrix_koopman_pressure=0.)
+    candidate = {"target_id": "C1", "mitre_technique_candidates": ["T1046"], "kind": "network_scan"}
+    assert arbitrator.evaluate_defense_game(MODEL, **args, classifications=[candidate])["selection_reason"] == "unknown_technique"
+    partial = {**candidate, "technique_id": "T1046"}
+    assert arbitrator.evaluate_defense_game(MODEL, **args, classifications=[partial])["selection_reason"] == "mixed_classifications"
+
+
+def _solve_example(payoffs, *, costs=(0.1, 0.1), technique="T1046", reverse=False):
+    cells = [
+        {"defender_action": action, "attacker_action": scenario, "defender_payoff": defender, "attacker_payoff": attacker}
+        for (action, scenario), (defender, attacker) in zip([("A", "X"), ("A", "Y"), ("B", "X"), ("B", "Y")], payoffs)
+    ]
+    return arbitrator._solve_defense_game(
+        cells[::-1] if reverse else cells, dict(zip(("A", "B"), costs)),
+        target_ids=["C1"], classifications=[{"target_id": "C1", "technique_id": technique}],
+    )
+
+
+def test_two_equilibria_select_better_defender_payoff_while_wald_guarantee_can_differ():
+    payoffs = [(.9, 1), (.1, 0), (.4, 0), (.7, 1)]
+    known = _solve_example(payoffs)
+    unknown = _solve_example(payoffs, technique=None)
+    assert len(known["pure_nash_equilibria"]) == 2
+    assert known["selected"] in known["pure_nash_equilibria"]
+    assert known["recommended_action"] == "A" and known["selected"]["attacker_action"] == "X"
+    assert unknown["recommended_action"] == "B" and unknown["selected"]["attacker_action"] == "X"
+    assert known["wald_maximin"] == unknown["wald_maximin"]
+    assert known["minimax_loss"] == unknown["minimax_loss"]
+    assert known["minimax_loss"]["value"] == pytest.approx(.6)
+
+
+def test_tied_nash_payoffs_choose_lower_cost_then_stable_action_and_scenario_codes():
+    payoffs = [(1, 1)] * 4
+    for reverse in (True, False):
+        selected = _solve_example(payoffs, costs=(.5, .2), reverse=reverse)["selected"]
+        assert (selected["defender_action"], selected["attacker_action"]) == ("B", "X")
+        selected = _solve_example(payoffs, reverse=reverse)["selected"]
+        assert (selected["defender_action"], selected["attacker_action"]) == ("A", "X")
+
+
+def test_no_pure_nash_equilibrium_uses_wald_even_for_a_recognized_technique():
+    # Matching pennies: defender wins for equal choices, the other player for opposite choices.
+    game = _solve_example([(1, 0), (0, 1), (0, 1), (1, 0)])
+    assert game["pure_nash_equilibria"] == []
+    assert (game["selection_mode"], game["selection_reason"]) == ("wald_maximin_fixed_load_scenarios", "no_pure_equilibrium")
+    assert game["recommended_action"] == game["wald_maximin"]["action"]
+    assert game["selected"]["defender_payoff"] == 0

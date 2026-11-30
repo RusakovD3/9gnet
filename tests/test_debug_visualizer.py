@@ -2,13 +2,33 @@ import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgb
 from matplotlib.patches import FancyBboxPatch
 
 from src.gnet9.arbitrator import aggregate_metric
-from src.gnet9.debug_visualizer import PROCESS_BLOCKS, RuntimeCallTracer, export_debug_artifacts, _draw_process_graph
+from src.gnet9 import chart_style, plot_style
+from src.gnet9.debug_visualizer import (DebugFlowWindow, PROCESS_BLOCKS, RuntimeCallTracer,
+                                        export_debug_artifacts, _draw_process_graph)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_interactive_and_empty_debug_graph_use_light_palette_under_dark_rc_settings():
+    with plt.style.context("dark_background"):
+        window = DebugFlowWindow({"nodes": [], "edges": []})
+        try:
+            for mode in ("process", "calls", "process"):
+                window._set_mode(mode)
+                assert window.fig.get_facecolor()[:3] == window.ax.get_facecolor()[:3] == (1., 1., 1.)
+                assert to_rgb(window.ax.title.get_color()) == to_rgb(chart_style.TEXT)
+                assert window.hover_note.get_bbox_patch().get_facecolor()[:3] == (1., 1., 1.)
+                assert all(min(button.ax.get_facecolor()[:3]) > .8
+                           for button in (window.calls_button, window.process_button))
+                assert all(max(to_rgb(t.get_color())) < .75 for t in window.ax.texts)
+            assert plot_style.BACKGROUND == chart_style.BACKGROUND
+        finally:
+            plt.close(window.fig)
 
 
 def test_process_diagram_does_not_clip_any_block() -> None:

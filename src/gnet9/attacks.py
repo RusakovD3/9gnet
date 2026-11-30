@@ -13,26 +13,23 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from functools import lru_cache
+from itertools import pairwise
+import hashlib
 import math
 import random
 from typing import Any
 
-from .attack_signatures import SIGNATURE_LIMITS, flood_fields
+from .attack_signatures import (
+    MITRE_T1110_001_APT28_MIN_ATTEMPTS_PER_HOUR, MITRE_T1110_001_APT28_PROCEDURE_URL,
+    MITRE_T1110_001_ATTEMPTS_PER_SECOND, SIGNATURE_LIMITS, flood_fields,
+)
 from .models import NetworkModel
 from .routing import has_data_path, shortest_data_path
+from .service_catalog import LL_HLS_PIPELINE_DELAY_MS
 from .transport_queue import apply_transport_queues
 
 
 MITRE_ATTACK_SOURCE = "https://attack.mitre.org/techniques/"
-MITRE_T1110_001_APT28_PROCEDURE_URL = "https://attack.mitre.org/techniques/T1110/001/"
-# MITRE's APT28 procedure example says "over 300 authentication attempts per
-# hour per targeted account".  The simulator uses 300/h only as the documented
-# lower-bound reference (one expected failed login every 12 seconds), not as a
-# universal attack rate or as a real traffic generator.
-MITRE_T1110_001_APT28_MIN_ATTEMPTS_PER_HOUR = 300
-MITRE_T1110_001_ATTEMPTS_PER_SECOND = (
-    MITRE_T1110_001_APT28_MIN_ATTEMPTS_PER_HOUR / 3_600
-)
 MITRE_TACTICS_BY_TECHNIQUE = {
     **dict.fromkeys(("T1498.001", "T1498.002", "T1499.001", "T1499.002", "T1499.003", "T1529"), "TA0040"),
     "T1110.001": "TA0006", "T0831": "TA0105", "T1068": "TA0004", "T1046": "TA0007",
@@ -72,7 +69,6 @@ class AttackTemporalCharacteristics:
     duration_steps: int
     rise_steps: int
     pulse_shape: str
-    precursor_steps: int = 1
 
 
 @dataclass(frozen=True)
@@ -378,7 +374,8 @@ MITRE_DEMO_ATTACKS = (
             authentication_attempt_rate_per_second=MITRE_T1110_001_ATTEMPTS_PER_SECOND,
             authentication_failure_ratio=1.0,
             authentication_attempt_rate_origin=(
-                "mitre_t1110_001_apt28_procedure_example_lower_bound_300_attempts_per_hour_per_account"
+                f"mitre_t1110_001_apt28_procedure_example_lower_bound_{MITRE_T1110_001_APT28_MIN_ATTEMPTS_PER_HOUR}"
+                "_attempts_per_hour_per_account"
             ),
             authentication_attempt_rate_reference_url=MITRE_T1110_001_APT28_PROCEDURE_URL,
         ),
@@ -459,7 +456,7 @@ def _sensor_attack(attack_id, name_ru, kind, technique_id, technique_name, targe
                    reference_url=None, initiator_count=None):
     return AttackProfile(
         attack_id, name_ru, kind, technique_id, technique_name, (), target, target_type, (),
-        AttackTemporalCharacteristics(start, 2, 1, "sensor-ramp-then-peak", precursor_steps=0),
+        AttackTemporalCharacteristics(start, 2, 1, "sensor-ramp-then-peak"),
         AttackTechnicalCharacteristics(
             "synthetic sensor telemetry", 0, 0.0, 0, initiator_count or 0, 1.0, 0.0,
             packet_size_semantics="no_modeled_attack_packets",
@@ -552,26 +549,6 @@ PREDICTIVE_DEMO_DEFAULT_SEED = 42
 PREDICTIVE_DEMO_STEP_SECONDS = 2
 PREDICTIVE_DEMO_STEP_COUNT = 160
 PREDICTIVE_DEMO_FIRST_ATTACK_STEP = 70
-PREDICTIVE_DEMO_PRECURSOR_SECONDS = 20
-
-
-def predictive_demo_minimum_steps(step_seconds: int) -> int:
-    """Return the shortest runnable predictive-demo window.
-
-    The scenario needs its 20-second causal precursor window (at least two
-    samples) and enough trailing frames to begin and finish a scheduled event.
-    Keeping this calculation next to the schedule avoids a different
-    constraint in the CLI, simulator and documentation.
-    """
-    if step_seconds <= 0:
-        raise ValueError("Длительность шага predictive-demo должна быть положительной")
-    precursor_steps = max(
-        2,
-        math.ceil(PREDICTIVE_DEMO_PRECURSOR_SECONDS / step_seconds),
-    )
-    return precursor_steps + 5
-
-
 # Формы сценария: возрастающая вероятность начала перегрузки и
 # убывающая вероятность начала медленных попыток входа.
 PREDICTIVE_DEMO_WEIBULL_SHAPE = 1.5
@@ -737,10 +714,6 @@ def attack_catalog(
         else:
             distribution = "shifted_catalog"
         start_steps = [profile.temporal.start_step for profile in profiles]
-        precursor_start = min(
-            (profile.temporal.start_step - profile.temporal.precursor_steps for profile in profiles),
-            default=None,
-        )
         for item in catalog:
             item["arrival_shape"] = (PREDICTIVE_BRUTE_FORCE_WEIBULL_SHAPE if item["kind"] == "brute_force" else PREDICTIVE_DEMO_WEIBULL_SHAPE) if distribution == "shifted_weibull" else None
             item["arrival_schedule"] = {
@@ -749,7 +722,6 @@ def attack_catalog(
                 "realized_start_steps": list(start_steps),
                 "first_attack_step": start_steps[0] if start_steps else None,
                 "interval_steps": config.attack_interval_steps,
-                "precursor_start_step": precursor_start,
             }
     return catalog
 
@@ -804,7 +776,6 @@ def predictive_demo_weibull_schedule(
     step_count: int = PREDICTIVE_DEMO_STEP_COUNT,
     event_count: int = 8,
     shape: float = PREDICTIVE_DEMO_WEIBULL_SHAPE,
-    precursor_steps: int | None = None,
     shape_by_event: tuple[float, ...] | None = None,
     recovery_steps: int = 3,
 ) -> WeibullArrivalSchedule:
@@ -829,32 +800,11 @@ def predictive_demo_weibull_schedule(
         or any(not math.isfinite(k) or k <= 0 for k in shape_by_event)
     ):
         raise ValueError("Для каждого события нужна конечная положительная форма Вейбулла")
-    resolved_precursor_steps = (
-        predictive_demo_minimum_steps(step_seconds) - 5
-        if precursor_steps is None
-        else int(precursor_steps)
-    )
-    first_start_step = resolved_precursor_steps + 2
-    if recovery_steps < 3:
-        raise ValueError("После серии нужно оставить не менее трёх шагов")
-    last_start_step = step_count - recovery_steps
-    available_slots = last_start_step - first_start_step + 1
-    if resolved_precursor_steps < 2 or available_slots < 1:
-        minimum_steps = (
-            predictive_demo_minimum_steps(step_seconds)
-            if precursor_steps is None
-            else resolved_precursor_steps + 5
-        )
-        raise ValueError(
-            f"Для окна предвестника {resolved_precursor_steps} шагов требуется не менее {minimum_steps} шагов "
-            f"при окне предвестника {resolved_precursor_steps} шагов"
-        )
-
-    # Начало процесса лежит за один шаг до первой допустимой атаки. Времени
-    # достаточно и для прогрева t0, и для минимум двух причинных измерений.
-    window_origin_step = first_start_step - 1
-    available_seconds = (last_start_step - window_origin_step) * step_seconds
-    expected_interval = available_seconds / event_count
+    if step_count < 0 or recovery_steps < 0:
+        raise ValueError("Число шагов не может быть отрицательным")
+    window_origin_step = 0
+    last_start_step = max(1, step_count - recovery_steps) if step_count else 0
+    expected_interval = max(1, last_start_step) * step_seconds / event_count
     scale_seconds = expected_interval / math.gamma(1.0 + 1.0 / shape)
 
     schedule_seed = (int(seed) ^ 0x5EED_B011) & ((1 << 64) - 1)
@@ -889,10 +839,9 @@ def predictive_demo_weibull_schedule(
         else "safety_event_limit_reached"
     )
 
-    prior_steps = [window_origin_step, *realized_steps[:-1]]
     realized_intervals = tuple(
         (current - previous) * step_seconds
-        for previous, current in zip(prior_steps, realized_steps, strict=True)
+        for previous, current in pairwise([window_origin_step, *realized_steps])
     )
     hazards = tuple(
         k / scale * (interval / scale) ** (k - 1.0)
@@ -951,8 +900,7 @@ def _predictive_kind_sequence(seed: int) -> tuple[AttackKind, ...]:
 
 def predictive_demo_mixed_schedule(*, seed=PREDICTIVE_DEMO_DEFAULT_SEED,
                                    step_seconds=PREDICTIVE_DEMO_STEP_SECONDS,
-                                   step_count=PREDICTIVE_DEMO_STEP_COUNT,
-                                   precursor_steps=None) -> WeibullArrivalSchedule:
+                                   step_count=PREDICTIVE_DEMO_STEP_COUNT) -> WeibullArrivalSchedule:
     """Форма 1,5 для перегрузки, 0,7 для медленных попыток входа.
 
     Интервалы независимы, но имеют разные распределения для разных типов.
@@ -963,8 +911,8 @@ def predictive_demo_mixed_schedule(*, seed=PREDICTIVE_DEMO_DEFAULT_SEED,
                    else PREDICTIVE_DEMO_WEIBULL_SHAPE for kind in kinds)
     return predictive_demo_weibull_schedule(seed=seed, step_seconds=step_seconds,
                                           step_count=step_count, event_count=len(kinds),
-                                          precursor_steps=precursor_steps, shape_by_event=shapes,
-                                          recovery_steps=11 if step_count >= predictive_demo_minimum_steps(step_seconds) + 11 else 3)
+                                          shape_by_event=shapes,
+                                          recovery_steps=11 if step_count >= 26 else 3)
 
 def predictive_demo_attack_profiles(
     model: NetworkModel | None,
@@ -975,9 +923,7 @@ def predictive_demo_attack_profiles(
 ) -> tuple[AttackProfile, ...]:
     """Построить воспроизводимое расписание не более чем из девяти атак.
 
-    Генератор знает расписание, но наблюдателю оно не передаётся: Купман получает
-    только плавно нарастающие показания датчиков. Это отделяет сценарий испытаний
-    от входных признаков прогнозатора и исключает чтение будущего шага напрямую.
+    Генератор использует расписание только для расчёта воздействия на текущем шаге.
     """
     if step_seconds <= 0:
         raise ValueError("Длительность шага predictive-demo должна быть положительной")
@@ -987,17 +933,10 @@ def predictive_demo_attack_profiles(
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
-    # Нужны как минимум два причинных отсчёта: один наблюдает аномалию, второй
-    # подтверждает её. ceil сохраняет окно не короче 20 с при любом такте.
-    precursor_steps = max(
-        2,
-        math.ceil(PREDICTIVE_DEMO_PRECURSOR_SECONDS / step_seconds),
-    )
     arrival_schedule = predictive_demo_mixed_schedule(
         seed=seed,
         step_seconds=step_seconds,
         step_count=step_count,
-        precursor_steps=precursor_steps,
     )
 
     rng = random.Random(int(seed))
@@ -1127,7 +1066,6 @@ def predictive_demo_attack_profiles(
                     duration_steps=duration_steps,
                     rise_steps=rise_steps,
                     pulse_shape=("power-drop" if kind == AttackKind.POWER_ATTACK else "smooth-ramp-then-peak"),
-                    precursor_steps=precursor_steps,
                 ),
                 technical=technical,
                 latency_penalty_ms=latency_penalty,
@@ -1844,6 +1782,7 @@ def active_attack_events(
         target_criticality = model.graph.nodes[profile.target_id].get("critical_protection", {})
         event = {
             **profile.to_dict(),
+            "scenario_seed": resolved_seed,
             "step_index": step_index,
             "time_seconds": time_seconds,
             "interval_seconds": resolved_step_seconds,
@@ -1869,15 +1808,11 @@ def active_attack_events(
             if profile.technical.initiator_count is not None:
                 sensor["observed_ingress_count"] = profile.technical.initiator_count
         else:
-            sensor = _precursor_signals(profile, maturity=intensity)
-            sensor.pop("signal_confidence")
+            sensor = _profile_signals(profile, intensity)
+        sensor["observed_packet_rate_pps"] = event["effective_packet_rate_pps"]
         event["sensor_signals"] = sensor
         if profile.kind == AttackKind.BRUTE_FORCE:
-            event["effective_authentication_attempt_rate_per_second"] = round(
-                float(profile.technical.authentication_attempt_rate_per_second or 0.0)
-                * intensity,
-                6,
-            )
+            event["effective_authentication_attempt_rate_per_second"] = sensor["authentication_attempt_rate_per_second"]
             event["effective_failed_authentication_attempt_count"] = round(
                 float(event["effective_authentication_attempt_rate_per_second"])
                 * resolved_step_seconds
@@ -1900,7 +1835,6 @@ def active_attack_events(
             event["scenario_weight_semantics"] = "realized_event_mass"
             event["kind_weight"] = PREDICTIVE_DEMO_KIND_WEIGHTS[profile.kind.value]
             event["scenario_weight_origin"] = "scenario_assumption"
-            event["scenario_seed"] = resolved_seed
             event["time_scale_semantics"] = "accelerated_demo_not_real_incident_duration"
             if arrival_schedule is not None:
                 # В рабочем состоянии публикуется только уже состоявшийся
@@ -2200,107 +2134,6 @@ def _power_runtime_view(
     }
 
 
-def observe_attack_precursors(
-    model: NetworkModel,
-    scenario: str,
-    *,
-    step_index: int,
-    time_seconds: int,
-    step_seconds: int,
-    step_count: int | None = None,
-    seed: int | None = None,
-    config: Any | None = None,
-) -> list[dict[str, Any]]:
-    """Вернуть только наблюдаемую телеметрию до атаки, без будущего трафика.
-
-    В демонстрационном сценарии в течение причинного окна постепенно появляются
-    признаки, которые в реальной сети пришли бы от NetFlow/IDS/очередей/UPS:
-    рост частоты обращений, числа источников, SYN-backlog или аномалия
-    управляющего канала питания. Скрытое расписание атаки в вектор Купмана не
-    передаётся.
-    """
-    if scenario == "none":
-        return []
-    resolved_seed, resolved_step_seconds, resolved_step_count = _scenario_options(
-        seed=seed,
-        step_seconds=step_seconds,
-        step_count=step_count,
-        config=config,
-    )
-    profiles = _profiles_for_scenario(
-        model,
-        scenario,
-        seed=resolved_seed,
-        step_seconds=resolved_step_seconds,
-        step_count=resolved_step_count,
-        config=config,
-    )
-
-    observations: list[dict[str, Any]] = []
-    for profile_index, profile in enumerate(profiles, start=1):
-        lead_steps = profile.temporal.start_step - step_index
-        if lead_steps < 1 or lead_steps > profile.temporal.precursor_steps:
-            continue
-        maturity = (profile.temporal.precursor_steps - lead_steps + 1) / max(
-            profile.temporal.precursor_steps,
-            1,
-        )
-        signals = _precursor_signals(profile, maturity=maturity)
-        common = {
-            "observation_type": "pre_attack_telemetry",
-            "observed_at_step": step_index,
-            "observed_at_seconds": time_seconds,
-            "signal_confidence": signals.pop("signal_confidence"),
-            "signals": signals,
-            "value_origin": "scenario_assumption",
-        }
-        if scenario == "predictive-demo":
-            # Только сырые показания известного датчика. Здесь намеренно нет
-            # attack_id, типа/начала атаки, горизонта и предполагаемой цели.
-            # Даже correlation_id не кодирует цель или профиль испытания.
-            observations.append(
-                {
-                    **common,
-                    "correlation_id": f"TEL-{resolved_seed}-{step_index}-{profile_index}",
-                    # Идентификатор означает место фактического измерения
-                    # аномальной очереди/NetFlow/UPS, а не скрытую «будущую цель».
-                    # Именно поэтому контроллер может локализовать область риска,
-                    # не получая start_step, тип атаки или attack_id.
-                    "sensor_node_id": profile.target_id,
-                    # На слабой ранней ступени NetFlow видит лишь часть
-                    # источников. Полный будущий набор ingress не раскрывается.
-                    "observed_source_node_ids": list(profile.ingress_nodes)[
-                        : min(
-                            len(profile.ingress_nodes),
-                            max(1, int(signals.get("suspicious_source_count", 1))),
-                        )
-                    ],
-                    "description_ru": (
-                        "Наблюдаемая локальная аномалия датчика: частота, энтропия источников, "
-                        "рост очереди и состояние управления питанием. Интерпретацию и прогноз "
-                        "самостоятельно выполняет анализатор Купмана."
-                    ),
-                }
-            )
-        else:
-            observations.append(
-                {
-                    **common,
-                    "correlation_id": f"TEL-{step_index}-{profile.target_id}",
-                    "sensor_node_id": profile.target_id,
-                    "suspected_target_id": profile.target_id,
-                    "observed_source_node_ids": list(profile.ingress_nodes),
-                    "target_type": profile.target_type,
-                    "description_ru": (
-                        "Наблюдаемые предвестники; активная атака и вредоносный "
-                        "поток на этом шаге ещё не сформированы. Тип воздействия "
-                        "определяется анализатором по сигналам, а не читается из расписания."
-                    ),
-                }
-            )
-    return observations
-
-
 def build_current_attack_flows(
     events: list[dict[str, Any]],
     identities: Mapping[str, Any] | None = None,
@@ -2309,19 +2142,32 @@ def build_current_attack_flows(
     return [flow for event in events for flow in _build_attack_flows(event, identities=identities)]
 
 
+def _sample_packet_drops(expected: float, flow_id: str, event: Mapping[str, Any]) -> int:
+    """Округлить неотрицательное ожидание в пакетах. При 2,25 результат равен 3 с вероятностью ¼."""
+    whole = int(expected)
+    fraction = expected - whole
+    if fraction == 0:
+        return whole
+    # Отдельная выборка для потока, события и шага. Порядок обхода не важен.
+    key = (
+        event.get("scenario_seed", PREDICTIVE_DEMO_DEFAULT_SEED),
+        event["step_index"], event["attack_id"], flow_id,
+    )
+    digest = hashlib.blake2b(repr(key).encode("utf-8"), digest_size=8, person=b"packet-loss").digest()
+    return whole + (int.from_bytes(digest, "big") < fraction * 2**64)
+
+
 def apply_attack_effects(
     model: NetworkModel,
     legitimate_flows: list[dict[str, Any]],
     events: list[dict[str, Any]],
     *,
-    precursor_events: list[dict[str, Any]] | None = None,
     identities: Mapping[str, Any] | None = None,
     scenario: str | None = None,
     power_runtime_state: Mapping[str, Mapping[str, Any]] | None = None,
     prepared_attack_flows: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Ухудшить затронутые легитимные потоки и добавить агрегированные flood-потоки."""
-    precursor_events = precursor_events or []
     flows = [dict(flow) for flow in legitimate_flows]
     for flow in flows:
         flow["is_attack_traffic"] = False
@@ -2346,24 +2192,14 @@ def apply_attack_effects(
                 continue
             intensity = float(event["intensity_ratio"])
             resource_pressure = float(event["target_resource_pressure"])
-            raw_loss_ratio = min(
-                0.95,
-                float(event["legitimate_loss_ratio"]) * intensity * resource_pressure,
-            )
-            loss_ratio = raw_loss_ratio
-            raw_dropped = min(int(flow["packet_count"]), math.ceil(int(flow["packet_count"]) * raw_loss_ratio))
-            raw_already_dropped = int(flow.get("raw_attack_dropped_packets", 0))
-            raw_increment = min(
-                max(0, int(flow["packet_count"]) - raw_already_dropped),
-                raw_dropped,
-            )
+            loss_ratio = float(event["legitimate_loss_ratio"]) * intensity * resource_pressure
+            loss_ratio = max(0.0, min(0.95, loss_ratio))
+            packet_count = int(flow["packet_count"])
             already_dropped = int(flow.get("observed_dropped_packets", 0))
-            dropped = min(
-                max(0, int(flow["packet_count"]) - already_dropped),
-                math.ceil(int(flow["packet_count"]) * loss_ratio),
-            )
+            expected = min(packet_count * loss_ratio, max(0, packet_count - already_dropped))
+            dropped = _sample_packet_drops(expected, flow["flow_id"], event)
             flow["observed_dropped_packets"] = already_dropped + dropped
-            flow["raw_attack_dropped_packets"] = raw_already_dropped + raw_increment
+            flow["raw_attack_dropped_packets"] += dropped
             if flow.get("transport") == "TCP":
                 flow["observed_retransmissions"] = int(flow.get("observed_retransmissions", 0)) + dropped
             latency_penalty_ms = (
@@ -2449,11 +2285,13 @@ def apply_attack_effects(
         for event, observation in zip(events, target_observations, strict=True)
         if event.get("kind") == AttackKind.BRUTE_FORCE.value
     ]
-    precursor_summary = _precursor_summary(precursor_events)
+    intrusion_events = [event for event in events if not event.get("is_recovery_effect")]
+    sensor_summary = _sensor_summary([event["sensor_signals"] for event in intrusion_events
+                                      if event.get("sensor_signals")])
     for kind, signal in ((AttackKind.DNS_FLOOD, "dns_query_pressure_ratio"),
                          (AttackKind.APPLICATION_FLOOD, "application_work_pressure_ratio")):
-        precursor_summary[signal] = max(
-            float(precursor_summary[signal]),
+        sensor_summary[signal] = max(
+            float(sensor_summary[signal]),
             max((float(event["target_resource_pressure"]) * float(event["intensity_ratio"])
                  for event in events if event["kind"] == kind.value), default=0.0),
         )
@@ -2479,33 +2317,32 @@ def apply_attack_effects(
             if event.get("power_failure_mode") == "brownout_feed_loss"
         ]
         if cyber_observations:
-            precursor_summary["power_control_anomaly_ratio"] = max(
-                float(precursor_summary["power_control_anomaly_ratio"]),
+            sensor_summary["power_control_anomaly_ratio"] = max(
+                float(sensor_summary["power_control_anomaly_ratio"]),
                 max(
                     1.0 - float(item.get("estimated_availability_ratio", 1.0))
                     for item in cyber_observations
                 ),
             )
         if brownout_observations:
-            precursor_summary["power_voltage_sag_ratio"] = max(
-                float(precursor_summary["power_voltage_sag_ratio"]),
+            sensor_summary["power_voltage_sag_ratio"] = max(
+                float(sensor_summary["power_voltage_sag_ratio"]),
                 max(
                     1.0 - float(item.get("ups_input_voltage_ratio", 1.0))
                     for item in brownout_observations
                 ),
             )
             if any(bool(item.get("ups_on_battery")) for item in brownout_observations):
-                precursor_summary["battery_discharge_rate_ratio"] = max(
-                    float(precursor_summary["battery_discharge_rate_ratio"]),
+                sensor_summary["battery_discharge_rate_ratio"] = max(
+                    float(sensor_summary["battery_discharge_rate_ratio"]),
                     min(1.0, active_power_pressure * 0.70),
                 )
     power_records = [
         dict(value) for _, value in sorted((power_runtime_state or {}).items())
     ]
-    intrusion_events = [event for event in events if not event.get("is_recovery_effect")]
     recovery_events = [event for event in events if event.get("is_recovery_effect")]
     return all_flows, {
-        "scenario": scenario or ("mitre-demo" if events or precursor_events else "none"),
+        "scenario": scenario or ("mitre-demo" if events else "none"),
         "active": bool(events),
         "active_count": len(events),
         "intrusion_active": bool(intrusion_events),
@@ -2518,10 +2355,7 @@ def apply_attack_effects(
              "value_origin": "synthetic_current_sensor_observation"}
             for event in intrusion_events if event.get("sensor_signals")
         ],
-        "precursor_active": bool(precursor_events),
-        "precursor_count": len(precursor_events),
-        "precursors": precursor_events,
-        **precursor_summary,
+        **sensor_summary,
         "sla_restoration": _sla_restoration_summary(model, flows),
         "raw_attack_packet_count": raw_attack_packets,
         "attack_packet_count": attack_packets,
@@ -2837,7 +2671,7 @@ def _evaluate_flow_slo(model: NetworkModel, flow: dict[str, Any]) -> dict[str, A
         # Число сегментов за короткий шаг — пуассоновская реализация,
         # а не оценка устойчивой скорости целого файла. Берём заданное
         # ожидание полезной нагрузки и сохраняем текущую потерю эффективности
-        # (включая TCP-восстановление). Без ожидания остаётся прежняя оценка.
+        # по доставленным байтам. Без ожидания остаётся прежняя оценка.
         expected_payload_kbps = float(flow.get("normal_expected_payload_rate_bps",
                                                 offered_payload_kbps * 1000.0)) / 1000.0
         efficiency = (min(1.0, delivered_payload_kbps / offered_payload_kbps)
@@ -2992,12 +2826,11 @@ def _evaluate_flow_slo(model: NetworkModel, flow: dict[str, Any]) -> dict[str, A
         )
 
     elif traffic_kind == "live_streaming":
-        live_edge_base_ms = float(flow.get("glass_to_glass_latency_ms", latency_ms))
-        live_edge_latency_ms = (
-            live_edge_base_ms
-            + max(0.0, float(flow.get("additional_latency_ms", 0.0)))
-            + max(0.0, float(flow.get("attack_latency_penalty_ms", 0.0)))
-        )
+        # Сетевая задержка уже включает очередь и ожидание повтора TCP.
+        # Например, при пути 20 мс и конвейере 1300 мс до плеера пройдёт 1320 мс.
+        live_edge_latency_ms = LL_HLS_PIPELINE_DELAY_MS + latency_ms
+        flow["live_pipeline_delay_ms"] = LL_HLS_PIPELINE_DELAY_MS
+        flow["glass_to_glass_latency_ms"] = live_edge_latency_ms
         add_metric(
             "ll_hls_live_edge_latency_ms",
             label_ru="задержка относительно live edge",
@@ -3006,8 +2839,8 @@ def _evaluate_flow_slo(model: NetworkModel, flow: dict[str, Any]) -> dict[str, A
             unit="ms",
             comparison="lte",
             evidence="assumed",
-            value_origin="engineering_pipeline_baseline_plus_modeled_network_penalties",
-            note_ru="encoder/player pipeline задан инженерной baseline-оценкой, а не медиаплеером",
+            value_origin="assumed_encoder_player_delay_plus_current_one_way_delivery_time",
+            note_ru="Время кодирования и буферизации плеера задано инженерной оценкой.",
         )
         add_metric(
             "ll_hls_delivered_bitrate_kbps",
@@ -3384,51 +3217,37 @@ def _build_attack_flows(
     return flows
 
 
-def _precursor_signals(
-    profile: AttackProfile,
-    *,
-    maturity: float = 1.0,
-) -> dict[str, float | int]:
-    """Сформировать только сырые признаки с плавным нарастанием 0 → 1.
-
-    Кубическая функция smoothstep не создаёт скачка на границах окна. Поэтому
-    временной анализатор видит тренд датчиков, а не бинарный флаг из расписания.
-    """
+def _profile_signals(profile: AttackProfile, intensity: float) -> dict[str, float | int]:
+    """Показания действующего воздействия при текущей доле пиковой нагрузки."""
     source_count = max(1, int(profile.technical.source_count))
     source_entropy = min(1.0, math.log1p(source_count) / math.log1p(1_600))
     scan_rate = min(150_000.0, float(profile.technical.packet_rate_pps) * 0.02)
     if profile.kind == AttackKind.DOS:
-        confidence, acceleration, syn_growth, power_anomaly, concentration = (0.68, 0.58, 0.0, 0.0, 0.94)
+        acceleration, syn_growth, power_anomaly, concentration = (0.58, 0.0, 0.0, 0.94)
     elif profile.kind == AttackKind.DDOS:
-        confidence, acceleration, syn_growth, power_anomaly, concentration = (0.82, 0.86, 0.0, 0.0, 0.89)
+        acceleration, syn_growth, power_anomaly, concentration = (0.86, 0.0, 0.0, 0.89)
     elif profile.kind == AttackKind.SYN_FLOOD:
-        confidence, acceleration, syn_growth, power_anomaly, concentration = (0.88, 0.76, 0.93, 0.0, 0.97)
+        acceleration, syn_growth, power_anomaly, concentration = (0.76, 0.93, 0.0, 0.97)
     elif profile.kind == AttackKind.BRUTE_FORCE:
-        confidence, acceleration, syn_growth, power_anomaly, concentration = (0.76, 0.0, 0.0, 0.0, 1.0)
+        acceleration, syn_growth, power_anomaly, concentration = (0.0, 0.0, 0.0, 1.0)
         scan_rate = 0.0
     elif profile.kind in TARGET_REQUEST_CPU_BUDGET_MS_PER_SECOND:
-        confidence, acceleration, syn_growth, power_anomaly, concentration = (0.82, 0.0, 0.0, 0.0, 0.97)
+        acceleration, syn_growth, power_anomaly, concentration = (0.0, 0.0, 0.0, 0.97)
         scan_rate = 0.0
     else:
         power_anomaly = 0.94 if profile.power_failure_mode == "cyber_shutdown" else 0.0
-        confidence, acceleration, syn_growth, concentration = (0.90, 0.0, 0.0, 1.0)
+        acceleration, syn_growth, concentration = (0.0, 0.0, 1.0)
         scan_rate = 0.0
 
-    maturity = min(1.0, max(0.0, float(maturity)))
-    ramp = maturity * maturity * (3.0 - 2.0 * maturity)
-    # При 20-секундном окне первая ступень остаётся ниже порогов классификации,
-    # а вторая уже даёт различимый профиль. Поэтому два причинных отсчёта по 2 с
-    # дают ожидаемое упреждение 18 с без чтения скрытого start_step.
-    visible_fraction = 0.29 + 0.71 * ramp
     brownout = (
         profile.kind == AttackKind.POWER_ATTACK
         and profile.power_failure_mode == "brownout_feed_loss"
     )
-    power_sag = 0.12 * visible_fraction if brownout else 0.0
-    battery_discharge = 0.75 * visible_fraction if brownout else 0.0
+    power_sag = 0.12 * intensity if brownout else 0.0
+    battery_discharge = 0.75 * intensity if brownout else 0.0
     authentication_rate = (
         float(profile.technical.authentication_attempt_rate_per_second or 0.0)
-        * visible_fraction
+        * intensity
         if profile.kind == AttackKind.BRUTE_FORCE
         else 0.0
     )
@@ -3438,35 +3257,33 @@ def _precursor_signals(
         else 0.0
     )
     return {
-        "signal_confidence": round(confidence * (0.50 + 0.50 * ramp), 6),
-        "dns_query_pressure_ratio": round(min(1.0, _request_work_ratio(profile)) * visible_fraction, 6)
+        "dns_query_pressure_ratio": round(min(1.0, _request_work_ratio(profile)) * intensity, 6)
         if profile.kind == AttackKind.DNS_FLOOD else 0.0,
-        "application_work_pressure_ratio": round(min(1.0, _request_work_ratio(profile)) * visible_fraction, 6)
+        "application_work_pressure_ratio": round(min(1.0, _request_work_ratio(profile)) * intensity, 6)
         if profile.kind == AttackKind.APPLICATION_FLOOD else 0.0,
-        "suspicious_source_count": max(1, round(source_count * visible_fraction)),
-        "observed_ingress_count": max(1, round(len(profile.ingress_nodes) * visible_fraction)) if profile.ingress_nodes else 0,
-        "observed_reflection_ratio": round(visible_fraction, 6) if profile.kind == AttackKind.DDOS else 0.0,
-        "source_entropy_ratio": round(source_entropy * visible_fraction, 6),
-        "scan_rate_pps": round(scan_rate * visible_fraction, 3),
-        "traffic_acceleration_ratio": round(acceleration * visible_fraction, 6),
-        "syn_backlog_growth_ratio": round(syn_growth * visible_fraction, 6),
-        "power_control_anomaly_ratio": round(power_anomaly * visible_fraction, 6),
+        "suspicious_source_count": max(1, round(source_count * intensity)),
+        "observed_ingress_count": max(1, round(len(profile.ingress_nodes) * intensity)) if profile.ingress_nodes else 0,
+        "observed_reflection_ratio": round(intensity, 6) if profile.kind == AttackKind.DDOS else 0.0,
+        "source_entropy_ratio": round(source_entropy * intensity, 6),
+        "scan_rate_pps": round(scan_rate * intensity, 3),
+        "traffic_acceleration_ratio": round(acceleration * intensity, 6),
+        "syn_backlog_growth_ratio": round(syn_growth * intensity, 6),
+        "power_control_anomaly_ratio": round(power_anomaly * intensity, 6),
         "ups_input_voltage_ratio": round(1.0 - power_sag, 6),
         "power_voltage_sag_ratio": round(power_sag, 6),
         "battery_discharge_rate_ratio": round(battery_discharge, 6),
-        "authentication_failure_rate_per_second": round(authentication_rate, 6),
+        "authentication_attempt_rate_per_second": round(authentication_rate, 6),
+        "authentication_failure_rate_per_second": round(authentication_rate * authentication_failure_ratio, 6),
         "authentication_failure_ratio": round(authentication_failure_ratio, 6),
         "account_lockout_pressure": round(min(1.0, authentication_rate), 6),
-        "target_concentration_ratio": round(0.30 + (concentration - 0.30) * ramp, 6),
+        "target_concentration_ratio": round(concentration * intensity, 6),
     }
 
 
-def _precursor_summary(precursors: list[dict[str, Any]]) -> dict[str, Any]:
-    signals = [item.get("signals", {}) for item in precursors]
+def _sensor_summary(signals: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "dns_query_pressure_ratio": max((float(item.get("dns_query_pressure_ratio", 0.0)) for item in signals), default=0.0),
         "application_work_pressure_ratio": max((float(item.get("application_work_pressure_ratio", 0.0)) for item in signals), default=0.0),
-        "precursor_confidence": max((float(item.get("signal_confidence", 0.0)) for item in precursors), default=0.0),
         "suspicious_source_count": sum(int(item.get("suspicious_source_count", 0)) for item in signals),
         "source_entropy_ratio": max((float(item.get("source_entropy_ratio", 0.0)) for item in signals), default=0.0),
         "scan_rate_pps": sum(float(item.get("scan_rate_pps", 0.0)) for item in signals),
@@ -3475,15 +3292,6 @@ def _precursor_summary(precursors: list[dict[str, Any]]) -> dict[str, Any]:
         "power_control_anomaly_ratio": max((float(item.get("power_control_anomaly_ratio", 0.0)) for item in signals), default=0.0),
         "power_voltage_sag_ratio": max((float(item.get("power_voltage_sag_ratio", 0.0)) for item in signals), default=0.0),
         "battery_discharge_rate_ratio": max((float(item.get("battery_discharge_rate_ratio", 0.0)) for item in signals), default=0.0),
-        "authentication_failure_rate_per_second": sum(
-            float(item.get("authentication_failure_rate_per_second", 0.0)) for item in signals
-        ),
-        "authentication_failure_ratio": max(
-            (float(item.get("authentication_failure_ratio", 0.0)) for item in signals), default=0.0
-        ),
-        "account_lockout_pressure": max(
-            (float(item.get("account_lockout_pressure", 0.0)) for item in signals), default=0.0
-        ),
         "target_concentration_ratio": max((float(item.get("target_concentration_ratio", 0.0)) for item in signals), default=0.0),
     }
 

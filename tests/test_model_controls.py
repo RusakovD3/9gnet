@@ -40,7 +40,7 @@ def test_lazy_operator_nonzero_rectangular_vectors_and_transpose(monkeypatch):
 def test_trigger_card_requires_confirmation_and_distinguishes_threats(monkeypatch):
     options = dict(hausdorff=0.9, risk=0.9, lyapunov_pressure=0.8, decision_pressure=0.9, source_confirmed=False)
     unconfirmed = build_trigger_card(**options, confirmed=False, attack_kind="ddos")
-    assert unconfirmed["action"] == "OBSERVE_PRECURSOR"
+    assert unconfirmed["action"] == "VERIFY_INCIDENT"
     assert unconfirmed["execution_mode"] == "human_only"
     power = build_trigger_card(**options, confirmed=True, attack_kind="power_attack")
     syn = build_trigger_card(**options, confirmed=True, attack_kind="syn_flood")
@@ -97,7 +97,8 @@ def test_tcp_recovery_and_udp_do_not_double_count_loss(model):
     apply_transport_queues(model, [tcp, udp])
     assert tcp["transport_queue"]["tcp_recovery_seconds"] > 0
     assert udp["transport_queue"]["tcp_recovery_seconds"] == 0
-    assert tcp["goodput_mbps"] < udp["goodput_mbps"]
+    # Оба потока доставили по 20 000 байт за 2 с; ожидание повтора относится к задержке.
+    assert tcp["goodput_mbps"] == udp["goodput_mbps"] == pytest.approx(0.08)
     assert tcp["one_way_latency_ms"] > 5
     assert tcp["observed_dropped_packets"] == udp["observed_dropped_packets"] == 800
     assert udp["observed_retransmissions"] == 0
@@ -111,14 +112,12 @@ def test_cli_schedule_and_training_before_step_50(model):
     starts = [item["temporal"]["start_step"] for item in catalog]
     assert starts == list(range(50, 50 + 10 * len(starts), 10))
     original = deepcopy(model.graph.nodes["C1"]["tensor"].data)
-    # До предвестников — 39 чистых переходов. Проверяем обучение и начало
-    # воздействия; полная серия проверяется обычным запуском.
     short = DynamicsConfig(step_count=53, step_seconds=2, attack_scenario="predictive-demo", attack_start_step=50, attack_interval_steps=10, snapshot_detail="summary", packet_detail="summary")
     result = simulate_stationary_dynamics(model, short)
-    clean = [s for s in result["snapshots"] if 1 <= s["step_index"] < 40]
-    assert len(clean) == 39
+    clean = [s for s in result["snapshots"] if 1 <= s["step_index"] < 50]
+    assert len(clean) == 49
     assert all(s["training"]["operator_updated"] for s in clean)
-    assert all(not s["attacks"]["active"] and not s["attacks"]["precursor_active"] for s in clean)
+    assert all(not s["attacks"]["active"] and s["incident_forecast"]["status"] == "monitoring" for s in clean)
     assert all(s["arbitrator"]["recommendation"]["action"] == "OBSERVE" for s in clean)
     assert result["training_summary"]["first_attack_step"] == 50
     assert result["ideal_t0"]["ok"]
@@ -130,7 +129,7 @@ def test_recovery_transition_is_not_used_for_training(model):
     state = baseline["snapshots"][0]["state_vector"]
     analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=2)
     analyzer.analyze_step(model, state, attack_state={}, step_index=0, time_seconds=0)
-    attack = {"events": [{"attack_id": "test", "target_id": "C1", "kind": "dos"}]}
+    attack = {"signature_observations": [{"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": 0.9}}]}
     analyzer.analyze_step(model, state, attack_state=attack, step_index=1, time_seconds=2)
     recovery = analyzer.analyze_step(model, state, attack_state={}, step_index=2, time_seconds=4)
     assert recovery["update_applied_for_next_step"] is False

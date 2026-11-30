@@ -1,11 +1,15 @@
+import pytest
+
 from src.gnet9.attacks import (
     MITRE_DEMO_ATTACKS,
     MITRE_T1110_001_ATTEMPTS_PER_SECOND,
+    active_attack_events,
+    apply_attack_effects,
     attack_catalog,
     mitre_tensor_mapping_catalog,
 )
 from src.gnet9.constants import SUBSCRIBER_COUNT
-from src.gnet9.dynamics import DynamicsConfig, _koopman_evaluation, simulate_stationary_dynamics
+from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.routing import path_uses_only_data_plane_transit
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
@@ -13,23 +17,50 @@ from src.gnet9.topology_builder import GNetBaselineBuilder
 MODEL = GNetBaselineBuilder().build()
 
 
-def test_false_warning_requires_coverage_of_its_whole_window():
-    warning = {
-        "step_index": 1, "time_seconds": 5,
-        "koopman": {
-            "forecast_is_early_warning": True, "forecast_window_start_step": 2,
-            "forecast_window_end_step": 3,
-            "forecast_entity_records": [{"target_id": "C1", "kind": "dos"}],
-        },
-    }
-    partial = [warning, {"step_index": 2, "time_seconds": 10}]
-    complete = [*partial, {"step_index": 3, "time_seconds": 15}]
-    unresolved = _koopman_evaluation(partial, step_seconds=5, required_lead_seconds=5)
-    resolved = _koopman_evaluation(complete, step_seconds=5, required_lead_seconds=5)
-    assert unresolved["right_censored_warning_count"] == 1
-    assert unresolved["false_positive_warning_count"] == 0
-    assert resolved["right_censored_warning_count"] == 0
-    assert resolved["false_positive_warning_count"] == 1
+def test_short_flow_drops_follow_the_expected_rate_and_replay_by_flow():
+    def event_at(seed=42):
+        event = active_attack_events(
+            MODEL, "mitre-demo", step_index=2, time_seconds=10, step_seconds=5, seed=seed,
+        )[0]
+        return dict(event, legitimate_loss_ratio=0.125, intensity_ratio=1.0,
+                    target_resource_pressure=1.0)
+
+    event = event_at()
+    flows = [
+        {"flow_id": f"short-{i}", "packet_count": 1, "observed_dropped_packets": 0,
+         "route": [event["target_id"]]}
+        for i in range(2048)
+    ]
+
+    def loss_by_flow(inputs, event):
+        results, _ = apply_attack_effects(MODEL, inputs, [event], prepared_attack_flows=[])
+        return {flow["flow_id"]: flow["observed_dropped_packets"] for flow in results}
+
+    losses = loss_by_flow(flows, event)
+    # Для 2048 однопакетных потоков при p = 1/8 ожидается 256 потерь, σ ≈ 15 пакетов.
+    assert abs(sum(losses.values()) - 256) <= 60
+    assert set(losses.values()) == {0, 1}
+    assert loss_by_flow(flows[::-1], event) == losses
+    assert loss_by_flow(flows, event_at(seed=7)) != losses
+    assert loss_by_flow(flows, dict(event, step_index=3)) != losses
+    assert loss_by_flow(flows, dict(event, attack_id="another-event")) != losses
+
+
+def test_overlapping_events_share_remaining_packets_with_existing_losses():
+    event = active_attack_events(
+        MODEL, "mitre-demo", step_index=2, time_seconds=10, step_seconds=5, seed=42,
+    )[0]
+    event.update(legitimate_loss_ratio=0.5, intensity_ratio=1.0, target_resource_pressure=1.0)
+    flow = {"flow_id": "short", "packet_count": 4, "observed_dropped_packets": 1,
+            "route": [event["target_id"]], "transport": "TCP", "observed_retransmissions": 1}
+    (result,), summary = apply_attack_effects(
+        MODEL, [flow], [event, dict(event, attack_id="second")], prepared_attack_flows=[],
+    )
+    assert result["observed_dropped_packets"] == result["observed_retransmissions"] == 4
+    assert result["raw_attack_dropped_packets"] == 3
+    assert summary["non_attack_legitimate_dropped_packets"] == 1
+    assert summary["observed_attack_induced_legitimate_dropped_packets"] == 3
+    assert summary["raw_legitimate_dropped_packets"] == summary["legitimate_dropped_packets"] == 4
 
 
 def test_attack_catalog_uses_official_mitre_techniques_and_explicit_assumptions() -> None:
@@ -109,7 +140,7 @@ def test_mitre_demo_schedule_and_network_reaction() -> None:
     assert active_steps == [2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert snapshots[0]["attacks"]["attack_rate_mbps"] == 0.0
     assert snapshots[0]["attacks"]["legitimate_loss_ratio"] == 0.0
-    assert snapshots[0]["koopman"]["forecast_horizon_seconds"] == 5
+    assert snapshots[0]["incident_forecast"]["status"] == "monitoring"
     assert snapshots[0]["koopman"]["alert_level"] == "NORMAL"
     assert snapshots[6]["attacks"]["raw_attack_rate_mbps"] == 24_000.0
     assert snapshots[6]["attacks"]["attack_rate_mbps"] == snapshots[6]["attacks"]["raw_attack_rate_mbps"]
@@ -119,16 +150,15 @@ def test_mitre_demo_schedule_and_network_reaction() -> None:
     assert all((flow["route"], flow["server_node"]) == baseline[flow["client_node"]]
                for flow in snapshots[6]["traffic"]["flows"] if not flow.get("is_attack_traffic"))
     assert snapshots[6]["attacks"]["raw_target_resource_pressure"] >= 0.90
-    assert snapshots[6]["arbitrator"]["analysis"]["attack_pressure"] == snapshots[6]["attacks"]["raw_target_resource_pressure"]
-    assert snapshots[6]["arbitrator"]["analysis"]["koopman_forecast_risk"] > 0.50
-    assert snapshots[6]["arbitrator"]["recommendation"]["requires_human_action"] is True
+    assert snapshots[6]["arbitrator"]["analysis"]["attack_pressure"] > 0.
+    assert any(s["incident_forecast"]["status"] == "issued" for s in snapshots[3:7])
     assert {event["kind"] for event in snapshots[7]["attacks"]["events"]} == {"brute_force"}
     assert snapshots[7]["attacks"]["attack_rate_mbps"] == 0.0
     assert snapshots[10]["attacks"]["active_count"] == 2
     assert {event["kind"] for event in snapshots[10]["attacks"]["events"]} == {"power_attack"}
     assert snapshots[10]["attacks"]["attack_rate_mbps"] == 0.0
     assert snapshots[10]["arbitrator"]["analysis"]["lyapunov_value"] > snapshots[0]["arbitrator"]["analysis"]["lyapunov_value"]
-    assert snapshots[10]["arbitrator"]["recommendation"]["attack_kind"] == "dns_flood+power_attack"
+    assert snapshots[10]["arbitrator"]["recommendation"]["execution_mode"] == "human_only"
 
 
 def test_slow_brute_force_is_safe_authentication_telemetry() -> None:
@@ -146,6 +176,10 @@ def test_slow_brute_force_is_safe_authentication_telemetry() -> None:
         <= MITRE_T1110_001_ATTEMPTS_PER_SECOND
     )
     observation = snapshot["attacks"]["target_observations"][0]
+    reading, = snapshot["attacks"]["signature_observations"]
+    assert reading["signals"]["authentication_failure_rate_per_second"] == (
+        snapshot["attacks"]["authentication_failure_rate_per_second"]
+    )
     assert observation["authentication_parameter_origin"].startswith(
         "mitre_t1110_001_apt28_procedure_example"
     )
@@ -182,57 +216,22 @@ def test_koopman_predictor_exports_causal_forecast_and_residual() -> None:
     attack = dynamics["snapshots"][6]["koopman"]
     assert t0["training_reference"]["trained_on"] == "ideal_t0_neighbourhood"
     assert t0["training_reference"]["training_sample_count"] == 64
-    assert t0["training_reference"]["training_rank"] == t0["training_reference"]["nominal_metric_count"]
+    # Без угрозы расстояние до неё остаётся нулём во всех учебных строках.
+    assert t0["training_reference"]["training_rank"] == t0["training_reference"]["nominal_metric_count"] - 1
     assert t0["training_reference"]["training_data_origin"] == "deterministic_synthetic_metric_neighbourhood"
     assert t0["training_reference"]["ideal_operator_spectral_radius"] < 1.0
     assert len(t0["t0_signature"]) == 64
-    assert t0["forecast_horizon_seconds"] == 5
-    assert t0["forecast_attack_probability"] < 0.25
-    assert t0["reference_distance"] == 0.0
-    assert t0["predicted_reference_distance"] == 0.0
-    assert t0["one_step_residual"] == 0.0
-    assert t0["lyapunov_value"] == 0.0
-    assert attack["forecast_attack_probability"] > t0["forecast_attack_probability"]
-    assert attack["predicted_reference_distance"] > t0["predicted_reference_distance"]
-    assert attack["predicted_attack_score"] > 0.0
+    assert t0["incident_forecast"]["horizons"] == []
+    assert t0["reference_distance"] == t0["one_step_residual"] == t0["lyapunov_value"] == 0.0
+    issued = [s["incident_forecast"] for s in dynamics["snapshots"] if s["incident_forecast"]["status"] == "issued"]
+    assert issued and all(f["issued_step"] == f["detected_step"] + 1 for f in issued)
+    assert issued[0]["horizons"][-1]["horizon_seconds"] == 20
     assert attack["baseline_frozen_due_to_threat"] is True
     # Один переход меняет невязку, но не подменяет полноценную оценку оператора.
     assert attack["operator_drift_norm"] == t0["operator_drift_norm"]
     assert attack["one_step_residual"] > 0.0
     assert attack["threat_proximity"]["affected_node_count"] > 0
     assert attack["threat_proximity"]["is_hausdorff_metric"] is False
-
-
-def test_koopman_warns_five_seconds_before_onsets_with_precursors() -> None:
-    dynamics = simulate_stationary_dynamics(
-        MODEL,
-        DynamicsConfig(step_count=16, snapshot_detail="summary", packet_detail="flows", attack_scenario="mitre-demo"),
-    )
-    evaluation = dynamics["koopman_evaluation"]
-    assert evaluation["attack_onset_count"] == 8
-    assert evaluation["predicted_before_onset_count"] == 8
-    assert evaluation["minimum_observed_lead_seconds"] >= 5
-    assert evaluation["false_positive_attack_id_count"] == 0
-    assert evaluation["right_censored_warning_count"] == 1
-    assert evaluation["all_attacks_predicted_at_least_one_step_ahead"] is True
-
-    for record in evaluation["records"]:
-        warning = dynamics["snapshots"][record["warning_step"]]
-        assert warning["koopman"]["forecast_target_step"] == record["onset_step"]
-        assert warning["koopman"]["lead_time_seconds"] == 5
-        assert record["target_id"] in warning["koopman"]["forecast_target_ids"]
-        assert record["kind"] in warning["koopman"]["forecast_next_attack_kind"].split("+")
-        assert warning["koopman"]["forecast_correlation_ids"]
-        assert warning["koopman"]["forecast_attack_ids"] == []
-        assert warning["koopman"]["probability_is_calibrated"] is False
-        assert warning["arbitrator"]["recommendation"]["probability_is_calibrated"] is False
-        assert all(
-            "attack_id" not in item
-            and "suspected_kind" not in item
-            and "forecast_horizon_steps" not in item
-            and "forecast_horizon_seconds" not in item
-            for item in warning["attacks"]["precursors"]
-        )
 
 
 def test_healthy_run_has_no_false_positive_and_keeps_t0_operator() -> None:
@@ -245,8 +244,8 @@ def test_healthy_run_has_no_false_positive_and_keeps_t0_operator() -> None:
         koopman = snapshot["koopman"]
         fingerprints.add(koopman["ideal_operator_fingerprint"])
         assert koopman["analysis_revision"] == revision
-        assert koopman["forecast_attack_probability"] < 0.25
-        assert koopman["forecast_attack_kind"] == "none"
+        assert koopman["incident_forecast"]["status"] == "monitoring"
+        assert not koopman["incident_forecast"]["horizons"]
         assert koopman["alert_level"] == "NORMAL"
         # Эталон t0 неизменен, рабочее правило учится на исправном трафике.
         assert koopman["online_baseline_update_applied"] is (snapshot["step_index"] > 0)
@@ -297,7 +296,8 @@ def test_t0_training_is_independent_of_snapshot_export_mode() -> None:
     without_t0 = simulate_stationary_dynamics(MODEL, DynamicsConfig(include_t0=False, **common))
     assert with_t0["snapshots"][0]["koopman"]["t0_signature"] == without_t0["snapshots"][0]["koopman"]["t0_signature"]
     assert without_t0["snapshots"][0]["step_index"] == 1
-    assert without_t0["snapshots"][0]["koopman"]["forecast_is_early_warning"] is True
+    assert [s["incident_forecast"] for s in without_t0["snapshots"]] == [
+        s["incident_forecast"] for s in with_t0["snapshots"][1:]]
 
 
 def test_subscribers_have_explicit_recovery_priority() -> None:

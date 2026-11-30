@@ -36,17 +36,20 @@ def test_factorised_kronecker_channel_matches_dense_numpy_kron_for_t0() -> None:
     assert report["factorised_parameter_count"] < report["dense_equivalent_parameter_count"]
 
 
-def test_arbitrator_exports_kvu_game_and_safe_sdn_intent() -> None:
+def test_arbitrator_compares_games_after_detection_and_records_operator_action() -> None:
     dynamics = simulate_stationary_dynamics(
         MODEL,
         DynamicsConfig(
-            step_count=2,
+            step_count=3,
             snapshot_detail="summary",
             packet_detail="summary",
             attack_scenario="mitre-demo",
         ),
     )
     snapshot = dynamics["snapshots"][-1]
+    pending = dynamics["snapshots"][2]
+    assert pending["incident_forecast"]["status"] == "pending" and not pending["incident_forecast"]["horizons"]
+    assert "game_theory" not in pending["arbitrator"]
     hierarchy = snapshot["arbitrator"]["critical_node_hierarchy"]
     assert hierarchy
     assert hierarchy[0]["gold_subscriber_count"] >= hierarchy[-1]["gold_subscriber_count"]
@@ -55,7 +58,10 @@ def test_arbitrator_exports_kvu_game_and_safe_sdn_intent() -> None:
     )
     game = snapshot["arbitrator"]["game_theory"]
     assert game["model"] == "finite_defender_attacker_normal_form_game"
-    assert game["recommended_action"]
+    assert game["recognized_technique_ids"] == ["T1498.001"]
+    assert game["selection_mode"] == "pure_nash"
+    assert game["selected"] in game["pure_nash_equilibria"]
+    assert snapshot["arbitrator"]["recommendation"]["action"] == game["selected"]["defender_action"]
     assert snapshot["arbitrator"]["recommendation"]["execution_mode"] == "human_only"
     assert "remap" not in snapshot["arbitrator"]
 
@@ -70,6 +76,20 @@ def test_defense_game_uses_weighted_observed_sla_risk() -> None:
                                  matrix_koopman_pressure=0., sla_tiers=tiers)
     assert game["observed_sla_risk"] == .75
     assert game["threat_pressure"] == .75
+
+
+def test_reference_scenarios_select_best_worst_case_and_separate_service_priority():
+    from src.gnet9.koopman import _sla_restoration_plan
+
+    tiers = [{"sla_grade": grade, "flow_count": count, "sla_compliant_flow_count": 0,
+              "affected_flow_count": count} for grade, count in (("bronze", 100), ("gold", 1), ("silver", 50))]
+    plan = _sla_restoration_plan({"sla_restoration": {"tiers": tiers}})
+    assert [(tier["sla_grade"], tier["affected_flow_count"]) for tier in plan["tiers"]] == [
+        ("gold", 1), ("silver", 50), ("bronze", 100)]
+    game = evaluate_defense_game(MODEL, target_ids=["C1"], threat_pressure=1, matrix_koopman_pressure=0)
+    assert game["scenario_multipliers"] == {"MAINTAIN": 0.72, "ESCALATE": 1.0, "DISTRIBUTE": 0.88}
+    assert game["selected"]["attacker_action"] == "ESCALATE"
+    assert game["selected"]["defender_payoff"] == max(game["wald_maximin"]["worst_payoff_by_action"].values())
 
 
 def test_attack_catalog_binds_vvh_tth_to_target_capacity_profile() -> None:

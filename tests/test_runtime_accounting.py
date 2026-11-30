@@ -7,6 +7,7 @@ import networkx as nx
 import pytest
 
 from src.gnet9.gelenbe import gelenbe_queue
+from src.gnet9.packet_simulator import _traffic_summary
 from src.gnet9.runtime_metrics import EDGE_METRICS, VERTEX_METRICS, network_runtime_metrics
 from src.gnet9.transport_queue import apply_transport_queues
 
@@ -113,6 +114,30 @@ def test_attack_arrivals_remain_positive_competing_load_in_both_export_formats()
     assert sum(compact["edge_observed_flow_drops"]) == 4
 
 
+def test_link_load_above_capacity_remains_offered_in_both_exports():
+    model = _model()
+    flow = _flow(wire_bytes=3_750_000, packet_count=2500, observed_dropped_packets=1250,
+                 observed_retransmissions=0, application="ftp")
+    # За 2 с предложено 30 Мбит. Половина пакетов потеряна на маршруте.
+    summary = _traffic_summary([flow], model)
+    assert summary["delivered_rate_mbps"] == 7.5
+    assert len(summary["observed_links"]) == 2
+    for row in summary["observed_links"]:
+        assert (row["rate_mbps"], row["capacity_mbps"], row["utilization_percent"]) == (15, 10, 150)
+    detailed = network_runtime_metrics(model, [flow], detail="flows")
+    compact = network_runtime_metrics(model, [flow])
+    assert len(detailed["edges"]) == len(compact["edge_vectors"]) == 2
+    for i, edge in enumerate(detailed["edges"]):
+        values = dict(zip(compact["edge_metric_names"], compact["edge_vectors"][i]))
+        assert values == edge["metrics"]
+        assert values["speed_mbps"] == 15
+        assert values["utilization_ratio"] == 1.5
+    for state in (detailed, compact):
+        assert "offered" in state["edge_metric_semantics"]["speed_mbps"]
+        assert "offered" in state["edge_metric_semantics"]["utilization_ratio"]
+        assert state["edge_metric_semantics"]["speed_mbps"] == summary["observed_link_rate_semantics"]
+
+
 def test_transport_attack_delay_is_credited_once_across_queue_and_recovery():
     model = _model()
     flow = _flow(observed_dropped_packets=20, attack_ids=["dos"],
@@ -155,3 +180,40 @@ def test_cpu_and_buffer_metrics_are_queue_estimates_with_explicit_units():
     assert "not_measured_ram" in compact["metric_origins"]["buffer_memory_mib"]
     assert compact["vertex_units"][7] == "ms2"
     assert compact["edge_units"][2] == "ms"
+
+
+def test_server_queue_uses_only_physical_interfaces():
+    model = _model()
+    flow = _flow()
+    def server_metrics():
+        state = network_runtime_metrics(model, [flow], detail="flows")
+        return next(n["metrics"] for n in state["nodes"] if n["id"] == "server")
+
+    original = server_metrics()
+    model.graph.add_node("service", level="L0", role="service")
+    model.graph.add_edge("server", "service", capacity_mbps=100_000.0,
+                         medium="logical-service-binding")
+    attached = server_metrics()
+    # Один физический порт 10 Мбит/с и 1000 байт на пакет.
+    assert attached["service_rate_pps"] == pytest.approx(1250.0)
+    assert attached == original
+
+
+@pytest.mark.parametrize("seconds", [1, 2, 10])
+def test_tcp_goodput_matches_delivered_bytes_at_every_window_length(seconds):
+    flow = _flow(packet_count=100 * seconds, payload_bytes=100000 * seconds,
+                 interval_seconds=seconds, observed_dropped_packets=50 * seconds,
+                 rtt_ms=1000.)
+    apply_transport_queues(_model(), [flow])
+    # За секунду доставляется 50 000 байт. Ожидание повтора одного пакета — 1 с.
+    assert flow["goodput_mbps"] == pytest.approx(0.4)
+    assert flow["transport_queue"]["tcp_recovery_seconds"] == pytest.approx(1.0)
+
+def test_stationary_loss_during_short_burst_has_transient_bias():
+    # K=1, initially empty, λ=μ=1/s. P(full,t)=(1-exp(-2t))/2.
+    # An arrival during the first second sees mean P(full)=.5-(1-exp(-2))/4.
+    import math
+    stationary = gelenbe_queue(1., 1., 0., 1)
+    first_second = .5 - (1. - math.exp(-2.)) / 4.
+    assert stationary["blocking_probability"] - first_second == pytest.approx(.21616618)
+    assert stationary["served_rate_pps"] + stationary["overflow_rate_pps"] == pytest.approx(1.)

@@ -47,16 +47,16 @@ def test_attacks_and_recommendations_preserve_routes_servers_and_t0(observed_run
                 assert (flow["route"], flow["reverse_route"], flow["server_node"]) == initial[flow["client_node"]]
 
 
-def test_recommendation_arrives_with_early_warning_and_keeps_observed_window(observed_run):
+def test_recommendation_arrives_with_consequences_and_keeps_observed_window(observed_run):
     _, _, result = observed_run
     warning = next(snapshot for snapshot in result["snapshots"]
-                   if snapshot["koopman"]["forecast_is_early_warning"] and not snapshot["attacks"]["active"])
+                   if snapshot["incident_forecast"]["status"] == "issued")
     recommendation = warning["arbitrator"]["recommendation"]
     assert recommendation["requires_human_action"] is True
     assert recommendation["execution_mode"] == "human_only"
-    assert recommendation["target_ids"] == warning["koopman"]["forecast_target_ids"]
+    assert recommendation["target_ids"] == warning["incident_forecast"]["target_ids"]
     assert recommendation["forecast_window_start_seconds"] > warning["time_seconds"]
-    assert recommendation["forecast_window_end_seconds"] == warning["koopman"]["forecast_window_end_seconds"]
+    assert recommendation["forecast_window_end_seconds"] == warning["incident_forecast"]["horizons"][-1]["target_time_seconds"]
     assert recommendation["steps_ru"]
     assert any("человек" in step for step in recommendation["steps_ru"])
     assert recommendation["sla_priority_order"] == ["gold", "silver", "bronze"]
@@ -83,3 +83,20 @@ def test_recommendation_text_cannot_change_future_observations(observed_run, mon
 def test_packet_model_has_no_control_plan_input():
     for function in (simulate_packet_snapshot, apply_attack_effects, build_current_attack_flows):
         assert "defense_plan" not in inspect.signature(function).parameters
+
+
+def test_primary_action_identifies_the_power_check_from_the_operator_plan():
+    from src.gnet9.koopman import _recommendation
+
+    advice = _recommendation(0.8, "power_attack", attack_state={}, incident_confirmed=True,
+                             lyapunov_remap_pressure=0.)
+    assert "напряжение" in advice.get("primary_action_ru", "")
+    assert advice["primary_action_ru"] in advice["steps_ru"]
+
+
+def test_healthy_step_recommends_routine_monitoring_without_a_target():
+    advice = koopman._recommendation(0., "none", attack_state={},
+                                     incident_confirmed=False, lyapunov_remap_pressure=0.)
+    assert advice["requires_human_action"] is False
+    assert "штатное наблюдение" in advice["primary_action_ru"]
+    assert advice["primary_action_ru"] in advice["steps_ru"]

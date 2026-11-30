@@ -18,9 +18,13 @@ import textwrap
 from typing import Any, Callable
 
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 from matplotlib.widgets import Button
 import networkx as nx
+
+from .plot_style import (AMBER, BACKGROUND, BLUE, BORDER, GREEN, MUTED, PANEL, PURPLE, RED,
+                         SELECTED, SURFACE, TEXT, save_figure)
 
 
 @dataclass(frozen=True)
@@ -46,8 +50,8 @@ PROCESS_BLOCKS = (
     ProcessBlock("traffic", "Пакеты и потоки", "Наблюдение", "Маршруты без транзита через endpoint, заголовки, задержки, потери и загрузка каналов.", ("simulate_packet_snapshot", "shortest_data_path"), (9.0, 2.7)),
     ProcessBlock("attacks", "Сценарий MITRE ATT&CK", "Наблюдение", "Расписание DoS, DDoS, SYN-флуда, безопасной T1110.001-аутентификации и атак на питание; ВВХ/ТТХ и воздействие на легитимный трафик.", ("active_attack_events", "apply_attack_effects"), (9.0, 1.25)),
     ProcessBlock("arb", "Арбитратор L7", "Анализ", "Агрегация наблюдений, вектор состояния, Хаусдорф состояния относительно t0 и рекомендации человеку.", ("build_arbitrator_view", "build_state_vector", "state_tensor_hausdorff_view"), (11.3, 4.1)),
-    ProcessBlock("koopman", "Купман / устойчивость", "Анализ", "DMD с задержанной историей сравнивает состояние с t0; близость угрозы и Хаусдорф Gold-маршрутов считаются раздельно, а функция Ляпунова показывает рост энергии отклонения.", ("KoopmanOnlineAnalyzer.analyze_step", "gold_threat_proximity_view", "gold_route_hausdorff_view"), (11.3, 1.25)),
-    ProcessBlock("recommendations", "Рекомендации человеку", "Анализ", "Прогноз описывает признаки угрозы, окно и меры для проверки человеком; маршруты фиксированы.", ("apply_koopman_to_arbitrator",), (13.6, 1.25)),
+    ProcessBlock("koopman", "Купман / устойчивость", "Анализ", "На шаге после обнаружения Купман рассчитывает спектр оператора, последствия и коэффициент устойчивости Ляпунова.", ("KoopmanOnlineAnalyzer.analyze_step", "issue_consequences"), (11.3, 1.25)),
+    ProcessBlock("recommendations", "Рекомендации человеку", "Анализ", "По наблюдаемым признакам, последствиям и стоимости защиты арбитр предлагает оператору план проверки.", ("apply_koopman_to_arbitrator",), (13.6, 1.25)),
     ProcessBlock("charts", "Графики и отчёты", "Представление", "Экспорт диаграмм, JSON, CSV и карт сети.", ("export_dynamics_charts", "draw_service_flow_map"), (13.6, 2.7)),
     ProcessBlock("window", "Интерактивные окна", "Представление", "Независимый просмотр сети и графической диагностики.", ("ServiceFlowWindow", "DebugFlowWindow"), (15.9, 3.0)),
 )
@@ -56,15 +60,15 @@ PROCESS_EDGES = (
     ("cli", "build"), ("build", "policy"), ("build", "topology"),
     ("policy", "validate"), ("topology", "clock"), ("validate", "clock"),
     ("clock", "tensor"), ("clock", "attacks"), ("attacks", "traffic"), ("tensor", "arb"),
-    ("traffic", "arb"), ("arb", "koopman"), ("attacks", "koopman"), ("koopman", "recommendations"),
+    ("traffic", "arb"), ("arb", "koopman"), ("koopman", "recommendations"),
     ("recommendations", "charts"), ("traffic", "charts"), ("arb", "charts"),
     ("charts", "window"),
 )
 
 STAGE_COLORS = {
-    "Управление": "#64748b", "Модель": "#2563eb", "Контроль": "#16a34a",
-    "Динамика": "#0891b2", "Наблюдение": "#7c3aed", "Анализ": "#ea580c",
-    "Представление": "#db2777",
+    "Управление": MUTED, "Модель": BLUE, "Контроль": GREEN,
+    "Динамика": "#08758a", "Наблюдение": PURPLE, "Анализ": AMBER,
+    "Представление": RED,
 }
 
 
@@ -187,13 +191,11 @@ def export_debug_artifacts(trace: RuntimeCallTracer | dict[str, Any], output_dir
 
     fig, ax = plt.subplots(figsize=(25, 10))
     _draw_process_graph(ax)
-    fig.savefig(paths["process"], dpi=210, bbox_inches="tight", facecolor=fig.get_facecolor())
-    plt.close(fig)
+    save_figure(fig, paths["process"], dpi=210)
 
     fig, ax = plt.subplots(figsize=(24, 15))
     _draw_runtime_graph(ax, trace_data)
-    fig.savefig(paths["calls"], dpi=210, bbox_inches="tight", facecolor=fig.get_facecolor())
-    plt.close(fig)
+    save_figure(fig, paths["calls"], dpi=210)
     return paths
 
 
@@ -207,27 +209,24 @@ class DebugFlowWindow:
         self.node_details: dict[str, str] = {}
         self.fig, self.ax = plt.subplots(figsize=(20, 11))
         self.fig.subplots_adjust(left=0.035, right=0.985, bottom=0.10, top=0.93)
-        self.process_button = Button(self.fig.add_axes([0.36, 0.025, 0.13, 0.045]), "Блоки процесса", color="#2563eb", hovercolor="#3b82f6")
-        self.calls_button = Button(self.fig.add_axes([0.51, 0.025, 0.13, 0.045]), "Вызовы функций", color="#334155", hovercolor="#475569")
+        self.process_button = Button(self.fig.add_axes([0.36, 0.025, 0.13, 0.045]), "Блоки процесса", color=SELECTED, hovercolor=SELECTED)
+        self.calls_button = Button(self.fig.add_axes([0.51, 0.025, 0.13, 0.045]), "Вызовы функций", color=SURFACE, hovercolor=SELECTED)
         for button in (self.process_button, self.calls_button):
-            button.label.set_color("white")
             button.label.set_fontweight("bold")
         self.process_button.on_clicked(lambda _event: self._set_mode("process"))
         self.calls_button.on_clicked(lambda _event: self._set_mode("calls"))
-        self.hover_note = self.ax.annotate(
-            "", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9,
-            color="#f8fafc", zorder=50,
-            bbox={"boxstyle": "round,pad=0.55", "fc": "#020617", "ec": "#38bdf8", "alpha": 0.98},
-            arrowprops={"arrowstyle": "->", "color": "#38bdf8"},
-        )
-        self.hover_note.set_visible(False)
         self.fig.canvas.mpl_connect("motion_notify_event", self._on_hover)
-        self._render()
+        self._set_mode("process")
 
     def _set_mode(self, mode: str) -> None:
         self.mode = mode
-        self.process_button.ax.set_facecolor("#2563eb" if mode == "process" else "#334155")
-        self.calls_button.ax.set_facecolor("#2563eb" if mode == "calls" else "#334155")
+        for button, name in ((self.process_button, "process"), (self.calls_button, "calls")):
+            active = mode == name
+            button.color = SELECTED if active else SURFACE
+            button.ax.set_facecolor(button.color)
+            button.label.set_color(BLUE if active else TEXT)
+            for spine in button.ax.spines.values():
+                spine.set_edgecolor(BLUE if active else BORDER)
         self._render()
         self.fig.canvas.draw_idle()
 
@@ -235,9 +234,9 @@ class DebugFlowWindow:
         self.ax.clear()
         self.hover_note = self.ax.annotate(
             "", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9,
-            color="#f8fafc", zorder=50,
-            bbox={"boxstyle": "round,pad=0.55", "fc": "#020617", "ec": "#38bdf8", "alpha": 0.98},
-            arrowprops={"arrowstyle": "->", "color": "#38bdf8"},
+            color=TEXT, zorder=50,
+            bbox={"boxstyle": "round,pad=0.55", "fc": PANEL, "ec": BLUE},
+            arrowprops={"arrowstyle": "->", "color": BLUE},
         )
         self.hover_note.set_visible(False)
         if self.mode == "process":
@@ -271,25 +270,24 @@ def _draw_process_graph(ax) -> tuple[dict[str, tuple[float, float]], dict[str, s
     _style_axes(ax, "GNet9 · логика работы приложения по блокам")
     positions = {block.block_id: block.position for block in PROCESS_BLOCKS}
     details: dict[str, str] = {}
-    by_id = {block.block_id: block for block in PROCESS_BLOCKS}
     for source, target in PROCESS_EDGES:
         x1, y1 = positions[source]
         x2, y2 = positions[target]
         ax.add_patch(FancyArrowPatch(
             (x1 + 0.72, y1), (x2 - 0.72, y2), arrowstyle="-|>", mutation_scale=15,
-            linewidth=1.7, color="#64748b", alpha=0.85, connectionstyle="arc3,rad=0.02", zorder=1,
+            linewidth=1.4, color=MUTED, alpha=0.85, connectionstyle="arc3,rad=0.02", zorder=1,
         ))
     for block in PROCESS_BLOCKS:
         x, y = block.position
         color = STAGE_COLORS[block.stage]
         ax.add_patch(FancyBboxPatch(
             (x - 0.73, y - 0.47), 1.46, 0.94,
-            boxstyle="round,pad=0.04,rounding_size=0.08", facecolor=color,
-            edgecolor="#e2e8f0", linewidth=1.3, alpha=0.94, zorder=3,
+            boxstyle="round,pad=0.04,rounding_size=0.08", facecolor=PANEL,
+            edgecolor=color, linewidth=1.5, zorder=3,
         ))
         function_hint = "\n".join(block.functions[:2])
-        ax.text(x, y + 0.12, textwrap.fill(block.title, 20), ha="center", va="center", color="white", fontsize=9.3, fontweight="bold", zorder=4)
-        ax.text(x, y - 0.20, function_hint, ha="center", va="center", color="#e2e8f0", fontsize=6.8, zorder=4)
+        ax.text(x, y + 0.12, textwrap.fill(block.title, 20), ha="center", va="center", color=TEXT, fontsize=9.3, fontweight="bold", zorder=4)
+        ax.text(x, y - 0.20, function_hint, ha="center", va="center", color=MUTED, fontsize=6.8, zorder=4)
         details[block.block_id] = (
             f"{block.title}\nЭтап: {block.stage}\n\n{block.description}\n\n"
             f"Ключевые функции:\n" + "\n".join(f"• {name}" for name in block.functions)
@@ -298,8 +296,9 @@ def _draw_process_graph(ax) -> tuple[dict[str, tuple[float, float]], dict[str, s
     ax.set_xlim(min(x for x, _ in positions.values()) - 1.0,
                 max(x for x, _ in positions.values()) + 1.0)
     ax.set_ylim(0.55, 5.0)
-    legend = "   ".join(f"● {stage}" for stage in STAGE_COLORS)
-    ax.text(0.5, 0.02, legend, transform=ax.transAxes, ha="center", color="#cbd5e1", fontsize=8.5)
+    handles = [Line2D([], [], color=color, label=stage) for stage, color in STAGE_COLORS.items()]
+    ax.legend(handles=handles, loc="lower center", ncols=len(handles), frameon=False,
+              labelcolor=TEXT, fontsize=8.5)
     return positions, details
 
 
@@ -318,24 +317,24 @@ def _draw_runtime_graph(ax, trace_data: dict[str, Any], *, node_limit: int = 55)
         if edge["source"] in selected and edge["target"] in selected and edge["source"] != edge["target"]:
             graph.add_edge(edge["source"], edge["target"], calls=edge["calls"])
     if not graph.nodes:
-        ax.text(0.5, 0.5, "Вызовы не записаны. Запустите с --debug-diagram или --show-debug.", transform=ax.transAxes, ha="center", color="white", fontsize=12)
+        ax.text(0.5, 0.5, "Вызовы не записаны. Запустите с --debug-diagram или --show-debug.", transform=ax.transAxes, ha="center", color=MUTED, fontsize=12)
         return {}, {}
     positions = nx.spring_layout(graph, seed=42, k=max(0.45, 2.2 / math.sqrt(len(graph))), iterations=160)
     modules = sorted({all_nodes[node]["module"] for node in graph})
-    palette = ["#2563eb", "#7c3aed", "#0891b2", "#16a34a", "#ea580c", "#db2777", "#64748b"]
+    palette = list(STAGE_COLORS.values())
     module_colors = {module: palette[index % len(palette)] for index, module in enumerate(modules)}
     max_calls = max(int(all_nodes[node]["calls"]) for node in graph)
     max_edge_calls = max((data["calls"] for _, _, data in graph.edges(data=True)), default=1)
     nx.draw_networkx_edges(
         graph, positions, ax=ax, arrows=True, arrowstyle="-|>", arrowsize=12,
         width=[0.4 + 2.3 * data["calls"] / max_edge_calls for _, _, data in graph.edges(data=True)],
-        edge_color="#64748b", alpha=0.42, connectionstyle="arc3,rad=0.06",
+        edge_color=MUTED, alpha=0.48, connectionstyle="arc3,rad=0.06",
     )
     sizes = [260 + 1050 * math.sqrt(int(all_nodes[node]["calls"]) / max_calls) for node in graph]
     colors = [module_colors[all_nodes[node]["module"]] for node in graph]
-    nx.draw_networkx_nodes(graph, positions, ax=ax, node_size=sizes, node_color=colors, edgecolors="#e2e8f0", linewidths=0.8, alpha=0.94)
+    nx.draw_networkx_nodes(graph, positions, ax=ax, node_size=sizes, node_color=SURFACE, edgecolors=colors, linewidths=1.4)
     labels = {node: _short_function_name(all_nodes[node]["function"]) for node in graph}
-    nx.draw_networkx_labels(graph, positions, labels=labels, ax=ax, font_size=6.4, font_color="white")
+    nx.draw_networkx_labels(graph, positions, labels=labels, ax=ax, font_size=6.4, font_color=TEXT)
     details = {
         node: (
             f"{all_nodes[node]['function']}\nФайл: {all_nodes[node]['file']}\n"
@@ -348,15 +347,15 @@ def _draw_runtime_graph(ax, trace_data: dict[str, Any], *, node_limit: int = 55)
         0.01, 0.01,
         f"Показано {len(graph)} из {trace_data.get('function_count', len(all_nodes))} функций · "
         f"весь запуск {trace_data.get('elapsed_seconds', 0.0):.3f} с · размер узла = число вызовов",
-        transform=ax.transAxes, color="#cbd5e1", fontsize=8.5,
+        transform=ax.transAxes, color=MUTED, fontsize=8.5,
     )
     return {node: tuple(point) for node, point in positions.items()}, details
 
 
 def _style_axes(ax, title: str) -> None:
-    ax.figure.patch.set_facecolor("#0f172a")
-    ax.set_facecolor("#111827")
-    ax.set_title(title, color="#f8fafc", fontsize=16, fontweight="bold", pad=18)
+    ax.figure.patch.set_facecolor(BACKGROUND)
+    ax.set_facecolor(PANEL)
+    ax.set_title(title, color=TEXT, fontsize=16, fontweight="bold", pad=18)
     ax.set_axis_off()
 
 

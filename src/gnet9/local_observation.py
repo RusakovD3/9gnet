@@ -24,11 +24,10 @@ TRAFFIC_MASKS = {
 PRESERVED = {"attack_profile", "negative_arrival_rate_pps", "destroyed_packet_fraction",
              "loss_probability", "file_drop_fraction", "syn_ack_fraction", "reliability_ratio"}
 INNOVATION_CHI_SQUARE_THRESHOLD = 24.7
-WINDOW_RESET_INTERVAL_STEPS = 10
 MINIMUM_COVARIANCE_SAMPLES = 4
 INNOVATION_COVARIANCE_RATIO_LIMIT = 9.0
 FILTER_STATUS_CODES = {
-    "updated": 0, "innovation_rejected": 1, "non_nominal_passthrough": 2, "covariance_reset": 3,
+    "updated": 0, "innovation_rejected": 1, "non_nominal_passthrough": 2, "covariance_warning": 3,
 }
 
 
@@ -59,12 +58,6 @@ def _axes(state, kind):
     rows.sort(key=lambda row: row[0])
     values = np.asarray([row[1] for row in rows], dtype=float).reshape(len(rows), len(names))
     return names, tuple(row[0] for row in rows), values
-
-
-def _reset_window(block, rows):
-    """Начать оценку ковариации заново с последним исправным средним."""
-    for field in ("variance", "window_count", "window_mean", "window_m2"):
-        block[field][rows] = 0
 
 
 def _innovation_covariance_ratio(block, whitened, accepted):
@@ -100,7 +93,6 @@ class LocalObservationFilter:
         self.measurement_variance = measurement_variance
         self.last_step = -1
         self.previous_mode = "nominal"
-        self.previous_events = frozenset()
         self.blocks = {}
         for kind, expected in (("vertices", VERTEX_METRICS), ("edges", EDGE_METRICS)):
             names, ids, values = _axes(reference, kind)
@@ -118,8 +110,7 @@ class LocalObservationFilter:
                                      window_m2=np.zeros(window_shape))
 
     def analyze(self, observation, *, nominal: bool, step_index: int | None = None,
-                event_active: bool = False, precursor_active: bool = False,
-                observed_events: tuple[tuple[str, str, bool], ...] = ()):
+                event_active: bool = False, diagnostic_masks=True):
         step_index = self.last_step + 1 if step_index is None else step_index
         if step_index <= self.last_step:
             raise ValueError("Шаг локального наблюдения должен расти")
@@ -131,26 +122,16 @@ class LocalObservationFilter:
             blocks[kind] = raw
         if event_active:
             mode = "event"
-        elif precursor_active:
-            mode = "precursor"
         else:
             mode = "nominal" if nominal else "degraded"
         nominal = mode == "nominal"
-        reset_reasons = []
-        if step_index > 0 and step_index % WINDOW_RESET_INTERVAL_STEPS == 0:
-            reset_reasons.append("timer")
-        if mode != self.previous_mode:
-            reset_reasons.append("observed_mode_change")
-        events = frozenset(observed_events)
-        if mode == self.previous_mode == "event" and events != self.previous_events:
-            reset_reasons.append("observed_event_change")
-
         result = {"model": "local_diagonal_cholesky_random_walk",
                   "applied_to_nominal_observation": nominal,
                   "mask_origin": "engineering_hypotheses_not_mitre_calibration",
-                  "decision_role": "diagnostic_only",
+                  "decision_role": "innovation_and_hausdorff_observation",
                   "unsupported_local_techniques": ["T1110.001", "T0831"],
                   "innovation_chi_square_threshold": INNOVATION_CHI_SQUARE_THRESHOLD,
+                  "gate_calibration": "fixed_engineering_threshold",
                   "process_variance": self.process_variance,
                   "measurement_variance": self.measurement_variance,
                   "filter_status_codes": dict(FILTER_STATUS_CODES),
@@ -158,22 +139,30 @@ class LocalObservationFilter:
                       "step_index": step_index,
                       "observation_mode": mode,
                       "previous_observation_mode": self.previous_mode,
-                      "global_reset_reasons": reset_reasons,
-                      "reset_interval_steps": WINDOW_RESET_INTERVAL_STEPS,
+                      "global_reset_reasons": [],
+                      "reset_policy": "after_incident_forecast",
                       "minimum_covariance_samples": MINIMUM_COVARIANCE_SAMPLES,
                       "innovation_covariance_ratio_limit": INNOVATION_COVARIANCE_RATIO_LIMIT,
                   }}
         detailed = "nodes" in observation
         for kind, block in self.blocks.items():
             result[kind] = self._analyze_block(
-                block, blocks[kind], nominal=nominal, reset=bool(reset_reasons), detailed=detailed,
+                block, blocks[kind], nominal=nominal, diagnostic_masks=diagnostic_masks, detailed=detailed,
             )
         self.last_step = step_index
         self.previous_mode = mode
-        self.previous_events = events
         return result
 
-    def _analyze_block(self, block, raw, *, nominal, reset, detailed):
+    def reset_after_forecast(self, report):
+        """Очистить статистику невязок после выдачи, сохранив оценку и дисперсию Калмана."""
+        if report["window"]["step_index"] != self.last_step:
+            raise ValueError("Для сброса нужен отчёт текущего наблюдения")
+        for block in self.blocks.values():
+            for key in ("window_count", "window_mean", "window_m2"):
+                block[key].fill(0)
+        report["window"]["global_reset_reasons"] = ["post_incident_forecast"]
+
+    def _analyze_block(self, block, raw, *, nominal, diagnostic_masks, detailed):
         names, ids = block["names"], block["ids"]
         z = (raw - block["reference"]) / block["scale"]
         prior = block["variance"] + self.process_variance
@@ -183,7 +172,7 @@ class LocalObservationFilter:
         whitened = innovation / root
         mask_scores = {}
         scores = np.zeros(len(ids))
-        for technique, metrics in TRAFFIC_MASKS.items():
+        for technique, metrics in (TRAFFIC_MASKS.items() if diagnostic_masks else ()):
             mask = np.asarray([name in metrics for name in names], dtype=bool)
             distances = np.linalg.norm(whitened * mask, axis=1)
             mask_scores[technique] = distances
@@ -192,14 +181,9 @@ class LocalObservationFilter:
         chi_square = np.sum(whitened[:, enabled] ** 2, axis=1)
         rejected = nominal & (chi_square > INNOVATION_CHI_SQUARE_THRESHOLD)
         accepted = nominal & ~rejected
-        if reset:
-            _reset_window(block, slice(None))
         covariance_ratio = _innovation_covariance_ratio(block, whitened, accepted)
-        covariance_reset = covariance_ratio > INNOVATION_COVARIANCE_RATIO_LIMIT
-        _reset_window(block, covariance_reset)
-        update = (accepted & ~covariance_reset)[:, None] & enabled
-        # Текущий сигнал уже оценён с предыдущим окном. Новая ковариация
-        # влияет только на обновление исправной оценки и следующий шаг.
+        covariance_warning = covariance_ratio > INNOVATION_COVARIANCE_RATIO_LIMIT
+        update = (accepted & ~covariance_warning)[:, None] & enabled
         update_prior = block["variance"] + self.process_variance
         gain = update_prior / (update_prior + self.measurement_variance)
         filtered = np.where(update, block["mean"] + gain * innovation, z)
@@ -217,7 +201,7 @@ class LocalObservationFilter:
             state_distances = np.linalg.norm(z[:, continuous] / np.sqrt(common_variance), axis=1)
         # Только изменившиеся объекты: ограниченный набор для разбора.
         priority = np.maximum(scores, np.sqrt(chi_square))
-        priority = np.maximum(priority, np.where(covariance_reset, np.sqrt(covariance_ratio), 0.))
+        priority = np.maximum(priority, np.where(covariance_warning, np.sqrt(covariance_ratio), 0.))
         selected = [i for i in np.argsort(-priority, kind="stable") if priority[i] > 1e-12][:5]
         top = []
         for i in selected:
@@ -236,22 +220,23 @@ class LocalObservationFilter:
                         "innovation_chi_square": float(chi_square[i]),
                         "innovation_update_rejected": bool(rejected[i]),
                         "innovation_covariance_ratio": float(covariance_ratio[i]),
-                        "covariance_window_reset": bool(covariance_reset[i]),
+                        "covariance_warning": bool(covariance_warning[i]),
                         "mask_distances": {k: float(v[i]) for k, v in mask_scores.items()},
                         "filtered_normalized_vector": filtered[i].tolist(),
                         "sigma_points": points.tolist(), "sigma_weights": weights.tolist()})
         status = np.full(len(ids), FILTER_STATUS_CODES["non_nominal_passthrough"], dtype=int)
         status[accepted] = FILTER_STATUS_CODES["updated"]
         status[rejected] = FILTER_STATUS_CODES["innovation_rejected"]
-        status[covariance_reset] = FILTER_STATUS_CODES["covariance_reset"]
+        status[covariance_warning] = FILTER_STATUS_CODES["covariance_warning"]
         result = {
             "entity_count": len(ids), "entity_ids": ids, "metric_names": list(names),
             "dimension": len(names), "sigma_point_count": 2 * len(names) + 1,
+            "innovation_dimension": int(np.count_nonzero(enabled)),
             "preserved_metric_names": [name for name, smooth in zip(names, enabled) if not smooth],
             "filter_status_by_entity": status.tolist(),
             "innovation_chi_square_by_entity": chi_square.round(6).tolist(),
             "innovation_rejected_entity_count": int(np.count_nonzero(rejected)),
-            "covariance_reset_entity_count": int(np.count_nonzero(covariance_reset)),
+            "covariance_warning_entity_count": int(np.count_nonzero(covariance_warning)),
             "hausdorff_mahalanobis_to_t0": float(np.max(state_distances, initial=0.0)),
             "maximum_mask_distance": float(np.max(scores, initial=0.0)),
             "top_deformed_entities": top,

@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 import math
 
+from .attacks import MITRE_TACTICS_BY_TECHNIQUE
 from .l1_d0sl import weighted_sla_compliance
 from .models import NetworkModel, StateTensor
 
@@ -104,7 +105,7 @@ def build_trigger_card(
     if decision_pressure <= observe_limit:
         action, stage = "OBSERVE", "observe"
     elif not confirmed:
-        action, stage = "OBSERVE_PRECURSOR", "confirm_observation"
+        action, stage = "VERIFY_INCIDENT", "confirm_observation"
     else:
         action = "RECOMMEND_REVIEW"
         stage = "prepare" if decision_pressure < protection_limit else "protect" if decision_pressure < emergency_limit else "emergency"
@@ -209,14 +210,17 @@ def evaluate_defense_game(
     threat_pressure: float,
     matrix_koopman_pressure: float,
     sla_tiers: list[dict[str, Any]] | None = None,
+    classifications: list[dict[str, Any]] | None = None,
+    horizon_seconds: float = 20.0,
 ) -> dict[str, Any]:
-    """Evaluate a small defender--attacker normal-form game for L7.
+    """Вычесть CAPEX и OPEX за горизонт из выигрыша при трёх нагрузках.
 
-    The result is a transparent finite game, not a claim that an adversary
-    actually follows the model.  A pure Nash equilibrium is reported only when
-    mutual best responses exist.  Otherwise the output names its conservative
-    maximin fallback rather than mislabelling it as Nash equilibrium.
+    CAPEX — разовая стоимость дополнительной ёмкости средств мониторинга,
+    OPEX — работа аналитика и эксплуатация за секунду модельного времени.
+    Пример для RECOMMEND_REVIEW за 20 с: (4 + 0,40 × 20) / 100 = 0,12.
     """
+    if not math.isfinite(horizon_seconds) or horizon_seconds <= 0:
+        raise ValueError("Горизонт оценки затрат должен быть положительным и конечным")
     hierarchy = critical_node_hierarchy(model, limit=100)
     max_gold = max((row["gold_subscriber_count"] for row in hierarchy), default=0)
     target_rows = []
@@ -251,15 +255,27 @@ def evaluate_defense_game(
         1.0,
         max(float(threat_pressure), 0.35 * float(matrix_koopman_pressure), sla_risk or 0.0),
     )
+    # Относительно штатного мониторинга: эффект меры, разовые баллы,
+    # баллы в секунду. Коэффициенты заданы для сравнения вариантов стенда.
+    budget_points = 100.0
     defender_actions = (
-        ("OBSERVE", 0.00, 0.00),
-        ("OBSERVE_PRECURSOR", 0.12, 0.025),
-        ("RECOMMEND_REVIEW", 0.58, 0.12),
-        ("REVIEW_CONFIRMED_SOURCES", 0.76, 0.23),
+        ("OBSERVE", 0.00, 0.0, 0.0),
+        ("VERIFY_INCIDENT", 0.12, 0.0, 0.125),
+        ("RECOMMEND_REVIEW", 0.58, 4.0, 0.40),
+        ("REVIEW_CONFIRMED_SOURCES", 0.76, 8.0, 0.75),
     )
     attacker_actions = (("MAINTAIN", 0.72), ("ESCALATE", 1.00), ("DISTRIBUTE", 0.88))
     matrix: list[dict[str, Any]] = []
-    for defense_name, effectiveness, action_cost in defender_actions:
+    costs = {}
+    for defense_name, effectiveness, capex, opex_rate in defender_actions:
+        opex = opex_rate * horizon_seconds
+        total_cost = capex + opex
+        action_cost = total_cost / budget_points
+        costs[defense_name] = {
+            "capex_points": capex, "opex_points_per_second": opex_rate,
+            "opex_points": opex, "total_cost_points": total_cost,
+            "normalized_cost": action_cost,
+        }
         for attack_name, attack_multiplier in attacker_actions:
             damage = min(
                 1.0,
@@ -274,50 +290,87 @@ def evaluate_defense_game(
                 }
             )
 
-    pure_equilibria: list[dict[str, Any]] = []
-    for cell in matrix:
-        defender_best = max(
-            item["defender_payoff"]
-            for item in matrix
-            if item["attacker_action"] == cell["attacker_action"]
-        )
-        attacker_best = max(
-            item["attacker_payoff"]
-            for item in matrix
-            if item["defender_action"] == cell["defender_action"]
-        )
-        if cell["defender_payoff"] >= defender_best - 1e-12 and cell["attacker_payoff"] >= attacker_best - 1e-12:
-            pure_equilibria.append(cell)
-    worst_case = {
-        action: min(item["defender_payoff"] for item in matrix if item["defender_action"] == action)
-        for action, _, _ in defender_actions
-    }
-    wald_action = max(worst_case, key=worst_case.get)
-    if pure_equilibria:
-        selected = max(pure_equilibria, key=lambda cell: cell["defender_payoff"])
-        selection_mode = "pure_strategy_nash_equilibrium"
-    else:
-        selected = max(
-            (item for item in matrix if item["defender_action"] == wald_action),
-            key=lambda item: item["attacker_payoff"],
-        )
-        selection_mode = "maximin_fallback_no_pure_nash_equilibrium"
     return {
         "model": "finite_defender_attacker_normal_form_game",
         "semantics_ru": (
-            "Игровая оценка помогает арбитру сравнить цену защиты и ожидаемый ущерб; "
-            "она не моделирует волю реального нарушителя и не заменяет подтверждение телеметрией."
+            "Для каждой меры сравниваются ущерб и стоимость при трёх вариантах нагрузки. "
+            "При единой распознанной технике арбитр выбирает чистое равновесие Нэша, если оно есть. "
+            "Из равновесий выбирается наибольший выигрыш защитника, при равенстве — менее затратная "
+            "мера, затем первая пара кодов меры и сценария по алфавиту. "
+            "В остальных случаях критерий Вальда выбирает наибольший из минимальных выигрышей. "
+            "Взвешенный показатель SLA использует веса классов 3/2/1. "
+            "Порядок проверки услуг человеком задаётся отдельно."
         ),
+        "scenario_multipliers": dict(attacker_actions),
+        "economics": {
+            "horizon_seconds": horizon_seconds, "unit": "model_cost_points",
+            "budget_points": budget_points, "costs_by_action": costs,
+            "assumption_ru": "При принятии меры разово учитывается дополнительная ёмкость "
+                             "средств наблюдения и за весь горизонт оплачивается работа. "
+                             "Цены и эффективность заданы в условных единицах стенда.",
+        },
         "target_rows": target_rows,
         "target_criticality": round(target_criticality, 6),
         "threat_pressure": round(effective_threat, 6),
         "observed_sla_risk": round(sla_risk, 6) if sla_risk is not None else None,
         "matrix_koopman_pressure": round(float(matrix_koopman_pressure), 6),
         "payoff_matrix": matrix,
+        **_solve_defense_game(matrix, {name: row["total_cost_points"] for name, row in costs.items()},
+                              target_ids=target_ids, classifications=classifications or []),
+    }
+
+
+def _solve_defense_game(matrix: list[dict[str, Any]], costs: dict[str, float], *,
+                        target_ids: list[str], classifications: list[dict[str, Any]]) -> dict[str, Any]:
+    """Решить конечную биматричную игру по таблице выигрышей и измеренным классификациям."""
+    # Все сравнения используют одни и те же значения, записанные в выходной таблице.
+    scenarios = {cell["attacker_action"] for cell in matrix}
+    defender_best = {scenario: max(cell["defender_payoff"] for cell in matrix if cell["attacker_action"] == scenario)
+                     for scenario in scenarios}
+    attacker_best = {action: max(cell["attacker_payoff"] for cell in matrix if cell["defender_action"] == action)
+                     for action in costs}
+    pure_equilibria = [cell for cell in matrix if cell["defender_payoff"] == defender_best[cell["attacker_action"]]
+                       and cell["attacker_payoff"] == attacker_best[cell["defender_action"]]]
+    worst_case = {action: min(cell["defender_payoff"] for cell in matrix if cell["defender_action"] == action)
+                  for action in costs}
+    wald_action = min(costs, key=lambda action: (-worst_case[action], costs[action], action))
+
+    targets = set(target_ids)
+    rows = [row for row in classifications if row.get("target_id") in targets]
+    techniques = {row["technique_id"] for row in rows if row.get("technique_id") in MITRE_TACTICS_BY_TECHNIQUE}
+    all_classified = (targets == {row["target_id"] for row in rows}
+                      and all(row.get("technique_id") in MITRE_TACTICS_BY_TECHNIQUE for row in rows))
+    if not techniques:
+        reason = "unknown_technique"
+        reason_ru = "По текущим наблюдениям техника MITRE не определена."
+    elif len(techniques) > 1 or not all_classified:
+        reason = "mixed_classifications"
+        reason_ru = "У наблюдаемых сигналов разные техники или часть сигналов не классифицирована."
+    elif not pure_equilibria:
+        reason = "no_pure_equilibrium"
+        reason_ru = "Для распознанной техники в таблице отсутствует чистое равновесие."
+    else:
+        reason = "recognized_technique"
+        reason_ru = f"Все наблюдаемые сигналы отнесены к технике {next(iter(techniques))}."
+
+    if reason == "recognized_technique":
+        mode = "pure_nash"
+        selected = min(pure_equilibria, key=lambda cell: (-cell["defender_payoff"], costs[cell["defender_action"]],
+                                                          cell["defender_action"], cell["attacker_action"]))
+    else:
+        mode = "wald_maximin_fixed_load_scenarios"
+        selected = min((cell for cell in matrix if cell["defender_action"] == wald_action),
+                       key=lambda cell: (cell["defender_payoff"], cell["attacker_action"]))
+    return {
         "pure_nash_equilibria": pure_equilibria,
         "wald_maximin": {"action": wald_action, "worst_payoff_by_action": worst_case},
+        "minimax_loss": {
+            "action": wald_action, "value": round(1.0 - worst_case[wald_action], 6),
+            "worst_loss_by_action": {key: round(1.0 - value, 6) for key, value in worst_case.items()},
+        },
         "equilibrium_found": bool(pure_equilibria),
-        "selection_mode": selection_mode,
+        "selection_mode": mode, "selection_reason": reason, "selection_reason_ru": reason_ru,
+        "recognized_technique_ids": sorted(techniques),
         "selected": selected,
         "recommended_action": selected["defender_action"],
     }
@@ -372,11 +425,9 @@ def build_state_vector(
         for item in attacks.get("sla_restoration", {}).get("tiers", [])
     }
     observed_names = [
-        "OBS.attack_active_count", "OBS.attack_intensity_ratio", "OBS.attack_rate_mbps",
         "OBS.legitimate_loss_ratio", "OBS.legitimate_delivery_ratio",
-        "OBS.impacted_gold_flow_count", "OBS.gold_sla_compliance_ratio",
+        "OBS.gold_sla_compliance_ratio",
         "OBS.maximum_target_utilization_percent",
-        "OBS.precursor_count", "OBS.precursor_confidence",
         "OBS.suspicious_source_count", "OBS.source_entropy_ratio",
         "OBS.scan_rate_pps", "OBS.traffic_acceleration_ratio",
         "OBS.syn_backlog_growth_ratio", "OBS.power_control_anomaly_ratio",
@@ -393,16 +444,10 @@ def build_state_vector(
         "OBS.gold_delivery_ratio", "OBS.silver_delivery_ratio", "OBS.bronze_delivery_ratio",
     ]
     observed_vector = [
-        float(attacks.get("active_count", 0.0)),
-        float(attacks.get("maximum_intensity_ratio", 0.0)),
-        float(attacks.get("attack_rate_mbps", 0.0)),
         float(attacks.get("legitimate_loss_ratio", traffic.get("observed_loss_ratio", 0.0))),
         float(attacks.get("legitimate_delivery_ratio", 1.0)),
-        float(attacks.get("impacted_gold_flow_count", 0.0)),
         float(attacks.get("gold_sla_compliance_ratio", 1.0)),
         float(attacks.get("maximum_target_utilization_percent", 0.0)),
-        float(attacks.get("precursor_count", 0.0)),
-        float(attacks.get("precursor_confidence", 0.0)),
         float(attacks.get("suspicious_source_count", 0.0)),
         float(attacks.get("source_entropy_ratio", 0.0)),
         float(attacks.get("scan_rate_pps", 0.0)),
@@ -480,21 +525,13 @@ def remap_pressure_from_tensors(
 
 def _attack_signals(observation: dict[str, Any]) -> dict[str, float]:
     attacks = observation.get("attacks", {})
-    active_count = float(attacks.get("active_count", 0.0))
-    intensity = float(attacks.get("maximum_intensity_ratio", 0.0))
-    resource = float(attacks.get("target_resource_pressure", 0.0))
+    utilization = float(attacks.get("maximum_target_utilization_percent", 0.0)) / 100.0
     loss = float(attacks.get("legitimate_loss_ratio", 0.0))
     gold_compliance = float(attacks.get("gold_sla_compliance_ratio", 1.0))
-    precursor_confidence = float(attacks.get("precursor_confidence", 0.0))
-    attack_pressure = max(resource, intensity * 0.65, min(1.0, loss * 4.0), 1.0 - gold_compliance)
+    attack_pressure = min(1.0, max(0.0, utilization, loss * 4.0, 1.0 - gold_compliance))
     return {
-        "attack_active_count": active_count,
-        "attack_intensity_ratio": intensity,
         "attack_pressure": round(attack_pressure, 6),
         "gold_sla_compliance_ratio": gold_compliance,
-        "precursor_active_count": float(attacks.get("precursor_count", 0.0)),
-        "precursor_confidence": precursor_confidence,
-        "early_warning_pressure": round(precursor_confidence, 6),
     }
 
 
