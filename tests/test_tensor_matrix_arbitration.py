@@ -58,7 +58,10 @@ def test_arbitrator_compares_games_after_detection_and_records_operator_action()
     )
     game = snapshot["arbitrator"]["game_theory"]
     assert game["model"] == "finite_defender_attacker_normal_form_game"
-    assert game["recommended_action"]
+    assert game["recognized_technique_ids"] == ["T1498.001"]
+    assert game["selection_mode"] == "pure_nash"
+    assert game["selected"] in game["pure_nash_equilibria"]
+    assert snapshot["arbitrator"]["recommendation"]["action"] == game["selected"]["defender_action"]
     assert snapshot["arbitrator"]["recommendation"]["execution_mode"] == "human_only"
     assert "remap" not in snapshot["arbitrator"]
 

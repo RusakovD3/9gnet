@@ -753,6 +753,7 @@ def apply_koopman_to_arbitrator(
             threat_pressure=max(float(koopman["forecast_risk_score"]), new_pressure),
             matrix_koopman_pressure=matrix_pressure,
             sla_tiers=attacks.get("sla_restoration", {}).get("tiers"),
+            classifications=incident.get("interpretation", {}).get("classifications"),
             horizon_seconds=analysis["prediction_horizon_seconds"],
         )
         game = incident["game_theory"] = arbitrator["game_theory"]

@@ -10,6 +10,16 @@ from .constants import ACTION_DISPLAY_NAMES
 from .arbitrator import TRIGGER_BANDS
 
 
+def describe_defense_choice(game: dict[str, Any], action: str) -> str:
+    """Формулировка решения для журнала шага и сводного отчёта."""
+    criterion = {
+        "pure_nash": " по равновесию Нэша",
+        "wald_maximin_fixed_load_scenarios": " по критерию Вальда",
+    }.get(game.get("selection_mode"), "")
+    message = f"Рекомендация человеку{criterion} — {ACTION_DISPLAY_NAMES.get(action, action)}."
+    return " ".join(filter(None, (message, game.get("selection_reason_ru"))))
+
+
 def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
     """Объяснить результаты каждого шага, не выполняя новых расчётов защиты."""
     records: list[dict[str, Any]] = []
@@ -33,11 +43,8 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
             forecast_message = "Датчики продолжают наблюдать инцидент. Прогноз по этому сигналу уже выдан."
         lyapunov_derivative = float(koopman.get("lyapunov_derivative_per_second", 0.0) or 0.0)
         selected = game.get("selected", {})
-        action = recommendation.get("action", "OBSERVE")
-        action_message = f"Рекомендация человеку — {ACTION_DISPLAY_NAMES.get(action, action)}."
-        if selected:
-            strategy = game["recommended_action"]
-            action_message += f" По критерию Вальда выбрано действие «{ACTION_DISPLAY_NAMES.get(strategy, strategy)}»."
+        action = game.get("recommended_action") or recommendation.get("action", "OBSERVE")
+        selected_load = selected.get("attacker_action")
         top_kvu = hierarchy[0] if hierarchy else {}
         card = snapshot.get("arbitrator", {}).get("trigger_card", {})
         training = snapshot.get("training", {})
@@ -108,15 +115,17 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
                 "algorithm": "Выбор защитного действия",
                 "evidence": {
                     "selection_mode": game.get("selection_mode"),
+                    "selection_reason": game.get("selection_reason"),
                     "recommended_action": game.get("recommended_action"),
-                    "worst_case_load": selected.get("attacker_action"),
+                    "selected_load": selected_load,
+                    "worst_case_load": selected_load if game.get("selection_mode") == "wald_maximin_fixed_load_scenarios" else None,
                     "scenario_multipliers": game.get("scenario_multipliers"),
                     "economics": game.get("economics"),
                     "pure_nash_equilibria": game.get("pure_nash_equilibria"),
                     "defender_payoff": selected.get("defender_payoff"),
                     "attacker_payoff": selected.get("attacker_payoff"),
                 },
-                "message_ru": action_message,
+                "message_ru": describe_defense_choice(game, action),
             },
             {
                 "algorithm": "Рекомендации человеку и качество услуг",

@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 import math
 
+from .attacks import MITRE_TACTICS_BY_TECHNIQUE
 from .l1_d0sl import weighted_sla_compliance
 from .models import NetworkModel, StateTensor
 
@@ -209,6 +210,7 @@ def evaluate_defense_game(
     threat_pressure: float,
     matrix_koopman_pressure: float,
     sla_tiers: list[dict[str, Any]] | None = None,
+    classifications: list[dict[str, Any]] | None = None,
     horizon_seconds: float = 20.0,
 ) -> dict[str, Any]:
     """Вычесть CAPEX и OPEX за горизонт из выигрыша при трёх нагрузках.
@@ -288,34 +290,14 @@ def evaluate_defense_game(
                 }
             )
 
-    pure_equilibria: list[dict[str, Any]] = []
-    for cell in matrix:
-        defender_best = max(
-            item["defender_payoff"]
-            for item in matrix
-            if item["attacker_action"] == cell["attacker_action"]
-        )
-        attacker_best = max(
-            item["attacker_payoff"]
-            for item in matrix
-            if item["defender_action"] == cell["defender_action"]
-        )
-        if cell["defender_payoff"] >= defender_best - 1e-12 and cell["attacker_payoff"] >= attacker_best - 1e-12:
-            pure_equilibria.append(cell)
-    worst_case = {
-        action: min(item["defender_payoff"] for item in matrix if item["defender_action"] == action)
-        for action in costs
-    }
-    wald_action = max(worst_case, key=worst_case.get)
-    selected = min(
-        (item for item in matrix if item["defender_action"] == wald_action),
-        key=lambda item: item["defender_payoff"],
-    )
     return {
         "model": "finite_defender_attacker_normal_form_game",
         "semantics_ru": (
-            "Для каждой рекомендации сравниваются цена меры и худший ущерб при заданных "
-            "множителях нагрузки. Критерий Вальда выбирает наибольший из минимальных выигрышей. "
+            "Для каждой меры сравниваются ущерб и стоимость при трёх вариантах нагрузки. "
+            "При единой распознанной технике арбитр выбирает чистое равновесие Нэша, если оно есть. "
+            "Из равновесий выбирается наибольший выигрыш защитника, при равенстве — менее затратная "
+            "мера, затем первая пара кодов меры и сценария по алфавиту. "
+            "В остальных случаях критерий Вальда выбирает наибольший из минимальных выигрышей. "
             "Взвешенный показатель SLA использует веса классов 3/2/1. "
             "Порядок проверки услуг человеком задаётся отдельно."
         ),
@@ -333,6 +315,53 @@ def evaluate_defense_game(
         "observed_sla_risk": round(sla_risk, 6) if sla_risk is not None else None,
         "matrix_koopman_pressure": round(float(matrix_koopman_pressure), 6),
         "payoff_matrix": matrix,
+        **_solve_defense_game(matrix, {name: row["total_cost_points"] for name, row in costs.items()},
+                              target_ids=target_ids, classifications=classifications or []),
+    }
+
+
+def _solve_defense_game(matrix: list[dict[str, Any]], costs: dict[str, float], *,
+                        target_ids: list[str], classifications: list[dict[str, Any]]) -> dict[str, Any]:
+    """Решить конечную биматричную игру по таблице выигрышей и измеренным классификациям."""
+    # Все сравнения используют одни и те же значения, записанные в выходной таблице.
+    scenarios = {cell["attacker_action"] for cell in matrix}
+    defender_best = {scenario: max(cell["defender_payoff"] for cell in matrix if cell["attacker_action"] == scenario)
+                     for scenario in scenarios}
+    attacker_best = {action: max(cell["attacker_payoff"] for cell in matrix if cell["defender_action"] == action)
+                     for action in costs}
+    pure_equilibria = [cell for cell in matrix if cell["defender_payoff"] == defender_best[cell["attacker_action"]]
+                       and cell["attacker_payoff"] == attacker_best[cell["defender_action"]]]
+    worst_case = {action: min(cell["defender_payoff"] for cell in matrix if cell["defender_action"] == action)
+                  for action in costs}
+    wald_action = min(costs, key=lambda action: (-worst_case[action], costs[action], action))
+
+    targets = set(target_ids)
+    rows = [row for row in classifications if row.get("target_id") in targets]
+    techniques = {row["technique_id"] for row in rows if row.get("technique_id") in MITRE_TACTICS_BY_TECHNIQUE}
+    all_classified = (targets == {row["target_id"] for row in rows}
+                      and all(row.get("technique_id") in MITRE_TACTICS_BY_TECHNIQUE for row in rows))
+    if not techniques:
+        reason = "unknown_technique"
+        reason_ru = "По текущим наблюдениям техника MITRE не определена."
+    elif len(techniques) > 1 or not all_classified:
+        reason = "mixed_classifications"
+        reason_ru = "У наблюдаемых сигналов разные техники или часть сигналов не классифицирована."
+    elif not pure_equilibria:
+        reason = "no_pure_equilibrium"
+        reason_ru = "Для распознанной техники в таблице отсутствует чистое равновесие."
+    else:
+        reason = "recognized_technique"
+        reason_ru = f"Все наблюдаемые сигналы отнесены к технике {next(iter(techniques))}."
+
+    if reason == "recognized_technique":
+        mode = "pure_nash"
+        selected = min(pure_equilibria, key=lambda cell: (-cell["defender_payoff"], costs[cell["defender_action"]],
+                                                          cell["defender_action"], cell["attacker_action"]))
+    else:
+        mode = "wald_maximin_fixed_load_scenarios"
+        selected = min((cell for cell in matrix if cell["defender_action"] == wald_action),
+                       key=lambda cell: (cell["defender_payoff"], cell["attacker_action"]))
+    return {
         "pure_nash_equilibria": pure_equilibria,
         "wald_maximin": {"action": wald_action, "worst_payoff_by_action": worst_case},
         "minimax_loss": {
@@ -340,7 +369,8 @@ def evaluate_defense_game(
             "worst_loss_by_action": {key: round(1.0 - value, 6) for key, value in worst_case.items()},
         },
         "equilibrium_found": bool(pure_equilibria),
-        "selection_mode": "wald_maximin_fixed_load_scenarios",
+        "selection_mode": mode, "selection_reason": reason, "selection_reason_ru": reason_ru,
+        "recognized_technique_ids": sorted(techniques),
         "selected": selected,
         "recommended_action": selected["defender_action"],
     }

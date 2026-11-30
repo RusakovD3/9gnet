@@ -124,7 +124,9 @@ def _classify(row, step_seconds, spectral_radius):
     total = math.fsum(weights.values())
     probabilities = {key: value / total for key, value in weights.items()}
     candidates = sorted(scores, key=lambda key: (-weights[key], key))
-    winner = candidates[0] if candidates and weights[candidates[0]] > weights["unknown"] else None
+    winner = candidates[0] if candidates else None
+    if winner is not None and weights[winner] <= max(value for key, value in weights.items() if key != winner):
+        winner = None
     kind = "unknown_degradation_or_attack"
     if winner:
         kind = next((k for k in match["matching_kinds"] if TECHNIQUE_BY_KIND.get(k) == winner), match["kind"])

@@ -199,3 +199,35 @@ def test_dialogue_distinguishes_proposed_plan_from_executed_actions():
     assert "Вальда" not in turns["Выбор защитного действия"]["message_ru"]
     assert turns["Рекомендации человеку и качество услуг"]["evidence"]["recommendation"]["steps_ru"] == ["Проверьте журнал"]
     assert "Сглаживание обойдено" in turns["Нормировка и фильтр Калмана"]["message_ru"]
+
+
+@pytest.mark.parametrize("mode, criterion", [
+    ("pure_nash", "Нэша"),
+    ("wald_maximin_fixed_load_scenarios", "Вальда"),
+])
+def test_report_dialogue_and_soc_export_the_same_game_choice(tmp_path, mode, criterion):
+    from src.gnet9.detection_rules import export_detection_rules
+
+    action = "VERIFY_INCIDENT"
+    game = {"selection_mode": mode, "selection_reason_ru": "Пояснение арбитра.",
+            "recommended_action": action, "selected": {"attacker_action": "nominal"}}
+    snapshot = _snapshot(2, False)
+    snapshot["incident_forecast"] = {"status": "issued", "issued_step": 2, "issued_time_seconds": 4,
+        "detected_step": 1, "detected_time_seconds": 2, "target_ids": ["R1"], "horizons": [],
+        "game_theory": game}
+    snapshot["arbitrator"] = {"game_theory": game, "recommendation": {"action": action}}
+    dynamics = {"snapshots": [snapshot]}
+
+    report = export_run_summary(dynamics, tmp_path)
+    dialogue = build_algorithm_dialogue(dynamics)["records"][0]["turns"]
+    turn = next(item for item in dialogue if item["algorithm"] == "Выбор защитного действия")
+    export_detection_rules(None, [snapshot], tmp_path)
+    case = json.loads((tmp_path / "soc_playbook.json").read_text(encoding="utf-8"))["incidents"][0]
+
+    assert case["recommended_action"] == action
+    assert case["game_theory"] == report["consequence_forecast"]["records"][0]["game_theory"] == game
+    expected = f"Рекомендация человеку по {'равновесию' if mode == 'pure_nash' else 'критерию'} {criterion}"
+    for message in (turn["message_ru"], (tmp_path / "run_summary.md").read_text(encoding="utf-8")):
+        assert expected in message and game["selection_reason_ru"] in message
+    assert turn["evidence"]["selected_load"] == "nominal"
+    assert turn["evidence"]["worst_case_load"] == ("nominal" if mode.startswith("wald") else None)

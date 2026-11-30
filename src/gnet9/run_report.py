@@ -8,9 +8,10 @@ import platform
 from importlib import metadata
 from pathlib import Path
 
-from .constants import (ACTION_DISPLAY_NAMES, ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
+from .constants import (ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
                         DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES,
                         NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES)
+from .decision_dialogue import describe_defense_choice
 from .flow_details import TRAFFIC_LABELS
 from .security_dashboard import peak_security_step
 
@@ -339,7 +340,7 @@ def write_run_summary(summary, directory: Path):
             action = game.get("recommended_action")
             if action:
                 costs = game.get("economics", {}).get("costs_by_action", {}).get(action, {})
-                lines.append(f"По критерию Вальда — {ACTION_DISPLAY_NAMES.get(action, action)}. "
+                lines.append(f"{describe_defense_choice(game, action)} "
                              f"Чистых равновесий Нэша — {len(game.get('pure_nash_equilibria', []))}. "
                              f"Разовые затраты (CAPEX) — {_display(costs.get('capex_points'))}, "
                              f"текущие за горизонт (OPEX) — {_display(costs.get('opex_points'))} условных единиц.")
