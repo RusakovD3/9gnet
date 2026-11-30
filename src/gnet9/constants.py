@@ -50,7 +50,7 @@ SERVICE_DISPLAY_NAMES = {
 
 ACTION_DISPLAY_NAMES = {
     "OBSERVE": "продолжить наблюдение",
-    "OBSERVE_PRECURSOR": "проверить признаки угрозы",
+    "VERIFY_INCIDENT": "перепроверить зарегистрированный инцидент",
     "RECOMMEND_REVIEW": "рассмотреть меры защиты",
     "REVIEW_CONFIRMED_SOURCES": "проверить подтверждённые источники",
 }
@@ -125,7 +125,7 @@ DYNAMICS_STEPS = 10
 
 DYNAMICS_CHART_FILES = {
     "overview": "incident_overview.png",
-    "koopman": "koopman_risk.png",
+    "koopman": "koopman_consequences.png",
     "lyapunov": "lyapunov_growth.png",
     "native_traffic": "native_traffic.png",
     "attack_traffic": "attack_traffic.png",
@@ -134,4 +134,25 @@ DYNAMICS_CHART_FILES = {
     "timeline": "event_timeline.png",
     "arbitrator": "arbitrator_signals.png",
     "capacity": "capacity_bottlenecks.png",
+}
+
+NETWORK_MAP_FILE = "network_topology.png"
+DETAILED_MAP_FILES = {
+    "levels": "network_levels.png", "addresses": "ip_address_map.png",
+    "flows": "service_flow_map.png", "security": "security_dashboard.png",
+}
+DETAILED_CHART_FILES = {
+    "service_forecast": "service_sla_forecast.png", "links": "link_utilization.png",
+    "resources": "resource_utilization.png",
+}
+
+# Порядок координат блока Купмана, подписи показателей и единицы для проверки прогноза.
+CONSEQUENCE_METRICS = {
+    "OBS.legitimate_loss_ratio": ("Потери обычных пакетов", "доля"),
+    "OBS.legitimate_delivery_ratio": ("Доставка обычных пакетов", "доля"),
+    "OBS.gold_sla_compliance_ratio": ("Выполнение SLA Gold", "доля"),
+    "OBS.silver_delivery_ratio": ("Выполнение SLA Silver", "доля"),
+    "OBS.bronze_delivery_ratio": ("Выполнение SLA Bronze", "доля"),
+    "OBS.maximum_target_utilization_percent": ("Максимальная загрузка цели", "%"),
+    "EDGE.utilization.mean": ("Средняя предложенная нагрузка линий", "доля пропускной способности"),
 }

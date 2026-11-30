@@ -21,25 +21,17 @@ from src.gnet9.attacks import (
     PREDICTIVE_DEMO_STEP_SECONDS,
     attack_catalog,
     mitre_tensor_mapping_catalog,
-    predictive_demo_minimum_steps,
 )
 from src.gnet9.decision_dialogue import export_algorithm_dialogue
 from src.gnet9.detection_rules import export_detection_rules
-from src.gnet9.constants import ATTACK_KIND_DISPLAY_NAMES, RESPONSE_STAGE_DISPLAY_NAMES
+from src.gnet9.constants import (ATTACK_KIND_DISPLAY_NAMES, DETAILED_MAP_FILES, NETWORK_MAP_FILE,
+                                 RESPONSE_STAGE_DISPLAY_NAMES)
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.service_catalog import CODEC_CATALOG
 from src.gnet9.runtime_metrics import compact_runtime_state
 from src.gnet9.kalman import DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE
 from src.gnet9.run_report import build_run_summary, write_run_summary
 from src.gnet9.standards_audit import build_standards_and_equipment_audit
-from src.gnet9.telemetry_validation import (
-    TelemetryValidationConfig,
-    TelemetryValidationError,
-    load_pilot_calibration,
-    read_telemetry_csv,
-    validate_external_telemetry,
-    write_validation_report,
-)
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
 
@@ -202,9 +194,6 @@ def export_attack_catalog(
             "step_count": predictive_config.step_count,
             "attack_start_step": predictive_config.attack_start_step,
             "attack_interval_steps": predictive_config.attack_interval_steps,
-            "prediction_slo_seconds": predictive_config.to_dict().get(
-                "resolved_prediction_slo_seconds"
-            ),
         },
         "critical_nodes": critical_nodes,
     }
@@ -286,7 +275,7 @@ def _dynamics_export_view(
     exported["export_metadata"] = {
         "schema_version": 3,
         "time_unit": "s",
-        "risk_semantics": "score_0_1_not_calibrated_probability",
+        "forecast_semantics": "conditional_consequences_after_detection",
         "missing_value_semantics": "null_is_not_observed_not_success",
         "packet_detail": packet_detail,
         "metric_axes": "names_and_units_in_traffic.network_state",
@@ -351,11 +340,11 @@ def export_stationary_dynamics(
         export_view = _dynamics_export_view(dynamics, export_detail, include_charts=include_charts)
         _write_dynamics_json(path, export_view)
         summary = export_view["result_summary"]
-        export_detection_rules(model, dynamics["snapshots"], path.parent / "detection_rules")
         export_algorithm_dialogue(dynamics, path.with_name("algorithm_dialogue.json"),
                                   path.with_name("algorithm_dialogue.md"))
     else:
         summary = build_run_summary(dynamics, include_charts=include_charts)
+    export_detection_rules(model, dynamics["snapshots"], path.parent / "detection_rules")
     export_step_log(dynamics, path.with_name("step_log.csv"))
     write_run_summary(summary, path.parent)
     return dynamics
@@ -363,12 +352,11 @@ def export_stationary_dynamics(
 
 def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
     """Записать короткий журнал с одной строкой на шаг."""
-    columns = ["шаг", "время_с", "фаза", "обучающих_переходов", "модель_обновлена", "Хаусдорф", "риск_Купмана", "рост_Ляпунова_в_секунду", "тип_угрозы", "решение", "причина", "обычный_трафик_пакетов_с", "атаки_пакетов_с", "отклонение_до_фильтра", "отклонение_после_фильтра", "соблюдение_SLA",
-        "фильтр_применён", "переход_принят_в_обучение", "раннее_предупреждение",
-        "окно_прогноза_начало_с", "окно_прогноза_конец_с",
-        "SLA_gold", "SLA_silver", "SLA_bronze", "наблюдаемые_события", "цели_атак",
+    columns = ["шаг", "время_с", "фаза", "обучающих_переходов", "модель_обновлена", "Хаусдорф", "состояние_прогноза", "спектральный_радиус", "коэффициент_Ляпунова", "рост_Ляпунова_в_секунду", "тип_угрозы", "решение", "причина", "обычный_трафик_пакетов_с", "атаки_пакетов_с", "отклонение_до_фильтра", "отклонение_после_фильтра", "соблюдение_SLA",
+        "фильтр_применён", "переход_принят_в_обучение", "шаг_сигнала", "шаг_выпуска", "новые_цели_сигнала",
+        "горизонт_последствий_с", "ожидаемые_потери_в_конце_горизонта_доля",
+        "SLA_gold", "SLA_silver", "SLA_bronze", "события_сценария", "цели_сценария",
         "рекомендации_человеку", "семейство_и_механизм_событий", "доля_доставленных_обычных_пакетов"]
-    phases = {"reference": "эталон", "nominal_training": "начальный участок наблюдения", "observation_and_recommendations": "наблюдение и рекомендации"}
     sla_by_step = {point["step_index"]: point["score"]
                    for point in dynamics.get("sla_resilience", {}).get("points", [])}
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
@@ -378,6 +366,8 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
             training = snapshot["training"]
             card = snapshot["arbitrator"]["trigger_card"]
             koopman = snapshot["koopman"]
+            incident = snapshot.get("incident_forecast", {})
+            last = max(incident.get("horizons", ()), key=lambda p: p["horizon_seconds"], default={})
             traffic_summary = snapshot.get("traffic", {}).get("summary", {})
             kalman = koopman.get("kalman_filter", {})
             raw = kalman.get("raw_normalized_vector", [])
@@ -394,9 +384,11 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
             def yes_no(value):
                 return "да" if value is True else "нет" if value is False else ""
             writer.writerow([
-                snapshot["step_index"], snapshot["time_seconds"], phases[training["phase"]],
+                snapshot["step_index"], snapshot["time_seconds"], ("эталон" if snapshot["step_index"] == 0 else "обучение на исправной паре"
+                 if koopman.get("nominal_training", {}).get("transition_accepted") else "наблюдение"),
                 training["nominal_transitions"], "да" if training["operator_updated"] else "нет",
-                card["signals"]["hausdorff"]["value"], koopman["forecast_risk_score"],
+                card["signals"]["hausdorff"]["value"], incident.get("status", ""),
+                incident.get("spectrum", {}).get("spectral_radius"), incident.get("lyapunov_stability_factor"),
                 koopman["lyapunov_derivative_per_second"], "; ".join(ATTACK_KIND_DISPLAY_NAMES.get(kind, "неопределённая угроза") for kind in card["attack_kind"].split("+")),
                 RESPONSE_STAGE_DISPLAY_NAMES[card["response_stage"]], card["reason_ru"],
                 traffic_summary.get("normal_arrival_rate_pps", ""), traffic_summary.get("attack_arrival_rate_pps", ""),
@@ -404,8 +396,8 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
                 (sum(v*v for v in filtered) / len(filtered)) ** 0.5 if filtered else "", sla,
                 yes_no(kalman.get("applied_to_nominal_observation")),
                 yes_no(koopman.get("nominal_training", {}).get("transition_accepted")),
-                yes_no(koopman.get("forecast_is_early_warning")),
-                koopman.get("forecast_window_start_seconds", ""), koopman.get("forecast_window_end_seconds", ""),
+                incident.get("detected_step"), incident.get("issued_step"), ", ".join(incident.get("pending_target_ids", [])),
+                last.get("horizon_seconds"), last.get("metrics", {}).get("OBS.legitimate_loss_ratio"),
                 *sla_values,
                 "; ".join(str(e.get("attack_id", "")) for e in attacks.get("events", [])),
                 "; ".join(sorted({str(e["target_id"]) for e in attacks.get("events", []) if e.get("target_id")})),
@@ -508,76 +500,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--prediction-lead-seconds", "--prediction-slo-seconds",
-        dest="prediction_slo_seconds",
-        type=_positive_int,
-        default=None,
-        help=(
-            "Минимальное упреждение, по которому оценивается прогноз. "
-            "По умолчанию predictive-demo требует предупреждения минимум за 10 с; "
-            "длинный аналитический прогноз Купмана сохраняется отдельно."
-        ),
-    )
-    parser.add_argument(
-        "--validate-telemetry-csv",
-        type=Path,
-        default=None,
-        metavar="CSV",
-        help=(
-            "Подобрать порог по ранней части готового ряда риска и проверить "
-            "его на более позднем отложенном участке. "
-            "Создаёт output/telemetry_validation_report.json и не запускает сеть."
-        ),
-    )
-    parser.add_argument(
-        "--calibration-report",
-        type=Path,
-        default=None,
-        metavar="JSON",
-        help=(
-            "Применить в симуляции порог готового ряда риска из отчёта, "
-            "прошедшего проверку на отложенном участке."
-        ),
-    )
-    parser.add_argument(
-        "--telemetry-training-fraction",
-        type=float,
-        default=0.70,
-        help="Доля ранней хронологической телеметрии для выбора порога (по умолчанию 0.70).",
-    )
-    parser.add_argument(
-        "--telemetry-min-events-per-partition",
-        type=_positive_int,
-        default=5,
-        help="Минимум подтверждённых начал атак в каждой части проверки (по умолчанию 5).",
-    )
-    parser.add_argument(
-        "--telemetry-min-precision",
-        type=float,
-        default=0.90,
-        help="Минимальная доля верных предупреждений среди всех предупреждений (по умолчанию 0.90).",
-    )
-    parser.add_argument(
-        "--telemetry-min-recall",
-        type=float,
-        default=0.90,
-        help="Минимальная доля атак, о которых удалось предупредить (по умолчанию 0.90).",
-    )
-    parser.add_argument(
-        "--telemetry-max-false-warnings-per-hour",
-        type=float,
-        default=0.10,
-        help="Максимум ложных эпизодов в час для допуска внешнего порога (по умолчанию 0.10).",
-    )
-    parser.add_argument(
-        "--telemetry-max-warning-occupancy-ratio",
-        type=float,
-        default=TelemetryValidationConfig.maximum_warning_occupancy_ratio,
-        help="Предельная доля времени под тревогой (0–1), по умолчанию 0.20 (12 минут в час).",
-    )
-    parser.add_argument(
         "--attack-start-step", type=_positive_int, default=None,
-        help="Шаг начала первой атаки. Предвестники появляются раньше; до них Купман обучается на исправном трафике.",
+        help="Шаг начала первой атаки (положительное число после t0).",
     )
     parser.add_argument(
         "--attack-interval-steps", type=_positive_int, default=None,
@@ -647,35 +571,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--reports-only", action="store_true",
                         help="Сохранить итог и журнал в output/reports без графиков.")
     args = parser.parse_args(argv)
-    if args.reports_only and (args.validate_telemetry_csv or args.show_window or args.show_debug or args.debug_diagram):
-        parser.error("--reports-only предназначен для расчёта модели без графики и внешней проверки CSV")
+    if args.reports_only and (args.show_window or args.show_debug or args.debug_diagram):
+        parser.error("--reports-only предназначен для расчёта модели без графики")
     if args.attack_scenario == "predictive-demo" and args.attack_start_step is None:
-        # Для обычной демонстрации оставляем 59 чистых переходов при такте 2 с.
-        # Короткие явно заданные серии сохраняют исходное расписание.
         if args.dynamics_steps is None:
             args.attack_start_step = PREDICTIVE_DEMO_FIRST_ATTACK_STEP
     if args.attack_start_step is not None or args.attack_interval_steps is not None:
-        count, period = _simulation_timing(args)
-        precursor = predictive_demo_minimum_steps(period) - 5 if args.attack_scenario == "predictive-demo" else 1
+        count, _ = _simulation_timing(args)
         if args.attack_scenario == "none":
             parser.error("для расписания атак выберите --attack-scenario")
-        if args.attack_start_step is not None and not precursor < args.attack_start_step <= count:
-            parser.error(f"начало атаки должно быть от {precursor + 1} до {count}; предвестники должны появиться после t0")
+        if args.attack_start_step is not None and args.attack_start_step > count:
+            parser.error(f"начало атаки должно быть от 1 до {count}")
     if args.no_packet_simulation and args.show_window:
         parser.error("интерактивная карта потоков требует пакетную модель; уберите --no-packet-simulation")
     if args.no_packet_simulation and args.attack_scenario != "none":
         parser.error("сценарий атак требует пакетную модель; уберите --no-packet-simulation")
-    if args.attack_scenario == "predictive-demo":
-        resolved_step_count, resolved_step_seconds = _simulation_timing(args)
-        minimum_steps = predictive_demo_minimum_steps(resolved_step_seconds)
-        if resolved_step_count < minimum_steps:
-            parser.error(
-                "predictive-demo требует не менее "
-                f"{minimum_steps} шагов при длительности шага "
-                f"{resolved_step_seconds} с: нужны причинные предвестники и место для атаки"
-            )
-    if args.validate_telemetry_csv and args.calibration_report:
-        parser.error("используйте либо --validate-telemetry-csv, либо --calibration-report, но не оба аргумента")
     return args
 
 
@@ -703,14 +613,36 @@ def _export_baseline(model, output_dir: Path, d0sl_policy_path: Path, dynamics_c
     shutil.copyfile(d0sl_policy_path, output_dir / "l1_policies.d0sl")
 
 
-def _export_charts(model, dynamics, flow_snapshots, output_dir: Path) -> dict[str, Path]:
+def _export_charts(model, dynamics, flow_snapshots, output_dir: Path, *, detailed: bool) -> dict[str, Path]:
     from src.gnet9.dynamics_charts import export_dynamics_charts
-    return export_dynamics_charts(
+    from src.gnet9.visualizer import GNetVisualizer
+
+    charts = export_dynamics_charts(
         dynamics,
         output_dir / "charts",
         model=model,
         flow_snapshots=flow_snapshots,
+        detailed=detailed,
     )
+    directory = output_dir / "charts"
+    diagrams = GNetVisualizer(model)
+    charts["network"] = directory / NETWORK_MAP_FILE
+    diagrams.draw_network_logic(charts["network"])
+    if detailed:
+        from src.gnet9.address_visualizer import draw_ip_address_map
+        from src.gnet9.flow_visualizer import draw_security_dashboard, draw_service_flow_map
+        from src.gnet9.security_dashboard import peak_security_step
+
+        charts.update({key: directory / name for key, name in DETAILED_MAP_FILES.items()})
+        diagrams.draw_layer_scheme(charts["levels"])
+        draw_ip_address_map(model, charts["addresses"])
+        snapshots = dynamics["snapshots"]
+        snapshot = snapshots[peak_security_step(snapshots)]
+        flows = snapshot.get("traffic", {}).get("flows", ())
+        suffix = f"шаг {snapshot['step_index']}, {snapshot['time_seconds']} с" if flows else "нет измерений потоков"
+        draw_service_flow_map(model, flows, charts["flows"], title_suffix=suffix)
+        draw_security_dashboard(model, snapshots, charts["security"])
+    return charts
 
 
 def main() -> None:
@@ -720,50 +652,9 @@ def main() -> None:
     if args.reports_only:
         output_dir = output_dir / "reports"
     detailed_output = args.detailed_output or args.snapshot_detail != "summary" or args.packet_detail != "summary"
-    if detailed_output and not args.validate_telemetry_csv:
+    if detailed_output:
         output_dir = output_dir / "details"
     output_dir.mkdir(parents=True, exist_ok=True)
-    if args.validate_telemetry_csv:
-        telemetry_config = TelemetryValidationConfig(
-            training_fraction=args.telemetry_training_fraction,
-            minimum_events_per_partition=args.telemetry_min_events_per_partition,
-            minimum_precision=args.telemetry_min_precision,
-            minimum_recall=args.telemetry_min_recall,
-            maximum_false_warnings_per_hour=args.telemetry_max_false_warnings_per_hour,
-            maximum_warning_occupancy_ratio=args.telemetry_max_warning_occupancy_ratio,
-        )
-        try:
-            telemetry = read_telemetry_csv(args.validate_telemetry_csv)
-            report = validate_external_telemetry(
-                telemetry,
-                telemetry_config,
-                source_path=args.validate_telemetry_csv,
-            )
-        except (TelemetryValidationError, OSError, UnicodeError, csv.Error) as error:
-            raise SystemExit(f"Ошибка проверки внешней телеметрии: {error}") from error
-        report_path = output_dir / "telemetry_validation_report.json"
-        write_validation_report(report, report_path)
-        gate = report["deployment_gate"]
-        metrics = report["independent_holdout"]["metrics"]
-        rate = metrics["false_warnings_per_hour"]
-        rate_text = f"{rate:.3f}" if rate is not None else "нет данных"
-        occupancy = metrics["warning_occupancy_ratio"]
-        occupancy_text = f"{occupancy:.1%}" if occupancy is not None else "нет данных"
-        print(f"Отчёт проверки порога готового ряда риска: {report_path}")
-        print(
-            "Порог на отложенном участке: "
-            f"precision={metrics['precision'] * 100:.1f}%, "
-            f"recall={metrics['recall'] * 100:.1f}%, "
-            f"ложных эпизодов/ч={rate_text}, под тревогой={occupancy_text}, "
-            f"допуск={gate['status']}."
-        )
-        return
-    calibration_profile: dict[str, Any] | None = None
-    if args.calibration_report:
-        try:
-            calibration_profile = load_pilot_calibration(args.calibration_report)
-        except TelemetryValidationError as error:
-            raise SystemExit(f"Ошибка применения отчёта калибровки: {error}") from error
     debug_enabled = args.debug_diagram or args.show_debug
     if debug_enabled:
         from src.gnet9.debug_visualizer import DebugFlowWindow, RuntimeCallTracer, export_debug_artifacts
@@ -791,18 +682,8 @@ def main() -> None:
         attack_seed=args.attack_seed,
         attack_start_step=args.attack_start_step,
         attack_interval_steps=args.attack_interval_steps,
-        prediction_slo_seconds=args.prediction_slo_seconds,
         kalman_process_variance=args.kalman_process_variance,
         kalman_measurement_variance=args.kalman_measurement_variance,
-        warning_risk_threshold=(
-            calibration_profile["warning_risk_threshold"]
-            if calibration_profile else None
-        ),
-        warning_threshold_origin=(
-            calibration_profile["warning_threshold_origin"]
-            if calibration_profile
-            else "model_default_not_externally_validated"
-        ),
     )
     if detailed_output and not args.reports_only:
         _export_baseline(model, output_dir, d0sl_policy_path, dynamics_config)
@@ -817,7 +698,7 @@ def main() -> None:
     flow_snapshots = dynamics["snapshots"] if dynamics_config.include_packet_simulation else []
     chart_paths = {}
     if not args.reports_only:
-        chart_paths = _export_charts(model, dynamics, flow_snapshots, output_dir)
+        chart_paths = _export_charts(model, dynamics, flow_snapshots, output_dir, detailed=detailed_output)
     debug_paths: dict[str, Path] = {}
     if debug_enabled:
         runtime_tracer.stop()
@@ -838,31 +719,14 @@ def main() -> None:
         )
         + f", сценарий атак={dynamics_config.attack_scenario}"
     )
-    koopman_evaluation = dynamics.get("koopman_evaluation", {})
+    issued_forecasts = [s["incident_forecast"] for s in dynamics["snapshots"]
+                        if s.get("incident_forecast", {}).get("status") == "issued"]
     training = dynamics["training_summary"]
-    first_attack = training["first_attack_step"]
-    attack_timing = "воздействия не заданы" if first_attack is None else f"первое воздействие — шаг {first_attack}"
-    print(f"Обучение: принято {training['nominal_transitions']} исправных переходов за весь прогон; "
-          f"начальный участок по плану — {training['clean_training_steps']} шагов; {attack_timing}.")
+    print(f"Обучение: принято исправных переходов — {training['nominal_transitions']}.")
     print(f"Итог прогона: {output_dir / 'run_summary.md'}; журнал — {output_dir / 'step_log.csv'}")
-    if koopman_evaluation.get("attack_onset_count"):
-        print(
-            "Купман: заранее распознано "
-            f"{koopman_evaluation.get('predicted_before_onset_count', 0)} из "
-            f"{koopman_evaluation.get('attack_onset_count', 0)} воздействий; "
-            f"минимальное упреждение={koopman_evaluation.get('minimum_observed_lead_seconds', 0)} с; "
-            f"доля верных предупреждений={koopman_evaluation.get('prediction_precision', 0.0) * 100:.1f}%; "
-            f"доля распознанных атак={koopman_evaluation.get('prediction_recall', 0.0) * 100:.1f}%; "
-            f"максимальный горизонт={koopman_evaluation.get('forecast_horizon_seconds', 0)} с; "
-            "рекомендации выполняются человеком."
-        )
-        print(
-            "Требуемое упреждение: не менее "
-            f"{koopman_evaluation.get('prediction_slo_seconds', 0)} с — "
-            f"{koopman_evaluation.get('prediction_slo_predicted_count', 0)} из "
-            f"{koopman_evaluation.get('attack_onset_count', 0)}; "
-            f"статус={koopman_evaluation.get('prediction_slo_status_ru', '—')}."
-        )
+    horizon = max((p["horizon_seconds"] for f in issued_forecasts for p in f["horizons"]), default=0)
+    print(f"Купман выпустил прогнозов последствий: {len(issued_forecasts)}. "
+          f"Максимальный выданный горизонт: {horizon:g} с.")
     if chart_paths:
         print(f"Графики ({len(chart_paths)}): {output_dir / 'charts'}")
     if debug_paths:

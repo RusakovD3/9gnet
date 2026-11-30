@@ -134,7 +134,8 @@ class ServiceSLAForecaster:
         self.previous_delay = {}
         self.trace = defaultdict(lambda: array("d")) if retain_trace else None
 
-    def observe(self, flows, *, time_seconds, nominal=True):
+    def observe(self, flows, *, time_seconds, nominal=True, issue_forecast=True):
+        """Собрать измерения и исправные пары. Прогноз разрешает вызывающий анализатор."""
         if self.last_time is not None and time_seconds != self.last_time + self.step_seconds:
             raise ValueError("Для пропущенного шага передайте пустые наблюдения")
         services, warnings, onsets, left_censored = {}, [], [], []
@@ -142,9 +143,10 @@ class ServiceSLAForecaster:
         failed_any = False
         offers = {}
         delays = {}
-        if self.route_delay:
+        route_drift = {}
+        if issue_forecast and self.route_delay:
             flows = tuple(flows)
-        route_drift = _route_delay_drift(flows, self.previous_delay) if self.route_delay else {}
+            route_drift = _route_delay_drift(flows, self.previous_delay)
         for flow in flows:
             if flow.get("security_excluded_from_sla_accounting"):
                 continue
@@ -222,7 +224,7 @@ class ServiceSLAForecaster:
                 summary["identified_numeric_criteria"] += int(rate_model or (key not in route_drift and den > 1e-18))
                 if key in route_drift:
                     summary["route_drift_criteria"] = summary.get("route_drift_criteria", 0) + 1
-                if passed and self.steps:
+                if issue_forecast and passed and self.steps:
                     # При отсутствии возбуждения оператор не идентифицирован.
                     methods = [("trend", 1.)]
                     if rate_model or key in route_drift:
@@ -312,6 +314,7 @@ class ServiceSLAForecaster:
         self.previous_delay = delays
         self.last_time = time_seconds
         return {"time_seconds": time_seconds, "step_seconds": self.step_seconds, "services": services,
+                "forecast_enabled": issue_forecast,
                 "warnings": warnings, "onsets": onsets, "measurement_gaps": gaps,
                 "left_censored_impairments": left_censored}
 

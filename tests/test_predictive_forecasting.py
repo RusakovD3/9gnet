@@ -10,8 +10,6 @@ import pytest
 from src.gnet9.attacks import (
     active_attack_events,
     attack_catalog,
-    observe_attack_precursors,
-    predictive_demo_minimum_steps,
     predictive_demo_weibull_schedule,
     predictive_demo_mixed_schedule,
 )
@@ -48,21 +46,6 @@ def _predictive_dynamics():
             packet_detail="flows",
             attack_scenario="predictive-demo",
             attack_seed=42,
-        ),
-    )
-
-
-@lru_cache(maxsize=4)
-def _seeded_predictive_dynamics(seed: int):
-    return simulate_stationary_dynamics(
-        MODEL,
-        DynamicsConfig(
-            step_seconds=2,
-            step_count=60,
-            snapshot_detail="summary",
-            packet_detail="summary",
-            attack_scenario="predictive-demo",
-            attack_seed=seed,
         ),
     )
 
@@ -198,192 +181,6 @@ def test_weibull_schedule_respects_arbitrary_positive_step_duration() -> None:
         )
 
 
-def test_predictive_precursor_contains_only_current_sensor_telemetry() -> None:
-    catalog = attack_catalog(MODEL, "predictive-demo", seed=42, step_seconds=2, step_count=60)
-    first_onset = min(item["temporal"]["start_step"] for item in catalog)
-    precursor_steps = max(item["temporal"]["precursor_steps"] for item in catalog)
-    observation_step = first_onset - precursor_steps
-    observations = observe_attack_precursors(
-        MODEL,
-        "predictive-demo",
-        step_index=observation_step,
-        time_seconds=observation_step * 2,
-        step_seconds=2,
-        step_count=60,
-        seed=42,
-    )
-    assert observations
-    forbidden = {
-        "attack_id", "kind", "start_step", "forecast_horizon_steps",
-        "forecast_horizon_seconds", "suspected_target_id", "target_id",
-        "arrival_schedule", "arrival_process", "arrival_realization",
-    }
-    assert all(not (forbidden & set(item)) for item in observations)
-    assert all(item["sensor_node_id"] in MODEL.graph for item in observations)
-    assert all(item["signals"] for item in observations)
-    assert all(item["correlation_id"] == f"TEL-{observation_step}-{item['sensor_node_id']}"
-               for item in observations)
-
-    first_event = active_attack_events(
-        MODEL,
-        "predictive-demo",
-        step_index=first_onset,
-        time_seconds=first_onset * 2,
-        step_seconds=2,
-        step_count=60,
-        seed=42,
-    )[0]
-    assert "arrival_schedule" not in first_event
-    assert first_event["arrival_process"]["distribution"] == "weibull"
-    assert first_event["arrival_realization"]["observability"] == "available_only_after_attack_onset"
-
-
-def test_early_warning_uses_only_classified_confirmed_sensors() -> None:
-    reference = {"metric_names": ["OBS.precursor_confidence"], "vector": [0.0]}
-    analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, reference, step_seconds=2, warning_risk_threshold=0.0)
-    state = {**reference, "vector": [0.9]}
-    unknown = {"sensor_node_id": "C1", "signals": {"scan_rate_pps": 1}}
-    syn = {"sensor_node_id": "C2", "signals": {"syn_backlog_growth_ratio": 0.9}}
-    dns = {"sensor_node_id": "C3", "signals": {"dns_query_pressure_ratio": 0.9}}
-
-    def analyze(step, precursors):
-        return analyzer.analyze_step(
-            MODEL, state, attack_state={"scenario": "predictive-demo", "precursors": precursors},
-            step_index=step, time_seconds=step * 2,
-        )
-
-    analyze(0, [unknown])
-    unconfirmed = analyze(1, [unknown, syn])
-    assert unconfirmed["forecast_is_early_warning"] is False
-    assert not any(item["is_warning"] for item in unconfirmed["horizon_forecasts"])
-
-    confirmed = analyze(2, [syn, dns])
-    assert confirmed["forecast_is_early_warning"] is True
-    assert confirmed["forecast_target_ids"] == ["C2"]
-    assert confirmed["forecast_next_attack_kind"] == "syn_flood"
-    assert [(record["target_id"], record["kind"]) for record in confirmed["forecast_entity_records"]] == [
-        ("C2", "syn_flood"),
-    ]
-    assert all(item["target_ids"] == ["C2"] and item["attack_kind"] == "syn_flood"
-               for item in confirmed["horizon_forecasts"] if item["is_warning"])
-
-    after_gap = analyze(4, [syn])
-    assert after_gap["forecast_is_early_warning"] is False
-
-
-def test_warning_and_report_use_the_same_unrounded_risk(monkeypatch):
-    threshold = 0.4000002
-    risk = 0.4000003
-    monkeypatch.setattr("src.gnet9.koopman._forecast_risk", lambda **kwargs: risk)
-    reference = {"metric_names": ["OBS.precursor_confidence"], "vector": [0.0]}
-    analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, reference, step_seconds=2, warning_risk_threshold=threshold)
-    observation = {"scenario": "mitre-demo", "precursors": [
-        {"sensor_node_id": "C2", "signals": {"syn_backlog_growth_ratio": 0.9}},
-    ]}
-    analyzer.analyze_step(MODEL, {**reference, "vector": [0.9]},
-                          attack_state=observation, step_index=0, time_seconds=0)
-    result = analyzer.analyze_step(MODEL, {**reference, "vector": [0.9]},
-                                   attack_state=observation, step_index=1, time_seconds=2)
-    assert result["forecast_is_early_warning"]
-    assert result["forecast_risk_score"] == risk
-    assert all(item["risk_score"] >= threshold for item in result["horizon_forecasts"] if item["is_warning"])
-
-
-def test_predictive_demo_warns_before_attack_without_false_warning() -> None:
-    dynamics = _predictive_dynamics()
-    evaluation = dynamics["koopman_evaluation"]
-    expected_attack_count = len(
-        attack_catalog(MODEL, "predictive-demo", seed=42, step_seconds=2, step_count=60)
-    )
-    assert evaluation["attack_onset_count"] == expected_attack_count
-    assert evaluation["predicted_before_onset_count"] == expected_attack_count
-    assert evaluation["minimum_observed_lead_seconds"] >= 18
-    assert evaluation["maximum_observed_lead_seconds"] <= 20
-    assert evaluation["false_positive_warning_count"] == 0
-    assert evaluation["forecast_horizon_seconds"] == 20
-    assert evaluation["prediction_precision"] == 1.0
-    assert evaluation["prediction_recall"] == 1.0
-    assert evaluation["prediction_f1"] == 1.0
-    assert evaluation["prediction_slo_seconds"] == 10
-    assert evaluation["prediction_slo_predicted_count"] == expected_attack_count
-    assert evaluation["prediction_slo_recall"] == 1.0
-    assert evaluation["prediction_slo_misses"] == []
-    assert evaluation["prediction_slo_status"] == "PASSED_SYNTHETIC_SCENARIO"
-    assert evaluation["independent_holdout_validation_performed"] is False
-    assert evaluation["generalization_claimed"] is False
-    assert all(item["recall"] == 1.0 for item in evaluation["per_attack_kind"].values())
-    assert dynamics["ideal_t0"]["ok"] is True
-    assert dynamics["snapshots"][0]["koopman"]["warning_confirmation_samples"] == 2
-    assert dynamics["snapshots"][0]["koopman"]["uses_augmented_hankel_operator"] is False
-    assert dynamics["snapshots"][0]["koopman"]["prediction_slo_seconds"] == 10
-    assert dynamics["snapshots"][0]["koopman"]["prediction_slo_forecast_seconds"] == 10
-    resilience = dynamics["resilience_evaluation"]
-    assert resilience["minimum_sla_compliance_ratio"]["gold"] < 1.0
-    # Без автоматической защиты ущерб наблюдается на исходных маршрутах.
-    final_koopman = dynamics["snapshots"][-1]["koopman"]
-    final_attacks = dynamics["snapshots"][-1]["attacks"]
-    assert final_attacks["legitimate_delivery_ratio"] == 1.0
-    assert final_koopman["forecast_is_early_warning"] is False
-    # При меньшем числе приходов в окне у контура остаётся время завершить
-    # cooldown; это более сильная проверка полного восстановления.
-    assert final_koopman["post_incident_cooldown_active"] is False
-    assert final_koopman["risk_state"] == "nominal"
-    assert final_koopman["alert_level"] == "NORMAL"
-    assert final_koopman["forecast_attack_kind"] == "none"
-
-
-def test_predictive_ten_second_slo_is_stable_across_seeded_attack_series() -> None:
-    """Проверить целевой запас на независимых воспроизводимых сценариях стенда.
-
-    Это регрессия для модели, не независимая операторская валидация: все
-    сценарии используют только причинную телеметрию, а onset сверяется уже
-    после прогона в ``_koopman_evaluation``.
-    """
-    for seed in (17, 41, 42, 43, 48):
-        dynamics = _predictive_dynamics() if seed == 42 else _seeded_predictive_dynamics(seed)
-        evaluation = dynamics["koopman_evaluation"]
-        assert evaluation["prediction_slo_seconds"] == 10
-        assert evaluation["attack_onset_count"] > 0
-        assert evaluation["prediction_slo_predicted_count"] == evaluation["attack_onset_count"]
-        assert evaluation["prediction_slo_recall"] == 1.0
-        assert evaluation["false_positive_warning_count"] == 0
-        assert evaluation["prediction_slo_status"] == "PASSED_SYNTHETIC_SCENARIO"
-        assert evaluation["minimum_observed_lead_seconds"] >= 10
-
-
-def test_approved_external_threshold_is_explicitly_propagated_to_koopman() -> None:
-    dynamics = simulate_stationary_dynamics(
-        MODEL,
-        DynamicsConfig(
-            step_count=0,
-            snapshot_detail="summary",
-            packet_detail="flows",
-            warning_risk_threshold=0.77,
-            warning_threshold_origin="chronological_external_telemetry_calibration",
-        ),
-    )
-
-    koopman = dynamics["snapshots"][0]["koopman"]
-    assert koopman["warning_risk_threshold"] == 0.77
-    assert koopman["warning_threshold_origin"] == "chronological_external_telemetry_calibration"
-    assert koopman["probability_is_calibrated"] is False
-
-
-def test_predictive_simulation_rejects_a_window_shorter_than_its_precursor() -> None:
-    required = predictive_demo_minimum_steps(2)
-    with pytest.raises(ValueError, match=f"at least {required} steps"):
-        simulate_stationary_dynamics(
-            MODEL,
-            DynamicsConfig(
-                step_seconds=2,
-                step_count=required - 1,
-                snapshot_detail="summary",
-                packet_detail="summary",
-                attack_scenario="predictive-demo",
-            ),
-        )
-
-
 def test_observed_tensor_overlay_reacts_without_mutating_t0_graph() -> None:
     dynamics = _predictive_dynamics()
     snapshots = dynamics["snapshots"]
@@ -429,16 +226,10 @@ def test_observed_tensor_overlay_reacts_without_mutating_t0_graph() -> None:
     assert float(c1_cpu) in {16.0, 16.8}
 
 
-def test_koopman_exports_component_ablation_and_honest_energy_metric() -> None:
+def test_koopman_exports_energy_metric_with_matching_operator_revision() -> None:
     dynamics = _predictive_dynamics()
     for snapshot in dynamics["snapshots"]:
         koopman = snapshot["koopman"]
-        ablation = koopman["forecast_component_ablation"]
-        assert set(ablation) >= {
-            "koopman_dmd_only_max_risk",
-            "koopman_plus_delay_trend_max_risk",
-            "hybrid_with_precursor_classifier_max_risk",
-        }
         assert koopman["finite_time_metric_semantics"].endswith(
             "not_maximal_nonlinear_ftle"
         )
@@ -509,7 +300,7 @@ def test_koopman_snapshot_uses_one_frozen_operator_revision() -> None:
     )
     state = baseline["snapshots"][0]["state_vector"]
     analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, state, step_seconds=2)
-    no_attack = {"scenario": "none", "events": [], "precursors": [], "routing": {}}
+    no_attack = {"scenario": "none", "events": [], "routing": {}}
 
     previous_state = {
         "metric_names": list(state["metric_names"]),
@@ -686,27 +477,6 @@ def test_seed_changes_reachable_server_power_and_dos_targets() -> None:
     assert {"T1078", "T0826"}.issubset(power["related_technique_ids"])
     dos_roles = {MODEL.graph.nodes[item["target_id"]]["role"] for item in odd if item["kind"] == "dos"}
     assert {"core-router", "aggregation-switch", "service-server"}.issubset(dos_roles)
-
-
-def test_power_precursor_is_observable_and_paired_without_future_schedule() -> None:
-    dynamics = _predictive_dynamics()
-    power_onset = next(
-        snapshot for snapshot in dynamics["snapshots"]
-        if any(event["kind"] == "power_attack" and event.get("relative_step") == 0 for event in snapshot["attacks"]["events"])
-    )
-    target = next(event["target_id"] for event in power_onset["attacks"]["events"] if event["kind"] == "power_attack")
-    warning = next(
-        snapshot for snapshot in dynamics["snapshots"]
-        if snapshot["time_seconds"] < power_onset["time_seconds"]
-        and snapshot["koopman"]["forecast_is_early_warning"]
-        and any(
-            record.get("target_id") == target and record.get("kind") == "power_attack"
-            for record in snapshot["koopman"]["forecast_entity_records"]
-        )
-    )
-    assert warning["attacks"]["power_voltage_sag_ratio"] > 0.0
-    assert warning["attacks"]["battery_discharge_rate_ratio"] > 0.0
-    assert warning["koopman"]["maximum_warning_lead_seconds"] >= 5
 
 
 def test_dmd_operator_matches_a_known_linear_transition() -> None:

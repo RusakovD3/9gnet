@@ -15,8 +15,8 @@ from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
 from matplotlib.transforms import blended_transform_factory
 import numpy as np
-from .arbitrator import TRIGGER_BANDS
-from .constants import DYNAMICS_CHART_FILES, RESPONSE_STAGE_DISPLAY_NAMES
+from .run_report import _observed_metrics
+from .constants import DETAILED_CHART_FILES, DYNAMICS_CHART_FILES, RESPONSE_STAGE_DISPLAY_NAMES
 from .flow_details import TRAFFIC_LABELS
 from .chart_style import BACKGROUND, TEXT, MUTED, BLUE, GREEN, AMBER, RED, PURPLE, style_axis
 from .plot_style import save_figure
@@ -58,9 +58,7 @@ ARBITRATOR_SERIES: tuple[NestedSeriesSpec, ...] = (
 
 ATTACK_SERIES: tuple[NestedSeriesSpec, ...] = (
     ("attack_intensity_percent", ("attacks", "maximum_intensity_ratio"), 100.0),
-    ("precursor_confidence_percent", ("attacks", "precursor_confidence"), 100.0),
     ("legitimate_delivery_percent", ("attacks", "legitimate_delivery_ratio"), 100.0),
-    ("koopman_warning_percent", ("koopman", "forecast_is_early_warning"), 100.0),
 )
 
 
@@ -70,18 +68,18 @@ def export_dynamics_charts(
     *,
     model=None,
     flow_snapshots: list[dict[str, Any]] | None = None,
+    detailed: bool = False,
 ) -> dict[str, Path]:
     """Сохранить каждый график в отдельном PNG."""
     output_dir.mkdir(parents=True, exist_ok=True)
     series = extract_dynamics_chart_series(dynamics)
     snapshots = dynamics.get("snapshots", [])
-    detail = flow_snapshots if flow_snapshots is not None else snapshots
+    detail = flow_snapshots or snapshots
     charts = {key: output_dir / name for key, name in DYNAMICS_CHART_FILES.items()}
     run = RunTimeAxis.from_result(dynamics)
-    line_peaks, _ = _link_load_summary(model, detail)
-    risk, threshold = _risk_series(series, dynamics)
-    _plot_overview(series, risk, threshold, run, charts["overview"])
-    _plot_koopman(series, risk, threshold, run, charts["koopman"])
+    line_peaks, peak_series = _link_load_summary(model, detail)
+    _plot_overview(series, snapshots, run, charts["overview"])
+    _plot_koopman(snapshots, run, charts["koopman"])
     _plot_lyapunov(series, dynamics, run, charts["lyapunov"])
     _plot_native_traffic(series, detail, run, charts["native_traffic"])
     _plot_attack_traffic(snapshots, run, charts["attack_traffic"])
@@ -90,11 +88,16 @@ def export_dynamics_charts(
     _plot_timeline(dynamics, run, charts["timeline"])
     _plot_arbitrator(snapshots, run, charts["arbitrator"])
     _plot_capacity_bottlenecks(line_peaks, charts["capacity"])
+    if detailed:
+        charts.update({key: output_dir / name for key, name in DETAILED_CHART_FILES.items()})
+        _plot_service_forecast(dynamics.get("service_sla_evaluation", {}), charts["service_forecast"], run)
+        _plot_link_utilization(_steps(snapshots), peak_series, run, charts["links"])
+        _plot_resource_utilization(snapshots, run, charts["resources"])
 
     # Не оставлять в каталоге старые перегруженные диаграммы: так результат
     # текущего запуска не смешивается с историческими файлами.
     for legacy_name in (
-        "service_sla_forecast.png", "link_utilization.png", "resource_utilization.png",
+        "koopman_risk.png", "service_sla_forecast.png", "link_utilization.png", "resource_utilization.png",
         "security_dashboard.png", "dynamics_overview.png",
         "dynamics_health.png",
         "traffic_composition.png",
@@ -107,7 +110,8 @@ def export_dynamics_charts(
         "dynamics_load_stability.png",
         "dynamics_traffic.png",
     ):
-        (output_dir / legacy_name).unlink(missing_ok=True)
+        if not detailed or legacy_name not in DETAILED_CHART_FILES.values():
+            (output_dir / legacy_name).unlink(missing_ok=True)
     return charts
 
 
@@ -238,30 +242,34 @@ def _save_time(fig, axes, run, path, *, bottom=.28, top=.83, hspace=None, show_r
     save_figure(fig, path, tight=False)
 
 
-def _risk_series(series, dynamics):
-    snapshots = dynamics.get("snapshots", [])
-    risk = [_nested_float(s, ("koopman", "forecast_risk_score"), default=fallback)
-            for s, fallback in zip(snapshots, series["koopman_forecast_risk"])]
-    resolved = _nested_float(dynamics, ("config", "resolved_warning_risk_threshold"), default=np.nan)
-    threshold = [_nested_float(s, ("koopman", "warning_risk_threshold"), default=resolved) for s in snapshots]
-    return risk, threshold
+def _plot_projected_metric(ax, snapshots, metric, *, scale=1):
+    times = [s.get("time_seconds", np.nan) for s in snapshots]
+    values = [_observed_metrics(s).get(metric, np.nan) * scale for s in snapshots]
+    _plot_line(ax, times, values, "Измерение", BLUE)
+    first = True
+    for snapshot, value in zip(snapshots, values):
+        forecast = snapshot.get("incident_forecast", {})
+        if forecast.get("status") != "issued":
+            continue
+        points = [p for p in forecast["horizons"] if p["metrics"].get(metric) is not None]
+        if not points:
+            continue
+        x = [forecast["issued_time_seconds"], *(p["target_time_seconds"] for p in points)]
+        y = [value, *(p["metrics"][metric] * scale for p in points)]
+        ax.plot(x, y, color=AMBER, linestyle="--", linewidth=1.6, marker=".", markersize=3,
+                label="Прогноз с шага выпуска" if first else "_nolegend_")
+        first = False
 
 
-def _plot_overview(series, risk, threshold, run, path):
+def _plot_overview(series, snapshots, run, path):
     fig, axes = plt.subplots(3, 1, figsize=(14, 8), sharex=True)
     times = run.seconds(series["steps"])
-    _plot_line(axes[0], times, risk, "Риск Купмана", BLUE)
-    _plot_line(axes[0], times, threshold, "Порог предупреждения", MUTED, linestyle="--")
+    _plot_projected_metric(axes[0], snapshots, "OBS.legitimate_loss_ratio", scale=100)
     delivery = series["legitimate_delivery_percent"]
     _plot_line(axes[1], times, delivery, _minimum_caption(times, delivery), GREEN)
-    warned = np.asarray(series["koopman_warning_percent"]) == 100
-    issued = warned & np.isfinite(risk)
-    if issued.any():
-        axes[0].scatter(np.asarray(times)[issued], np.asarray(risk)[issued], marker="v",
-                        color=AMBER, s=24, label="Выдано предупреждение", clip_on=False, zorder=3)
     _sla_lines(axes[2], series, times)
     panels = [
-        ("Прогноз угрозы", "Оценка 0–1", (0, 1)),
+        ("Потери после сигнала", "% обычных пакетов", None),
         ("Доставка обычных пакетов", "% пакетов", None),
         ("Выполнение SLA по всей сети", "% потоков класса", (0, 100)),
     ]
@@ -281,21 +289,15 @@ def _plot_overview(series, risk, threshold, run, path):
     _save_time(fig, axes, run, path, bottom=.12, top=.90, hspace=.63)
 
 
-def _plot_koopman(series, risk, threshold, run, path):
-    fig, ax = plt.subplots(figsize=(14, 4.7))
-    steps = run.seconds(series["steps"])
-    confidence = [value / 100 for value in series["precursor_confidence_percent"]]
-    _plot_line(ax, steps, confidence, "наблюдаемый предвестник", BLUE, linestyle="--")
-    _plot_line(ax, steps, risk, "оценка риска Купмана", AMBER)
-    _plot_line(ax, steps, threshold, "действующий порог предупреждения", GREEN, linestyle="--")
-    if any(np.isfinite(risk)):
-        for index, boundary in enumerate(TRIGGER_BANDS["koopman"]):
-            ax.axhline(boundary, color=MUTED, alpha=.66, linestyle=":", linewidth=1.1,
-                       label="границы срочности арбитра" if index == 0 else None)
-    _style_axes(ax, "Риск по прогнозу Купмана", "оценка 0–1", (0, 1))
-    fig.text(.24, .035, "Оценка без единиц. Границы арбитра задают срочность проверки.",
-             color=MUTED, fontsize=8)
-    _save_time(fig, [ax], run, path, bottom=.21)
+def _plot_koopman(snapshots, run, path):
+    fig, axes = plt.subplots(2, 1, figsize=(14, 6.5), sharex=True)
+    _plot_projected_metric(axes[0], snapshots, "OBS.maximum_target_utilization_percent")
+    _plot_projected_metric(axes[1], snapshots, "OBS.gold_sla_compliance_ratio", scale=100)
+    _style_axes(axes[0], "Загрузка цели", "% ресурса")
+    _style_axes(axes[1], "Выполнение SLA золотого класса", "% потоков")
+    fig.text(.24, .032, "Пунктир показывает основной прогноз после сигнала. "
+             "Каждая траектория начинается на шаге выпуска.", color=MUTED, fontsize=8)
+    _save_time(fig, axes, run, path, bottom=.15, top=.88, hspace=.52)
 
 
 def _plot_lyapunov(series, dynamics, run, path):

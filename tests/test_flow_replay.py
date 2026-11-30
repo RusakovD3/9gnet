@@ -2,8 +2,6 @@
 
 import gzip
 import json
-from functools import partial
-from unittest.mock import patch
 
 from src.gnet9.route_stress import OPERATOR_VERSION, RouteStressMonitor
 from tools.flow_replay import (
@@ -36,6 +34,8 @@ def test_two_second_rule_is_selected_only_for_a_timely_crossing():
 def test_capture_round_trip_preserves_metric_flags_physical_values_and_forecasts(tmp_path):
     path = tmp_path / "observations.jsonl.gz"
     digest = record(path, scenario="none", seed=11, step_count=2, step_seconds=2, start_step=None)
+    assert archive_info(path)["format"] == "gnet9-flow-observations-v2"
+    assert not any(enabled for *_, enabled in observations(path, with_issue=True))
     assert archive_info(path)["step_seconds"] == 2
     assert archive_info(path)["operator_version"] == OPERATOR_VERSION
     assert archive_info(path)["recorded_sensor_lag_steps"] == 0
@@ -58,36 +58,79 @@ def test_capture_round_trip_preserves_metric_flags_physical_values_and_forecasts
     assert comparison["verified_raw_sha256"] == digest
     assert comparison["baseline"]["onsets"] == comparison["updated"]["onsets"] == 0
     assert comparison["updated"]["false_alarms"] == 0
-    # В исправном примере ни одна версия не выпускает предупреждений. Контрольная
-    # сумма подходит также к прежнему формату заголовка без номера версии.
-    with gzip.open(path, "rt", encoding="utf8") as source:
-        header, frames = json.loads(source.readline()), source.read()
-    del header["operator_version"], header["recorded_sensor_lag_steps"]
+
+
+def test_replays_original_v1_measurements_with_archived_checksums(tmp_path):
+    # Известные суммы исходного формата: выдача разрешалась на каждом отсчёте,
+    # отсутствие номера оператора в заголовке соответствует версии 2.
+    header = {"format": "gnet9-flow-observations-v1", "step_seconds": 2, "step_count": 5,
+              "records_route_sensors": True, "flow_static_fields": ["client_node", "traffic_kind", "sla_grade"],
+              "flow_value_fields": [], "queue_value_fields": [], "metric_static_fields": ["unit", "comparison"],
+              "metric_value_fields": ["observed_value", "budget_value", "compliant"]}
+    schema = [["A", "voice", "gold"], [], [["latency", "ms", "lte"]]]
+    frames = [{"t": i * 2, "nominal": True, "schemas": [schema] if i == 0 else [],
+               "rows": [[0, [], [], [[v, 10, v <= 10]]]], "route_sensors": []}
+              for i, v in enumerate((2, 4, 6, 8, 10, 12))]
+    footer = {"frame_count": 6, "views_sha256": "be3234a59b5f42ebb4c24b13e42b20f8b872bdb0f60085d1e5f1572d7099df55",
+              "operator_sha256": "b18664a06ed0bd101b25a7b58229152a46f6c4b013207f0721ed49960f9ec7a2"}
     legacy = tmp_path / "legacy.jsonl.gz"
     with gzip.open(legacy, "wt", encoding="utf8") as stream:
-        stream.write(json.dumps(header) + "\n" + frames)
+        for row in (header, *frames, footer):
+            stream.write(json.dumps(row) + "\n")
+    views = replay(legacy)
+    assert views[3]["warnings"]
+    assert verify(legacy, views) == footer["views_sha256"]
     historical = compare_operator(legacy)
     assert historical["recorded_operator_version"] == 2
-    assert historical["verified_operator_sha256"] == comparison["verified_operator_sha256"]
+    assert historical["verified_operator_sha256"] == footer["operator_sha256"]
 
 
 def test_operator_comparison_replays_actual_warnings_from_recorded_sensor_data(tmp_path):
     path = tmp_path / "operator.jsonl.gz"
-    # Подпись прежней выдачи должна проходить проверку и после смены рабочего прогноза.
-    with (patch("src.gnet9.dynamics.RouteStressMonitor", partial(RouteStressMonitor, operator_version=3)),
-          patch("tools.flow_replay.OPERATOR_VERSION", 3)):
-        record(path, scenario="mitre-demo", seed=7, step_count=6, start_step=3, vary_demand=True, demand_seed=17)
-    rows = [sample for _, _, _, readings in observations(path, with_sensors=True) for sample in readings]
-    assert rows and all(set(sample) == {"sensor_node_id", "signals"} for sample in rows)
+    digest = record(path, scenario="mitre-demo", seed=7, step_count=14, step_seconds=2,
+                    start_step=3, vary_demand=True, demand_seed=17)
+    monitor = RouteStressMonitor(2)
+    continuous_control = RouteStressMonitor(2)
+    excluded_issues = []
+    dns_warnings = 0
+    enabled_by_time = {}
+    for t, _, flows, readings, enabled in observations(path, with_sensors=True, with_issue=True):
+        enabled_by_time[t] = enabled
+        assert all(set(sample) == {"sensor_node_id", "signals"} for sample in readings)
+        if t < 6:
+            assert readings == []
+        if t == 6:
+            assert any(s["sensor_node_id"] == "C1" and s["signals"]["traffic_acceleration_ratio"] > 0
+                       for s in readings)
+        pressures = {s["sensor_node_id"]: s["signals"]["dns_query_pressure_ratio"] for s in readings}
+        continuous = continuous_control.observe(flows, readings, time_seconds=t)["operator_warnings"]
+        actual = monitor.observe(flows, readings, time_seconds=t, issue_forecast=enabled)["operator_warnings"]
+        if not enabled:
+            assert actual == []
+            if continuous:
+                excluded_issues.append(t)
+        for warning in actual:
+            if warning["forecast_source"] == "server_dns_timeout_pressure":
+                assert warning["issue_time_seconds"] == t and warning["target_time_seconds"] == t + 2
+                assert warning["dns_pressure"] == pressures[warning["server_node"]] > 0
+                dns_warnings += 1
+    assert [enabled_by_time[t] for t in (0, 2, 4, 6, 8)] == [False, False, False, False, True]
+    views = replay(path)
+    assert all(not v["warnings"] for v in views if not enabled_by_time[v["time_seconds"]])
+    assert excluded_issues == [18]
+    assert dns_warnings == 6
     paired = compare_operator(path)
-    assert paired["recorded_operator_version"] == 3
+    assert paired["recorded_operator_version"] == OPERATOR_VERSION
+    assert paired["verified_raw_sha256"] == digest
     assert paired["archive"]["demand_seed"] == 17
     assert paired["baseline"]["onsets"] == paired["updated"]["onsets"] > 0
-    assert paired["updated"]["by_forecast_source"]["route_acceleration_one_drop"]["hits"] > 0
-    assert set(paired["updated"]["lead_seconds"]) == {2}
+    # Все шесть прогнозов тайм-аута были выданы в 26 с; через 2 с нарушения не возникли.
+    assert paired["updated"]["by_forecast_source"]["server_dns_timeout_pressure"] == {
+        "hits": 0, "false_alarms": dns_warnings, "censored": 0}
+    assert paired["updated"]["hits"] == 0 and paired["updated"]["lead_seconds"] == []
     for version in (3, 4):
         lagged = compare_lagged(path, candidate_version=version)
-        assert lagged["recorded_operator_version"] == 3
+        assert lagged["recorded_operator_version"] == OPERATOR_VERSION
         assert lagged["candidate_version"] == version
         assert lagged["verified_operator_sha256"] == paired["verified_operator_sha256"]
         assert set(lagged["scores"]) == {"v2_timely", "v2_lagged", f"v{version}_lagged"}
@@ -99,11 +142,11 @@ def test_operator_comparison_replays_actual_warnings_from_recorded_sensor_data(t
 
 
 def test_lag_keeps_flow_at_issue_time_and_does_not_carry_sensors_across_gaps():
-    frames = [(t, True, [t], readings) for t, readings in
+    frames = [(t, True, [t], readings, t != 2) for t, readings in
               ((0, ["A"]), (2, None), (4, []), (6, ["B"]), (10, ["C"]), (12, []))]
     shifted = list(_with_lagged_sensors(frames, 2))
-    assert [row[:4] for row in shifted] == frames
-    assert [row[4] for row in shifted] == [None, ["A"], None, [], None, ["C"]]
+    assert [row[:-1] for row in shifted] == frames
+    assert [row[-1] for row in shifted] == [None, ["A"], None, [], None, ["C"]]
 
 
 def test_missed_cohort_matches_exact_step_flow_and_criterion_and_preserves_censoring():

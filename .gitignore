@@ -32,3 +32,6 @@ dist/
 doc/*
 !doc/full_project_explanation_ru.md
 !doc/incident_overview.png
+!doc/figures/
+doc/figures/*
+!doc/figures/*.png

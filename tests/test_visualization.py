@@ -79,13 +79,37 @@ def test_active_attack_and_nominal_queues_are_labelled_truthfully():
     model = SimpleNamespace(graph=nx.Graph())
     state = {"step_index": 1, "attacks": {"active": True, "events": [{"name_ru": "Перегрузка"}],
              "sla_restoration": {"tiers": [{"sla_grade": "gold", "flow_count": 10, "sla_compliant_flow_count": 9}]}},
-             "koopman": {"forecast_is_early_warning": False}}
+             "incident_forecast": {"status": "monitoring", "horizons": []}}
     text = _interactive_snapshot_summary(state, [], {}, True, model)
-    assert "НАБЛЮДАЕМАЯ АТАКА" in text
+    assert "НАБЛЮДАЕМОЕ ВОЗДЕЙСТВИЕ" in text
+    assert "Гипотеза:" not in text and "ШТАТНОЕ НАБЛЮДЕНИЕ" not in text
     assert "90.00%" in text
     t0 = _interactive_snapshot_summary({"step_index": 0}, [], {}, True, model)
     assert "без потерь, очередей" not in t0
     assert "SLA золотого класса (качество услуг): нет данных" in t0
+
+
+def test_topology_title_legend_and_nodes_are_readable_on_white():
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import to_rgb
+    from src.gnet9.flow_visualizer import _draw_legend, _style_axes, LEVEL_COLORS, SUBSCRIBER_STYLES
+
+    fig, ax = plt.subplots()
+    try:
+        _style_axes(ax, "Схема сети")
+        _draw_legend(ax, static=True, topology_only=True, applications=())
+        legend = ax.get_legend()
+        assert fig.get_facecolor()[:3] == ax.get_facecolor()[:3] == (1., 1., 1.)
+        assert legend.get_frame().get_facecolor()[:3] == (1., 1., 1.)
+        colors = [ax.title.get_color(), legend.get_title().get_color(),
+                  *(label.get_color() for label in legend.get_texts()),
+                  *LEVEL_COLORS.values(), *(row["color"] for row in SUBSCRIBER_STYLES.values())]
+        for color in colors:
+            rgb = [((v + .055) / 1.055) ** 2.4 if v > .04045 else v / 12.92 for v in to_rgb(color)]
+            luminance = sum(weight * v for weight, v in zip((.2126, .7152, .0722), rgb))
+            assert 1.05 / (.05 + luminance) >= 4.5, color
+    finally:
+        plt.close(fig)
 
 
 def test_scheme_and_hover_describe_recommendations_on_fixed_routes(tmp_path, monkeypatch):

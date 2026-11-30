@@ -79,7 +79,7 @@ def _score(views, method, horizon=20):
     }
 
 
-def _rate_errors(history, totals, identified_totals, flows, model, step):
+def _rate_errors(history, totals, identified_totals, flows, model, step, *, issue_forecast):
     # Ошибка точечного прогноза доставленного битрейта в исходных кбит/с.
     # Предыдущая запись хранит числа, выпущенные до поступления текущей.
     current = {}
@@ -96,7 +96,7 @@ def _rate_errors(history, totals, identified_totals, flows, model, step):
             value, budget = m["observed_value"], m["effective_budget_value"]
             estimates = {}
             prior = history[-1].get(key) if history else None
-            if prior and stream in model.nominal_offers:
+            if issue_forecast and prior and stream in model.nominal_offers:
                 avg = model.nominal_offers[stream][0]
                 delivered, _, _ = _delivery_projection(offer, value, avg, m["budget_value"])
                 # fit один и тот же у обоих вариантов и ещё не обновлён текущим кадром.
@@ -151,13 +151,13 @@ def compare(path, calibration=None, *, per_criterion=False):
     pending_delay = []
     delay_errors = {"after": 0., "trend": 0., "persistence": 0.}
     delay_pairs = 0
-    for t, nominal, flows in observations(path):
+    for t, nominal, flows, issue_forecast in observations(path, with_issue=True):
         if calibration is None and per_criterion:
             criteria.update(name for f in flows for name, metric in f["slo_evaluation"]["metrics"].items()
                             if metric["required"] and metric["compliant"] is not None)
-        _rate_errors(history, totals, identified_totals, flows, models["after"], 2)
+        _rate_errors(history, totals, identified_totals, flows, models["after"], 2, issue_forecast=issue_forecast)
         for variant, model in models.items():
-            views[variant].append(model.observe(flows, time_seconds=t, nominal=nominal))
+            views[variant].append(model.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=issue_forecast))
         # Заявленная точка рабочего правила — ровно следующий отсчёт (2 с).
         for w in pending_delay:
             actual = models["after"].previous_delay.get(_identity(w))

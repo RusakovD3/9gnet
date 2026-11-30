@@ -19,8 +19,6 @@ from .attacks import (
     active_attack_events,
     advance_power_runtime_state,
     attack_catalog,
-    observe_attack_precursors,
-    predictive_demo_minimum_steps,
 )
 from .arbitrator import build_arbitrator_view, tensor_metrics
 from .constants import (
@@ -31,7 +29,6 @@ from .constants import (
     MOBILE_SUBSCRIBERS_PER_AGG,
 )
 from .koopman import (
-    KOOPMAN_WARNING_RISK_THRESHOLD,
     KoopmanOnlineAnalyzer,
     apply_koopman_to_arbitrator,
 )
@@ -81,17 +78,12 @@ class DynamicsConfig:
     attack_seed: int = 42
     attack_start_step: int | None = None
     attack_interval_steps: int | None = None
-    prediction_slo_seconds: int | None = None
-    warning_risk_threshold: float | None = None
-    warning_threshold_origin: str = "model_default_not_externally_validated"
     kalman_process_variance: float = DEFAULT_PROCESS_VARIANCE
     kalman_measurement_variance: float = DEFAULT_MEASUREMENT_VARIANCE
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["duration_seconds"] = self.step_seconds * self.step_count
-        data["resolved_prediction_slo_seconds"] = _resolved_prediction_slo_seconds(self)
-        data["resolved_warning_risk_threshold"] = _resolved_warning_risk_threshold(self)
         return data
 
 
@@ -115,10 +107,6 @@ def simulate_stationary_dynamics(
     power_runtime_state: dict[str, dict[str, Any]] = {}
     routing = FixedTopologyRoutes(model)
     catalog = attack_catalog(model, config.attack_scenario, config=config)
-    first_precursor_step = min(
-        (item["temporal"]["start_step"] - item["temporal"]["precursor_steps"] for item in catalog),
-        default=config.step_count + 1,
-    )
     reference_snapshot = _snapshot(
         model,
         config,
@@ -157,15 +145,14 @@ def simulate_stationary_dynamics(
         reference_snapshot["state_vector"],
         tensor_matrices=reference_tensor_matrices,
         step_seconds=config.step_seconds,
-        required_prediction_lead_seconds=_resolved_prediction_slo_seconds(config),
-        warning_risk_threshold=_resolved_warning_risk_threshold(config),
-        warning_threshold_origin=config.warning_threshold_origin,
         runtime_state=reference_snapshot.get("traffic", {}).get("network_state"),
         kalman_process_variance=config.kalman_process_variance,
         kalman_measurement_variance=config.kalman_measurement_variance,
     )
     # Фильтру и обучению нужен предшественник первого перехода даже тогда,
     # когда вызывающая сторона просит убрать t0 из списка снимков.
+    clean_initial_steps = 0
+    seen_non_nominal = False
     for step_index in range(config.step_count + 1):
         snapshot = (
             reference_snapshot
@@ -208,13 +195,14 @@ def simulate_stationary_dynamics(
         )
         traffic = snapshot.get("traffic", {})
         sla_started = perf_counter()
+        issue_forecast = snapshot["incident_forecast"]["status"] == "issued"
         snapshot["service_sla_forecast"] = sla_forecaster.observe(
             traffic.get("flows", ()), time_seconds=snapshot["time_seconds"],
-            nominal=koopman_view["nominal_training"]["observation_eligible"],
+            nominal=koopman_view["nominal_training"]["observation_eligible"], issue_forecast=issue_forecast,
         )
         view = snapshot["service_sla_forecast"]
-        route_view = route_monitor.observe(traffic.get("flows", ()), snapshot.get("attacks", {}).get("precursors"),
-                                           time_seconds=snapshot["time_seconds"])
+        route_view = route_monitor.observe(traffic.get("flows", ()), snapshot.get("attacks", {}).get("signature_observations", ()),
+                                           time_seconds=snapshot["time_seconds"], issue_forecast=issue_forecast)
         view["operator_warnings"] = route_view["operator_warnings"]
         snapshot["service_sla_forecast"]["route_stress_warnings"] = route_view["warnings"]
         if step_index or config.include_t0:
@@ -234,13 +222,16 @@ def simulate_stationary_dynamics(
             if not ideal_t0["ok"]:
                 raise ValueError(f"t0 is not ideal: {ideal_t0['violation_count']} violations")
             phase = "reference"
-        elif step_index < first_precursor_step:
-            phase = "nominal_training"
         else:
-            phase = "observation_and_recommendations"
+            eligible = koopman_view["nominal_training"]["observation_eligible"]
+            if not eligible:
+                seen_non_nominal = True
+            if not seen_non_nominal:
+                clean_initial_steps += 1
+            phase = "nominal_training" if eligible else "observation_and_recommendations"
         snapshot["training"] = {
             "phase": phase,
-            "clean_training_steps": min(config.step_count, max(0, first_precursor_step - 1)),
+            "clean_training_steps": clean_initial_steps,
             "nominal_transitions": koopman_view["observed_nominal_transition_count_after_update"],
             "operator_updated": koopman_view["update_applied_for_next_step"],
         }
@@ -279,8 +270,7 @@ def simulate_stationary_dynamics(
         "operation_mode": "forecast_and_human_recommendations_only",
         "attack_catalog": catalog,
         "training_summary": {
-            "clean_training_steps": min(config.step_count, max(0, first_precursor_step - 1)),
-            "first_precursor_step": first_precursor_step if catalog else None,
+            "clean_training_steps": clean_initial_steps,
             "first_attack_step": min((item["temporal"]["start_step"] for item in catalog), default=None),
             "nominal_transitions": koopman_analyzer.nominal_observation_count,
         },
@@ -293,11 +283,6 @@ def simulate_stationary_dynamics(
             "offline_compute_max_ms": max(sla_compute_ms),
             "external_delivery_ms": None,
         },
-        "koopman_evaluation": _koopman_evaluation(
-            snapshots,
-            step_seconds=config.step_seconds,
-            required_lead_seconds=_resolved_prediction_slo_seconds(config),
-        ),
         "resilience_evaluation": _resilience_evaluation(
             snapshots,
             step_seconds=config.step_seconds,
@@ -710,7 +695,7 @@ def validate_ideal_t0(model: NetworkModel, snapshot: dict[str, Any] | None = Non
             metrics["koopman_t0_reference_distance"] > 1e-9
             or metrics["koopman_t0_one_step_residual"] > 1e-9
             or metrics["lyapunov_t0_value"] > 1e-9
-            or bool(koopman.get("forecast_is_early_warning", False))
+            or bool(koopman.get("incident_forecast", {}).get("horizons"))
         ):
             violations.append({"scope": "L7", "reason": "non_ideal_koopman_t0"})
         if "traffic" in snapshot:
@@ -840,16 +825,6 @@ def _snapshot(
         time_seconds=time_seconds,
         step_seconds=config.step_seconds,
     )
-    attack_precursors = observe_attack_precursors(
-        model,
-        config.attack_scenario,
-        step_index=step_index,
-        time_seconds=time_seconds,
-        step_seconds=config.step_seconds,
-        step_count=config.step_count,
-        seed=config.attack_seed,
-        config=config,
-    )
     traffic = None
     if config.include_packet_simulation:
         traffic = simulate_packet_snapshot(
@@ -861,7 +836,6 @@ def _snapshot(
             retain_flows=True,
             packet_sample_limit=config.packet_sample_limit,
             attack_events=attack_events,
-            attack_precursors=attack_precursors,
             attack_scenario=config.attack_scenario,
             power_runtime_state=power_runtime,
             routing=routing,
@@ -903,8 +877,6 @@ def _snapshot(
                 "scenario": config.attack_scenario,
                 "active": bool(attack_events),
                 "events": attack_events,
-                "precursor_active": bool(attack_precursors),
-                "precursors": attack_precursors,
                 "power_runtime_state": power_runtime,
             }
         ),
@@ -1200,270 +1172,6 @@ def _tensor_snapshot(tensor: StateTensor) -> dict[str, Any]:
     }
 
 
-@dataclass
-class _WarningEpisode:
-    target_id: str
-    kind: str
-    # Шаг выдачи, время выдачи (с), начало и конец окна в шагах.
-    samples: list[tuple[int, int, int, int]]
-    segment_end_step: int
-
-
-def _warning_episodes_and_exposure(snapshots, step_seconds):
-    """Соседние отсчёты одной цели и типа составляют один эпизод.
-
-    Статус левого отсчёта действует до следующего отсчёта внутри непрерывного
-    участка. У последнего отсчёта нет длительности. При шаге 2 с одна тревога
-    перед следующим отсчётом даёт 2 с под тревогой.
-    """
-    episodes: list[_WarningEpisode] = []
-    observed_seconds = warning_seconds = 0
-    start = 0
-    while start < len(snapshots):
-        end = start
-        while end + 1 < len(snapshots):
-            left, right = snapshots[end:end + 2]
-            dt = right["time_seconds"] - left["time_seconds"]
-            if right["step_index"] != left["step_index"] + 1 or not 0 < dt <= step_seconds:
-                break
-            end += 1
-        active = {}
-        for index in range(start, end + 1):
-            snapshot = snapshots[index]
-            step = snapshot["step_index"]
-            time = snapshot["time_seconds"]
-            koopman = snapshot.get("koopman", {})
-            warning = koopman.get("forecast_is_early_warning", False)
-            if index < end:
-                dt = snapshots[index + 1]["time_seconds"] - time
-                observed_seconds += dt
-                if warning:
-                    warning_seconds += dt
-            pairs = _forecast_entity_pairs(koopman) if warning else set()
-            current = {}
-            for target, kind in sorted(pairs):
-                episode = active.get((target, kind))
-                if episode is None:
-                    episode = _WarningEpisode(target, kind, [], snapshots[end]["step_index"])
-                    episodes.append(episode)
-                episode.samples.append((step, time, *_forecast_step_window(koopman)))
-                current[target, kind] = episode
-            active = current
-        start = end + 1
-    span = snapshots[-1]["time_seconds"] - snapshots[0]["time_seconds"] if snapshots else 0
-    return episodes, observed_seconds, warning_seconds, span - observed_seconds
-
-
-def _match_warning_episodes(episodes, onsets, step_seconds, required_lead_seconds):
-    """Максимизировать число пар, затем число пар с требуемым упреждением."""
-    graph = nx.Graph()
-    first_signals = {}
-    latest_step = max((ep.samples[-1][0] for ep in episodes), default=0)
-    onset_priority = (latest_step + 1) * (len(onsets) + 1)
-    # Бонус одной своевременной пары превышает сумму штрафов за поздние
-    # начала и сигналы даже в самом большом возможном сопоставлении.
-    max_pairs = min(len(onsets), len(episodes))
-    timely_bonus = 1 + max_pairs * (len(onsets) * onset_priority + latest_step)
-    for onset_index, (snapshot, event) in enumerate(onsets):
-        step, time = snapshot["step_index"], snapshot["time_seconds"]
-        for episode_index, episode in enumerate(episodes):
-            if (step > episode.segment_end_step or episode.target_id != event.get("target_id")
-                    or (episode.kind and episode.kind != event.get("kind"))):
-                continue
-            for issue_step, issue_time, window_start, window_end in episode.samples:
-                if time - issue_time >= step_seconds and window_start <= step <= window_end:
-                    first_signals[onset_index, episode_index] = (issue_step, issue_time)
-                    timely = time - issue_time >= required_lead_seconds
-                    graph.add_edge(("onset", onset_index), ("warning", episode_index),
-                                   weight=timely * timely_bonus - onset_index * onset_priority - issue_step)
-                    break
-    matched = {}
-    for left, right in nx.max_weight_matching(graph, maxcardinality=True):
-        onset, episode = (left[1], right[1]) if left[0] == "onset" else (right[1], left[1])
-        matched[onset] = (episode, *first_signals[onset, episode])
-    return matched
-
-
-def _koopman_evaluation(
-    snapshots: list[dict[str, Any]],
-    *,
-    step_seconds: int,
-    required_lead_seconds: int,
-) -> dict[str, Any]:
-    """Оценить причинный прогноз: truth используется только после симуляции.
-
-    Предиктору не передаётся эта функция или таблица onset. Здесь уже после
-    прогона проверяется, попало ли реальное начало воздействия в выданное им
-    окно и совпали ли наблюдаемая цель и класс телеметрии.
-    """
-    onset_events = [(snap, event) for snap in snapshots
-                    for event in snap.get("attacks", {}).get("events", [])
-                    if int(event.get("relative_step", -1)) == 0]
-    episodes, observed_seconds, warning_seconds, gap_seconds = _warning_episodes_and_exposure(
-        snapshots, step_seconds)
-    matched = _match_warning_episodes(episodes, onset_events, step_seconds, required_lead_seconds)
-    records = []
-    for index, (snapshot, event) in enumerate(onset_events):
-        match = matched.get(index)
-        onset_time = snapshot["time_seconds"]
-        records.append({
-            "attack_id": str(event["attack_id"]), "kind": event.get("kind"),
-            "target_id": event.get("target_id"), "onset_step": snapshot["step_index"],
-            "onset_time_seconds": onset_time, "warning_episode_index": match[0] if match else None,
-            "warning_step": match[1] if match else None, "warning_time_seconds": match[2] if match else None,
-            "lead_time_seconds": onset_time - match[2] if match else 0,
-            "predicted_before_onset": match is not None,
-        })
-    false_warnings = []
-    censored_warnings = []
-    used = {match[0] for match in matched.values()}
-    for index, episode in enumerate(episodes):
-        if index in used:
-            continue
-        end = max(sample[3] for sample in episode.samples)
-        destination = censored_warnings if end > episode.segment_end_step else false_warnings
-        destination.append({
-            "warning_episode_index": index, "warning_step": episode.samples[0][0],
-            "last_warning_step": episode.samples[-1][0],
-            "forecast_window_start_step": min(sample[2] for sample in episode.samples),
-            "forecast_window_end_step": end, "target_id": episode.target_id,
-            "predicted_kind": episode.kind or None,
-            "counting_semantics": "deduplicated_contiguous_warning_episode",
-        })
-    predicted_count = sum(1 for item in records if item["predicted_before_onset"])
-    leads = [int(item["lead_time_seconds"]) for item in records if item["predicted_before_onset"]]
-    slo_predicted_count = sum(
-        bool(item["predicted_before_onset"])
-        and int(item["lead_time_seconds"]) >= required_lead_seconds
-        for item in records
-    )
-    slo_misses = [
-        {
-            "attack_id": item["attack_id"],
-            "kind": item["kind"],
-            "target_id": item["target_id"],
-            "lead_time_seconds": item["lead_time_seconds"],
-        }
-        for item in records
-        if not (
-            bool(item["predicted_before_onset"])
-            and int(item["lead_time_seconds"]) >= required_lead_seconds
-        )
-    ]
-    recall = predicted_count / max(len(records), 1)
-    precision = predicted_count / max(predicted_count + len(false_warnings), 1)
-    f1 = 2.0 * precision * recall / max(precision + recall, 1e-12)
-    ordered_leads = sorted(leads)
-    median_lead = (
-        0.0
-        if not ordered_leads
-        else float(ordered_leads[len(ordered_leads) // 2])
-        if len(ordered_leads) % 2
-        else (ordered_leads[len(ordered_leads) // 2 - 1] + ordered_leads[len(ordered_leads) // 2]) / 2.0
-    )
-    per_kind = {}
-    for kind in sorted({str(item["kind"]) for item in records}):
-        kind_records = [item for item in records if str(item["kind"]) == kind]
-        kind_predicted = sum(bool(item["predicted_before_onset"]) for item in kind_records)
-        per_kind[kind] = {
-            "onset_count": len(kind_records),
-            "predicted_count": kind_predicted,
-            "recall": kind_predicted / max(len(kind_records), 1),
-        }
-    for kind in sorted(set(per_kind) | {str(item["predicted_kind"]) for item in false_warnings}):
-        false_count = sum(str(item["predicted_kind"]) == kind for item in false_warnings)
-        predicted_for_kind = int(per_kind.get(kind, {}).get("predicted_count", 0))
-        kind_precision = predicted_for_kind / max(predicted_for_kind + false_count, 1)
-        kind_recall = float(per_kind.get(kind, {}).get("recall", 0.0))
-        per_kind.setdefault(kind, {"onset_count": 0, "predicted_count": 0, "recall": 0.0})
-        per_kind[kind].update(
-            false_warning_episode_count=false_count,
-            precision=kind_precision,
-            f1=(
-                2.0 * kind_precision * kind_recall
-                / max(kind_precision + kind_recall, 1e-12)
-            ),
-        )
-    lead_time_coverage = {
-        f"at_least_{threshold}_seconds": {
-            "attack_count": sum(lead >= threshold for lead in leads),
-            "ratio": sum(lead >= threshold for lead in leads) / max(len(records), 1),
-        }
-        for threshold in (5, 10, 15, 20)
-    }
-    slo_status = (
-        "PASSED_SYNTHETIC_SCENARIO"
-        if records and not slo_misses and not false_warnings and not censored_warnings
-        else "FAILED_OR_NOT_APPLICABLE"
-    )
-    slo_status_ru = (
-        "пройдено в синтетическом сценарии"
-        if slo_status == "PASSED_SYNTHETIC_SCENARIO"
-        else "не пройдено или нет атак для проверки"
-    )
-    return {
-        "forecast_horizon_seconds": max(
-            (
-                int(snapshot.get("koopman", {}).get(
-                    "maximum_forecast_horizon_seconds",
-                    snapshot.get("koopman", {}).get("forecast_horizon_seconds", step_seconds),
-                ))
-                for snapshot in snapshots
-            ),
-            default=step_seconds,
-        ),
-        "attack_onset_count": len(records),
-        "predicted_before_onset_count": predicted_count,
-        "prediction_recall": recall,
-        "prediction_precision": precision,
-        "prediction_f1": f1,
-        "validation_scope": "single_seed_fixed_topology_showcase_post_run_scoring",
-        "independent_holdout_validation_performed": False,
-        "generalization_claimed": False,
-        "causal_observation_contract": (
-            "predictor_reads_only_current_and_past_sensor_telemetry; onset_truth_is_used_only_here_after_run"
-        ),
-        "accuracy_interpretation_ru": (
-            "Метрики относятся к воспроизводимому демонстрационному сценарию с синтетическими "
-            "предвестниками и не являются оценкой точности на операторских данных."
-        ),
-        "probability_calibration_status": "not_calibrated_risk_score",
-        "false_positive_attack_id_count": len(false_warnings),
-        "false_positive_warning_count": len(false_warnings),
-        "false_positive_warnings": false_warnings,
-        "right_censored_warning_count": len(censored_warnings),
-        "right_censored_warnings": censored_warnings,
-        "minimum_observed_lead_seconds": min(leads, default=0),
-        "maximum_observed_lead_seconds": max(leads, default=0),
-        "mean_observed_lead_seconds": sum(leads) / max(len(leads), 1),
-        "median_observed_lead_seconds": median_lead,
-        "lead_time_coverage": lead_time_coverage,
-        "prediction_slo_seconds": required_lead_seconds,
-        "prediction_slo_predicted_count": slo_predicted_count,
-        "prediction_slo_recall": slo_predicted_count / max(len(records), 1),
-        "prediction_slo_misses": slo_misses,
-        "prediction_slo_status": slo_status,
-        "prediction_slo_status_ru": slo_status_ru,
-        "prediction_slo_semantics_ru": (
-            "Строгая постпроверка: каждое фактическое начало должно быть "
-            f"предупреждено минимум за {required_lead_seconds} с; ложные "
-            "предупреждения считаются отдельными эпизодами. Если окно выходит за пределы "
-            "прогона и совпадения нет, предупреждение остаётся непроверенным."
-        ),
-        "warning_episode_count": len(episodes),
-        "observed_duration_seconds": observed_seconds,
-        "gap_duration_seconds": gap_seconds,
-        "warning_duration_seconds": warning_seconds,
-        "warning_occupancy_ratio": warning_seconds / observed_seconds if observed_seconds else None,
-        "false_warnings_per_simulated_hour": (
-            len(false_warnings) * 3600.0 / observed_seconds if observed_seconds else None
-        ),
-        "per_attack_kind": per_kind,
-        "all_attacks_predicted_at_least_one_step_ahead": bool(records) and predicted_count == len(records),
-        "records": records,
-    }
-
-
 def _resilience_evaluation(
     snapshots: list[dict[str, Any]],
     *,
@@ -1620,33 +1328,6 @@ def _resilience_evaluation(
     }
 
 
-def _forecast_step_window(koopman: dict[str, Any]) -> tuple[int, int]:
-    """Привести старый одношаговый и новый многогоризонтный API к одному окну."""
-    target = int(koopman.get("forecast_target_step", -1))
-    start = int(koopman.get("forecast_window_start_step", target))
-    end = int(koopman.get("forecast_window_end_step", target))
-    return min(start, end), max(start, end)
-
-
-def _forecast_entity_pairs(koopman: dict[str, Any]) -> set[tuple[str, str]]:
-    """Сохранить соответствие «наблюдаемый узел → классифицированный тип»."""
-    records = koopman.get("forecast_entity_records", [])
-    pairs = {
-        (str(item["target_id"]), str(item.get("kind") or ""))
-        for item in records
-        if isinstance(item, dict) and item.get("target_id")
-    }
-    if pairs:
-        return pairs
-    # Совместимость со старыми односписочными снимками.
-    targets = [str(item) for item in koopman.get("forecast_target_ids", [])]
-    kinds = [
-        item for item in str(koopman.get("forecast_next_attack_kind", "")).split("+")
-        if item and item != "none"
-    ]
-    return {(target, kind) for target in targets for kind in (kinds or [""])}
-
-
 def _validate_config(config: DynamicsConfig) -> None:
     validate_noise_variances(config.kalman_process_variance, config.kalman_measurement_variance)
     if config.attack_interval_steps is not None and config.attack_interval_steps <= 0:
@@ -1654,9 +1335,6 @@ def _validate_config(config: DynamicsConfig) -> None:
     if config.attack_start_step is not None:
         if not 1 <= config.attack_start_step <= config.step_count:
             raise ValueError("Первый шаг атаки должен попадать в интервал моделирования")
-        precursor_steps = predictive_demo_minimum_steps(config.step_seconds) - 5 if config.attack_scenario == "predictive-demo" else 1
-        if config.attack_start_step <= precursor_steps:
-            raise ValueError("До первой атаки нужно оставить место для наблюдения предвестников после t0")
     if config.attack_scenario == "none" and (config.attack_start_step is not None or config.attack_interval_steps is not None):
         raise ValueError("Для расписания атак выберите сценарий атак")
     if config.step_seconds <= 0:
@@ -1671,48 +1349,8 @@ def _validate_config(config: DynamicsConfig) -> None:
         raise ValueError("DynamicsConfig.packet_detail must be one of: summary, flows, sample")
     if config.attack_scenario not in {"none", "mitre-demo", "predictive-demo"}:
         raise ValueError("DynamicsConfig.attack_scenario must be one of: none, mitre-demo, predictive-demo")
-    if config.attack_scenario == "predictive-demo":
-        minimum_steps = predictive_demo_minimum_steps(config.step_seconds)
-        if config.step_count < minimum_steps:
-            raise ValueError(
-                "predictive-demo requires at least "
-                f"{minimum_steps} steps for a {config.step_seconds}-second step "
-                "so its causal precursor window and an attack fit in the run"
-            )
     if config.attack_scenario != "none" and not config.include_packet_simulation:
         raise ValueError("Сценарий атак требует включённой пакетной симуляции")
-    if (
-        config.prediction_slo_seconds is not None
-        and config.prediction_slo_seconds <= 0
-    ):
-        raise ValueError("DynamicsConfig.prediction_slo_seconds must be positive or None")
-    if (
-        config.warning_risk_threshold is not None
-        and not 0.0 <= config.warning_risk_threshold <= 1.0
-    ):
-        raise ValueError("DynamicsConfig.warning_risk_threshold must be in [0, 1] or None")
-
-
-def _resolved_prediction_slo_seconds(config: DynamicsConfig) -> int:
-    """Вернуть целевой минимальный запас времени для контроля прогноза.
-
-    Для predictive-demo по умолчанию действует требование «не менее 10 секунд».
-    Длинный 20-секундный rollout при этом сохраняется как дополнительная
-    аналитическая информация: его не нужно искусственно ухудшать до SLO.
-    """
-    if config.prediction_slo_seconds is not None:
-        return int(config.prediction_slo_seconds)
-    return 10 if config.attack_scenario == "predictive-demo" else int(config.step_seconds)
-
-
-def _resolved_warning_risk_threshold(config: DynamicsConfig) -> float:
-    """Вернуть активный порог, чтобы экспорт конфигурации не скрывал фактическое значение."""
-
-    return (
-        float(KOOPMAN_WARNING_RISK_THRESHOLD)
-        if config.warning_risk_threshold is None
-        else float(config.warning_risk_threshold)
-    )
 
 
 def _json_value(value: Any) -> Any:

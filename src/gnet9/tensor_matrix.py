@@ -194,10 +194,9 @@ class LazyKroneckerOperator:
 class TensorKroneckerKoopman:
     """A bounded structured Koopman residual channel for tensor matrices.
 
-    The existing compact DMD predictor remains the attack-warning channel.  This
-    companion channel consumes the complete tensor-matrix observation and
-    reports whether its structured evolution is consistent with the previous
-    observation.  It is intentionally not trained on synthetic attacks.
+    The compact DMD operator forecasts consequences after detection. This
+    companion channel checks the current full tensor observation against its
+    previous observation using fixed factors.
     """
 
     reference: TensorMatrixView

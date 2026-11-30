@@ -14,7 +14,6 @@ def _snapshots():
         snapshots.append({
             "step_index": step, "time_seconds": 2 * step,
             "koopman": {"nominal_training": {"transition_accepted": step == 1},
-                        "forecast_is_early_warning": step == 2,
                         "warning_risk_threshold": .37},
             "traffic": {"network_state": {"node_metric_maxima": {"cpu_load_percent": 240}, "edge_metric_names": ["capacity_mbps", "speed_mbps"],
                                              "edge_ids": [["a", "b"]], "edge_vectors": [[10, 2]]}},
@@ -152,7 +151,7 @@ def test_png_exports_render_for_empty_and_recorded_data(tmp_path):
     for name, dynamics in (("empty", {}), ("recorded", {"snapshots": _snapshots()})):
         exported = charts.export_dynamics_charts(dynamics, tmp_path / name)
         assert {path.name for path in exported.values()} == {
-            "incident_overview.png", "koopman_risk.png", "lyapunov_growth.png", "native_traffic.png",
+            "incident_overview.png", "koopman_consequences.png", "lyapunov_growth.png", "native_traffic.png",
             "attack_traffic.png", "sla_by_class.png", "attacked_node_sla.png",
             "event_timeline.png", "arbitrator_signals.png", "capacity_bottlenecks.png",
         }
@@ -168,23 +167,24 @@ def test_koopman_and_lyapunov_read_saved_values_and_use_seconds(tmp_path, monkey
     monkeypatch.setattr(charts, "save_figure", lambda figure, path, **kwargs: captured.append(figure))
     snapshots = _snapshots()
     for snapshot, derivative in zip(snapshots, [-.025, 0, .025, .05]):
-        snapshot["attacks"]["precursor_confidence"] = .13
-        snapshot["koopman"].update(
-            forecast_risk_score=.8,
-            lyapunov_derivative_per_second=derivative,
-            lyapunov_remap_response_scale_per_second=.025,
-        )
+        snapshot["state_vector"] = {"metric_names": ["OBS.maximum_target_utilization_percent"],
+                                    "vector": [30.]}
+        snapshot["koopman"].update(lyapunov_derivative_per_second=derivative,
+                                   lyapunov_remap_response_scale_per_second=.025)
+    snapshots[2]["incident_forecast"] = {"status": "issued", "issued_time_seconds": 4,
+        "horizons": [{"horizon_seconds": 2, "target_time_seconds": 6,
+                      "metrics": {"OBS.maximum_target_utilization_percent": 76.}}]}
     dynamics = {"snapshots": snapshots}
     series = charts.extract_dynamics_chart_series(dynamics)
     run = charts.RunTimeAxis.from_result(dynamics)
-    charts._plot_koopman(series, *charts._risk_series(series, dynamics), run, tmp_path / "risk.png")
+    charts._plot_koopman(snapshots, run, tmp_path / "forecast.png")
     charts._plot_lyapunov(series, dynamics, run, tmp_path / "lyapunov.png")
     try:
-        risk, growth = (figure.axes[0] for figure in captured)
-        assert risk.get_ylim() == (0, 1)
+        load, growth = (figure.axes[0] for figure in captured)
         assert growth.get_ylim() == (-1, 1)
-        np.testing.assert_array_equal(risk.lines[1].get_ydata(), [.8] * 4)
-        np.testing.assert_array_equal(risk.lines[2].get_ydata(), [.37] * 4)
+        np.testing.assert_array_equal(load.lines[0].get_ydata(), [30.] * 4)
+        np.testing.assert_array_equal(load.lines[1].get_xdata(), [4, 6])
+        np.testing.assert_array_equal(load.lines[1].get_ydata(), [30., 76.])
         np.testing.assert_array_equal(growth.lines[0].get_xdata(), [0, 2, 4, 6])
         np.testing.assert_allclose(growth.lines[0].get_ydata(), [-.5, 0, .5, 2 / 3])
     finally:

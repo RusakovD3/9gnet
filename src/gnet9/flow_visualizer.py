@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
+from matplotlib.patheffects import withStroke
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 from matplotlib.widgets import Button, Slider
 import numpy as np
@@ -21,31 +22,25 @@ from .flow_details import (FLOW_SHORT_LABELS, _flow_summary, _flow_is_visible,
                            _interactive_snapshot_summary, _interactive_status_sections,
                            _node_hover_text)
 from .network_layout import network_positions as _positions
-from .plot_style import BACKGROUND, BLUE, BORDER, MUTED, PANEL, TEXT, save_figure
+from .plot_style import (AMBER, BACKGROUND, BLUE, BORDER, GREEN, MUTED, PANEL, PURPLE,
+                         RED, SELECTED, SURFACE, TEXT, save_figure)
 from .security_panel import SecurityPanel
 from .security_dashboard import ATTACK_COLORS, build_security_dashboard, peak_security_step
 
 
 FLOW_COLORS = {
-    "RTP_OPUS": "#ef4444",
-    "RTP_VLC_AV": "#f97316",
-    "FTP_DATA": "#3b82f6",
-    "DNS": "#a855f7",
-    "RTP_TELEMOST": "#14b8a6",
-    "LIVE_HLS": "#eab308",
-    "ATTACK_DOS": "#ff1744",
-    "ATTACK_DDOS": "#fb7185",
-    "ATTACK_SYN": "#f472b6",
-    "ATTACK_DNS": "#a78bfa",
-    "ATTACK_APPLICATION": "#fb923c",
+    "RTP_OPUS": BLUE, "RTP_VLC_AV": "#826130", "FTP_DATA": GREEN,
+    "DNS": PURPLE, "RTP_TELEMOST": "#197888", "LIVE_HLS": "#576587",
+    "ATTACK_DOS": ATTACK_COLORS["dos"], "ATTACK_DDOS": ATTACK_COLORS["ddos"],
+    "ATTACK_SYN": ATTACK_COLORS["syn_flood"], "ATTACK_DNS": ATTACK_COLORS["dns_flood"],
+    "ATTACK_APPLICATION": ATTACK_COLORS["application_flood"],
 }
-LEVEL_COLORS = {"L0": "#10b981", "L2": "#60a5fa", "L7": "#fb923c", "L8": "#94a3b8"}
+LEVEL_COLORS = {"L0": GREEN, "L2": BLUE, "L7": AMBER, "L8": MUTED}
 NODE_SIZES = {"L0": 175, "L2": 64, "L7": 105, "L8": 28}
 SUBSCRIBER_STYLES = {
-    "mobile-subscriber": {"color": "#22d3ee", "marker": "o", "label": "Мобильные абоненты (М)"},
-    "fixed-subscriber": {"color": "#fbbf24", "marker": "s", "label": "Фиксированные абоненты (Ф)"},
+    "mobile-subscriber": {"color": "#007181", "marker": "o", "label": "Мобильные абоненты (М)"},
+    "fixed-subscriber": {"color": AMBER, "marker": "s", "label": "Фиксированные абоненты (Ф)"},
 }
-ATTACK_TARGET_COLORS = ATTACK_COLORS
 
 
 def aggregate_flow_edges(flows: list[dict[str, Any]]) -> dict[frozenset[str], dict[str, Any]]:
@@ -159,16 +154,16 @@ class ServiceFlowWindow:
         for source, target in model.graph.edges():
             x1, y1 = self.pos[source]
             x2, y2 = self.pos[target]
-            line, = self.ax.plot([x1, x2], [y1, y2], color="#64748b", linewidth=0.1, alpha=0.0, zorder=3)
+            line, = self.ax.plot([x1, x2], [y1, y2], color=MUTED, linewidth=0.1, alpha=0.0, zorder=3)
             self.edge_artists[frozenset((source, target))] = line
 
         self.particle_glow = self.ax.scatter([], [], s=[], c=[], alpha=0.18, linewidths=0, zorder=7)
         self.particles = self.ax.scatter([], [], s=[], c=[], edgecolors="white", linewidths=0.45, zorder=8)
         self.attack_targets = self.ax.scatter(
-            [], [], s=[], facecolors="none", edgecolors="#ff1744", linewidths=2.8, alpha=0.95, zorder=15
+            [], [], s=[], facecolors="none", edgecolors=RED, linewidths=2.8, alpha=0.95, zorder=15
         )
         self.warning_targets = self.ax.scatter(
-            [], [], s=[], facecolors="none", edgecolors="#c084fc", linewidths=2.2,
+            [], [], s=[], facecolors="none", edgecolors=PURPLE, linewidths=2.2,
             linestyles="--", alpha=0.95, zorder=14,
         )
         self.attack_routes = LineCollection([], linewidths=2.4, alpha=.80, zorder=10)
@@ -177,12 +172,12 @@ class ServiceFlowWindow:
         self.ax.add_collection(self.selected_routes)
         self.route_arrows = []
         self.attack_sources = self.ax.scatter([], [], s=160, marker="s", facecolors="none",
-                                             edgecolors="#e2e8f0", linewidths=2, zorder=16)
+                                             edgecolors=TEXT, linewidths=2, zorder=16)
         self.selected_target = self.ax.scatter([], [], s=650, facecolors="none", linewidths=3, zorder=17)
-        self.attack_location = self.ax.text(.015, .02, "", transform=self.ax.transAxes, color=TEXT,
-                                            fontsize=10, zorder=20, va="bottom",
-                                            bbox={"fc": PANEL, "ec": BORDER, "alpha": .96, "pad": 7})
-        panel_style = {"boxstyle": "round,pad=0.55", "fc": "#172033", "ec": "#475569", "alpha": 0.96}
+        self.attack_location = self.legend_ax.text(.995, .58, "", transform=self.legend_ax.transAxes, color=TEXT,
+                                            fontsize=9.5, zorder=20, ha="right", va="center",
+                                            bbox={"fc": PANEL, "ec": BORDER, "alpha": .96, "pad": 4})
+        panel_style = {"boxstyle": "round,pad=0.55", "fc": PANEL, "ec": BORDER, "alpha": 0.96}
         self.status_cards = []
         top = 1.0
         for height in (0.205, 0.205, 0.235, 0.205, 0.150):
@@ -202,9 +197,9 @@ class ServiceFlowWindow:
         self.security_panel.update(0)
         self.status_ax.set_visible(False)
         self.security_button = Button(self.fig.add_axes([.640, .913, .168, .034]), "Тревоги и атаки",
-                                      color="#2563eb", hovercolor="#3b82f6")
+                                      color=SELECTED, hovercolor=SURFACE)
         self.metrics_button = Button(self.fig.add_axes([.817, .913, .168, .034]), "Показатели сети",
-                                     color=PANEL, hovercolor=BORDER)
+                                     color=PANEL, hovercolor=SELECTED)
         for tab in (self.security_button, self.metrics_button):
             tab.label.set_color(TEXT)
             tab.label.set_fontsize(11)
@@ -214,18 +209,18 @@ class ServiceFlowWindow:
             0.0, 1.0,
             "КАК ЧИТАТЬ И УПРАВЛЯТЬ\n"
             "Точки — условная выборка потоков, не отдельные пакеты.\n"
-            "Цвет контура и пути атаки — её тип; квадрат — точка входа.\n"
+            "Контур — узел наблюдения. Цвет показывает гипотезу о типе.\n"
             "Цвет линии — услуга, толщина — предложенный объём за шаг.\n"
             "← / → — шаг; пробел — воспроизведение / пауза.\n"
             "Наведение — показатели выбранного шага.",
-            transform=self.help_ax.transAxes, va="top", fontsize=9.2, color="#dbeafe",
+            transform=self.help_ax.transAxes, va="top", fontsize=9.2, color=TEXT,
             linespacing=1.12, bbox=panel_style,
         )
         self.hover_note = self.ax.annotate(
             "", xy=(0, 0), xytext=(12, 12), textcoords="offset points",
-            color="#f8fafc", fontsize=8.5, zorder=30,
-            bbox={"boxstyle": "round,pad=0.45", "fc": "#020617", "ec": "#38bdf8", "alpha": 0.97},
-            arrowprops={"arrowstyle": "->", "color": "#38bdf8"},
+            color=TEXT, fontsize=8.5, zorder=30,
+            bbox={"boxstyle": "round,pad=0.45", "fc": PANEL, "ec": BLUE, "alpha": 0.97},
+            arrowprops={"arrowstyle": "->", "color": BLUE},
         )
         self.hover_note.set_visible(False)
         # Карточка доступна для каждого отображаемого узла, включая опорные
@@ -238,33 +233,33 @@ class ServiceFlowWindow:
         slider_ax = self.fig.add_axes([0.18, 0.045, 0.29, 0.027])
         self.slider = Slider(
             slider_ax, "Шаг", 0, max(1, len(usable) - 1), valinit=0, valstep=1,
-            valfmt="%d", color="#38bdf8", initcolor="none"
+            valfmt="%d", color=BLUE, initcolor="none"
         )
-        self.slider.label.set_color("#f8fafc")
-        self.slider.valtext.set_color("#f8fafc")
+        self.slider.label.set_color(TEXT)
+        self.slider.valtext.set_color(TEXT)
         tick_count = min(len(usable), 11)
         step_ticks = sorted({int(round(value)) for value in np.linspace(0, len(usable) - 1, tick_count)})
         slider_ax.set_xticks(step_ticks)
         slider_ax.set_xticklabels(
             [str(usable[value].get("step_index", value)) for value in step_ticks],
-            color="#cbd5e1",
+            color=MUTED,
             fontsize=7,
         )
-        slider_ax.tick_params(axis="x", length=2, pad=3, colors="#cbd5e1")
+        slider_ax.tick_params(axis="x", length=2, pad=3, colors=MUTED)
         self.slider.on_changed(self._select_step)
-        self.slider.track.set_facecolor("#334155")
+        self.slider.track.set_facecolor(BORDER)
         self.playback_status = self.fig.text(
             0.16, 0.090, "", ha="left", va="center",
-            color="#e2e8f0", fontsize=10.5, fontweight="bold",
+            color=TEXT, fontsize=10.5, fontweight="bold",
         )
-        self.previous_button = Button(self.fig.add_axes([0.022, 0.027, 0.06, 0.055]), "← Назад", color=PANEL, hovercolor=BORDER)
-        self.next_button = Button(self.fig.add_axes([0.086, 0.027, 0.06, 0.055]), "Вперёд →", color=PANEL, hovercolor=BORDER)
+        self.previous_button = Button(self.fig.add_axes([0.022, 0.027, 0.06, 0.055]), "← Назад", color=PANEL, hovercolor=SELECTED)
+        self.next_button = Button(self.fig.add_axes([0.086, 0.027, 0.06, 0.055]), "Вперёд →", color=PANEL, hovercolor=SELECTED)
         for step_button, direction in ((self.previous_button, -1), (self.next_button, 1)):
             step_button.label.set_color(TEXT)
             step_button.on_clicked(lambda event, shift=direction: self._move_step(shift))
         button_ax = self.fig.add_axes([0.505, 0.027, 0.110, 0.055])
-        self.button = Button(button_ax, "▶  Продолжить", color="#2563eb", hovercolor="#3b82f6")
-        self.button.label.set_color("#f8fafc")
+        self.button = Button(button_ax, "▶  Продолжить", color=SELECTED, hovercolor=SURFACE)
+        self.button.label.set_color(TEXT)
         self.button.label.set_fontweight("bold")
         self.button.on_clicked(self._toggle_pause)
         self._set_playback_style()
@@ -282,8 +277,10 @@ class ServiceFlowWindow:
     def _show_panel(self, security: bool) -> None:
         self.security_panel.set_visible(security)
         self.status_ax.set_visible(not security)
-        self.security_button.ax.set_facecolor("#2563eb" if security else PANEL)
-        self.metrics_button.ax.set_facecolor(PANEL if security else "#2563eb")
+        for tab, selected in ((self.security_button, security), (self.metrics_button, not security)):
+            tab.color = SELECTED if selected else PANEL
+            tab.ax.set_facecolor(tab.color)
+            tab.label.set_fontweight("bold" if selected else "normal")
         self.fig.canvas.draw_idle()
 
     def _select_alarm(self) -> None:
@@ -338,8 +335,8 @@ class ServiceFlowWindow:
             self.attack_location.set_text(f"{prefix} · {alarm['target_id']}\n{alarm['kind_label']}")
             self.attack_location.set_color(alarm["color"])
         else:
-            self.attack_location.set_text("Наблюдаемых атак нет · выберите шаг для просмотра")
-            self.attack_location.set_color("#86efac")
+            self.attack_location.set_text("Наблюдаемых атак нет")
+            self.attack_location.set_color(GREEN)
 
     def _on_hover(self, event) -> None:
         if event.inaxes is not self.ax or event.x is None or event.y is None:
@@ -453,18 +450,18 @@ class ServiceFlowWindow:
         if finished:
             self.button.label.set_text("↻  Повторить")
             self.playback_status.set_text(f"{prefix} · ЗАВЕРШЕНО")
-            self.playback_status.set_color("#86efac")
-            self.slider.poly.set_facecolor("#22c55e")
+            self.playback_status.set_color(GREEN)
+            self.slider.poly.set_facecolor(GREEN)
         elif self.paused:
             self.button.label.set_text("▶  Продолжить")
             self.playback_status.set_text(f"{prefix} · ПАУЗА")
-            self.playback_status.set_color("#bae6fd")
-            self.slider.poly.set_facecolor("#38bdf8")
+            self.playback_status.set_color(BLUE)
+            self.slider.poly.set_facecolor(BLUE)
         else:
             self.button.label.set_text("Ⅱ  Пауза")
             self.playback_status.set_text(f"{prefix} · ВОСПРОИЗВЕДЕНИЕ")
-            self.playback_status.set_color("#86efac")
-            self.slider.poly.set_facecolor("#22c55e")
+            self.playback_status.set_color(GREEN)
+            self.slider.poly.set_facecolor(GREEN)
 
     def _render_snapshot(self, *, update_edges: bool):
         snapshot = self.snapshots[self.step_index]
@@ -479,7 +476,7 @@ class ServiceFlowWindow:
                     line.set_alpha(0.0)
                     continue
                 dominant = load["applications"].most_common(1)[0][0]
-                line.set_color(FLOW_COLORS.get(dominant, "#ffbe0b"))
+                line.set_color(RED if str(dominant).startswith("ATTACK_") else FLOW_COLORS.get(dominant, AMBER))
                 line.set_linewidth(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.max_wire_bytes))
                 line.set_alpha(0.88)
                 line.set_linestyle("-")
@@ -501,7 +498,7 @@ class ServiceFlowWindow:
             if point is None:
                 continue
             points.append(point)
-            colors.append(FLOW_COLORS.get(flow.get("application"), "#ffbe0b"))
+            colors.append(RED if flow.get("is_attack_traffic") else FLOW_COLORS.get(flow.get("application"), AMBER))
             sizes.append(46.0 if flow.get("is_attack_traffic") else 23.0 if flow.get("transport") == "TCP" else 17.0)
         self.particles.set_offsets(np.asarray(points) if points else np.empty((0, 2)))
         self.particles.set_color(colors)
@@ -509,28 +506,17 @@ class ServiceFlowWindow:
         self.particle_glow.set_offsets(np.asarray(points) if points else np.empty((0, 2)))
         self.particle_glow.set_color(colors)
         self.particle_glow.set_sizes([size * 3.0 for size in sizes])
-        target_events = [
-            event for event in snapshot.get("attacks", {}).get("events", [])
-            if event.get("target_id") in self.pos
-        ]
-        target_nodes = [event["target_id"] for event in target_events]
+        current_alarms = [alarm for alarm in self.security_panel.data["alarms"]
+                          if alarm["phase"] == "active" and alarm["target_id"] in self.pos]
+        target_nodes = [alarm["target_id"] for alarm in current_alarms]
         self.attack_targets.set_offsets(
             np.asarray([self.pos[node] for node in target_nodes]) if target_nodes else np.empty((0, 2))
         )
         self.attack_targets.set_sizes([360.0 + 35.0 * np.sin(self.frame_in_step / 4.0) for _ in target_nodes])
-        self.attack_targets.set_edgecolors([
-            ATTACK_TARGET_COLORS.get(str(event.get("kind")), "#ff1744")
-            for event in target_events
-        ])
-        koopman = snapshot.get("koopman", {})
-        warning_nodes = (
-            [
-                node for node in koopman.get("forecast_target_ids", [])
-                if node in self.pos
-            ]
-            if koopman.get("forecast_is_early_warning")
-            else []
-        )
+        self.attack_targets.set_edgecolors([alarm["color"] for alarm in current_alarms])
+        incident = snapshot.get("incident_forecast", {})
+        warning_nodes = [node for node in incident.get("target_ids", []) if node in self.pos
+                         and incident.get("status") == "issued"]
         self.warning_targets.set_offsets(
             np.asarray([self.pos[node] for node in warning_nodes]) if warning_nodes else np.empty((0, 2))
         )
@@ -626,15 +612,15 @@ def _draw_security_observations(ax, current, attacks):
         routes = alarm["routes"]
         if routes:
             y = _dashboard_text(ax, 24, y + 2, "Маршрут: " + " → ".join(routes[0]), 11, color=chart_style.BLUE, wrap=50)
-        elif alarm["phase"] != "precursor" and alarm["evidence_lines"]:
+        elif alarm["evidence_lines"]:
             y = _dashboard_text(ax, 24, y + 2, alarm["evidence_lines"][0], 11, color=chart_style.MUTED, wrap=50)
         y += 13
     if len(current) > 2:
         y = _dashboard_text(ax, 24, y, f"Другие наблюдения на шаге: {len(current) - 2}", 11, color=chart_style.MUTED)
 
     if not current:
-        observed = "events" in attacks and "precursors" in attacks
-        if attacks.get("active") or attacks.get("precursor_active"):
+        observed = "events" in attacks
+        if attacks.get("active"):
             empty = "Есть сигнал. Подробности не сохранены."
         else:
             empty = "Признаков угрозы нет" if observed else "Наблюдения не сохранены"
@@ -721,13 +707,13 @@ def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
             alpha, zorder = (0.62, 2) if load else (0.30, 1)
         elif load:
             dominant = load["applications"].most_common(1)[0][0]
-            color = FLOW_COLORS.get(dominant, "#ffbe0b")
+            color = FLOW_COLORS.get(dominant, AMBER)
             width = 0.8 + 5.2 * np.sqrt(load["wire_bytes"] / max_bytes)
             alpha, zorder = 0.88, 3
         elif loads is None:
-            color, width, alpha, zorder = "#94a3b8", 1.05, .65, 1
+            color, width, alpha, zorder = "#758595", 1.05, .65, 1
         else:
-            color = "#22d3ee" if standby else "#64748b"
+            color = "#007181" if standby else MUTED
             width, alpha, zorder = (0.65, 0.32, 2) if standby else (0.48, 0.36, 1)
         # Неактивная резервная связь отличается от исходного пути с трафиком.
         linestyle = ":" if standby else "-"
@@ -746,8 +732,8 @@ def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
     for level, node_ids in levels.items():
         ax.scatter(
             [pos[node][0] for node in node_ids], [pos[node][1] for node in node_ids],
-            s=NODE_SIZES.get(level, 22), c=LEVEL_COLORS.get(level, "#cbd5e1"),
-            edgecolors="#f8fafc", linewidths=0.35, alpha=0.94, zorder=5,
+            s=NODE_SIZES.get(level, 22), c=LEVEL_COLORS.get(level, MUTED),
+            edgecolors=BACKGROUND, linewidths=0.35, alpha=0.94, zorder=5,
         )
     for role, marker, size in (
         ("core-router", "o", 58),
@@ -758,20 +744,20 @@ def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
         node_ids = [node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == role]
         ax.scatter(
             [pos[node][0] for node in node_ids], [pos[node][1] for node in node_ids],
-            s=size * 1.34, c=LEVEL_COLORS["L2"], marker=marker, edgecolors="#f8fafc",
+            s=size * 1.34, c=LEVEL_COLORS["L2"], marker=marker, edgecolors=BACKGROUND,
             linewidths=0.55, alpha=0.98, zorder=6,
         )
     server_nodes = [node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == "service-server"]
     ax.scatter(
         [pos[node][0] for node in server_nodes], [pos[node][1] for node in server_nodes],
-        s=150, c="#a78bfa", marker="D", edgecolors="#f8fafc",
+        s=150, c=PURPLE, marker="D", edgecolors=BACKGROUND,
         linewidths=0.8, alpha=0.98, zorder=6,
     )
     for role, style in SUBSCRIBER_STYLES.items():
         node_ids = [node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == role]
         ax.scatter(
             [pos[node][0] for node in node_ids], [pos[node][1] for node in node_ids],
-            s=30, c=style["color"], marker=style["marker"], edgecolors="#0f172a",
+            s=30, c=style["color"], marker=style["marker"], edgecolors=TEXT,
             linewidths=0.35, alpha=0.95, zorder=6,
         )
     protected_nodes = [
@@ -787,7 +773,7 @@ def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
     ]
     ax.scatter(
         [pos[node][0] for node in protected_nodes], [pos[node][1] for node in protected_nodes],
-        s=175, facecolors="none", edgecolors="#fbbf24", linewidths=1.15, alpha=0.9, zorder=7,
+        s=175, facecolors="none", edgecolors=AMBER, linewidths=1.15, alpha=0.9, zorder=7,
     )
 
 
@@ -839,14 +825,15 @@ def _draw_labels(ax, model, pos, *, compact=False) -> None:
             label = "Арбитр"
         ax.text(
             x, y + (0.65 if compact and level == "L7" else 0.34 if level == "L0" else 0.20), label, ha="center",
-            fontsize=8.5, color=TEXT, zorder=7,
+            fontsize=8.5, color=TEXT, zorder=9,
+            path_effects=[withStroke(linewidth=2.2, foreground=BACKGROUND)],
         )
 
 
 def _style_axes(ax, title: str) -> None:
     ax.figure.patch.set_facecolor(BACKGROUND)
     ax.set_facecolor(BACKGROUND)
-    ax.set_title(title, color="#f8fafc", fontsize=16, pad=12)
+    ax.set_title(title, color=TEXT, fontsize=16, fontweight="bold", pad=12)
     ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
 
@@ -871,22 +858,22 @@ def _draw_legend(ax, *, static=False, compact=False, dashboard=False, applicatio
     for style in SUBSCRIBER_STYLES.values():
         subscriber_handles.append(Line2D(
             [0], [0], marker=style["marker"], color="none", markerfacecolor=style["color"],
-            markeredgecolor="#0f172a", markersize=7, label=style["label"],
+            markeredgecolor=TEXT, markersize=7, label=style["label"],
         ))
     semantic_handles = [
         Line2D([0], [0], marker="o", color="none", markerfacecolor=LEVEL_COLORS["L0"], markersize=8, label="Сервис L0"),
-        Line2D([0], [0], marker="D", color="none", markerfacecolor="#a78bfa", markersize=7, label="Физический сервер L0"),
+        Line2D([0], [0], marker="D", color="none", markerfacecolor=PURPLE, markersize=7, label="Физический сервер L0"),
         Line2D([0], [0], marker="o", color="none", markerfacecolor=LEVEL_COLORS["L2"], markersize=7, label="C — маршрутизатор ядра"),
         Line2D([0], [0], marker="s", color="none", markerfacecolor=LEVEL_COLORS["L2"], markersize=7, label="A — агрегирующий коммутатор"),
         Line2D([0], [0], marker="o", color="none", markerfacecolor=LEVEL_COLORS["L7"], markersize=7, label="АРБ — арбитратор L7"),
         Line2D([0], [0], marker="o", color="none", markerfacecolor=LEVEL_COLORS["L8"], markersize=5, label="Опорная точка местности L8"),
-        Line2D([0], [0], marker="o", color="#fbbf24", markerfacecolor="none", markersize=9, label="Критически важный узел золотого класса"),
-        Line2D([0], [0], marker="o", color="#ef4444", markerfacecolor="none", markersize=10, label="Цель сетевой атаки"),
-        Line2D([0], [0], marker="o", color="#facc15", markerfacecolor="none", markersize=10, label="Цель атаки на питание"),
-        Line2D([0], [0], marker="o", color="#c084fc", markerfacecolor="none", markersize=10, label="Подтверждённая область прогноза Купмана"),
-        Line2D([0], [0], color="#22d3ee", lw=1.5, linestyle=":", label="Точки — резервная связь L2 без трафика"),
-        Line2D([0], [0], color="#cbd5e1", lw=0.7, label="Линия абонента: цвет M/Ф"),
-        Line2D([0], [0], color="#94a3b8", lw=0.7, alpha=0.7, label="Связь без трафика"),
+        Line2D([0], [0], marker="o", color=AMBER, markerfacecolor="none", markersize=9, label="Критически важный узел золотого класса"),
+        Line2D([0], [0], marker="o", color=ATTACK_COLORS["dos"], markerfacecolor="none", markersize=10, label="Цель сетевой атаки"),
+        Line2D([0], [0], marker="o", color=ATTACK_COLORS["power_attack"], markerfacecolor="none", markersize=10, label="Цель атаки на питание"),
+        Line2D([0], [0], marker="o", color=PURPLE, markerfacecolor="none", markersize=10, label="Узел наблюдения при выдаче прогноза"),
+        Line2D([0], [0], color="#007181", lw=1.5, linestyle=":", label="Точки — резервная связь L2 без трафика"),
+        Line2D([0], [0], color=MUTED, lw=0.7, label="Линия абонента: цвет M/Ф"),
+        Line2D([0], [0], color="#758595", lw=0.7, alpha=0.7, label="Связь без трафика"),
     ]
     semantic_handles.extend([
         Line2D([0], [0], marker="^", color="none", markerfacecolor=LEVEL_COLORS["L2"], markersize=7, label="RAN — узел радиодоступа"),
@@ -900,9 +887,9 @@ def _draw_legend(ax, *, static=False, compact=False, dashboard=False, applicatio
     elif compact:
         handles = [
             *flow_handles[:6], *subscriber_handles,
-            semantic_handles[7], semantic_handles[8], semantic_handles[9], semantic_handles[10],
+            Line2D([0], [0], color=RED, lw=3), semantic_handles[7], semantic_handles[9], semantic_handles[10],
         ]
-        for handle, label in zip(handles[-4:], ("Цель атаки", "Сбой питания", "Область прогноза", "Резерв без потока")):
+        for handle, label in zip(handles[-4:], ("Атакующий поток модели", "Узел наблюдения", "Выпущен прогноз", "Резерв без потока")):
             handle.set_label(label)
         legend_options = {"loc": "upper left", "bbox_to_anchor": (0.0, 1.0), "ncol": 2,
                           "columnspacing": 0.9, "handlelength": 1.7, "borderaxespad": 0.0}
@@ -915,12 +902,12 @@ def _draw_legend(ax, *, static=False, compact=False, dashboard=False, applicatio
         if static else {"loc": "lower center", "bbox_to_anchor": (0.5, -0.105), "ncol": 5, "columnspacing": 1.1}
         )
     legend = ax.legend(
-        handles=handles, framealpha=0.96, facecolor="#111827", edgecolor="#475569",
-        labelcolor="#e2e8f0", fontsize=8.2 if static else 8.6 if compact else 7.05,
+        handles=handles, framealpha=0.96, facecolor=PANEL, edgecolor=BORDER,
+        labelcolor=TEXT, fontsize=8.2 if static else 8.6 if compact else 7.05,
         title="Узлы и связи" if topology_only else "Условные обозначения" if compact else "Узлы и потоки",
         title_fontsize=10.0 if compact else 8.3, **legend_options,
     )
-    legend.get_title().set_color("#f8fafc")
+    legend.get_title().set_color(TEXT)
     legend.set_zorder(20)
 
 

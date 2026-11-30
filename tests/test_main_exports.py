@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from main import _write_dynamics_json, export_attack_catalog, export_l1_monitoring, export_stationary_dynamics, parse_args
-from src.gnet9.attacks import attack_catalog, predictive_demo_minimum_steps
+from src.gnet9.attacks import attack_catalog
 from src.gnet9.constants import SUBSCRIBER_COUNT
 from src.gnet9.detection_rules import export_detection_rules
 from src.gnet9.dynamics import DynamicsConfig
@@ -35,9 +35,11 @@ def test_reports_only_writes_linked_results_in_separate_directory(tmp_path, monk
     report = json.loads((directory / "run_summary.json").read_bytes())
     if detailed:
         assert report == json.loads((directory / "network_dynamics.json").read_bytes())["result_summary"]
-        assert report["files"]["detection_rules"] == "detection_rules/manifest.json"
     else:
-        assert {p.name for p in directory.iterdir()} == {"run_summary.md", "run_summary.json", "step_log.csv"}
+        assert {p.name for p in directory.iterdir()} == {"run_summary.md", "run_summary.json", "step_log.csv",
+                                                         "detection_rules"}
+    assert report["files"]["detection_rules"] == "detection_rules/manifest.json"
+    assert json.loads((directory / report["files"]["soc_playbook"]).read_bytes())["incidents"] == []
     assert report["observation"]["snapshot_count"] == 2
     links = re.findall(r"\]\(([^)]+)\)", (directory / "run_summary.md").read_text(encoding="utf-8"))
     for name in [*report["files"].values(), *links]:
@@ -131,7 +133,7 @@ def test_compact_dynamics_export_keeps_runtime_flows_without_serializing_them(
     with (tmp_path / "step_log.csv").open(encoding="utf-8-sig", newline="") as stream:
         journal = list(csv.DictReader(stream))
     assert [row["шаг"] for row in journal] == ["0", "1"]
-    assert journal[1]["фаза"] == "начальный участок наблюдения"
+    assert journal[1]["фаза"] == "обучение на исправной паре"
     assert journal[1]["переход_принят_в_обучение"] == "да"
     assert journal[1]["SLA_gold"] == "1.0"
     assert journal[1]["фильтр_применён"] == "да"
@@ -152,7 +154,7 @@ def test_compact_dynamics_export_keeps_runtime_flows_without_serializing_them(
     assert exported["export_metadata"]["schema_version"] == 3
     summary = json.loads((tmp_path / "run_summary.json").read_text(encoding="utf-8"))
     assert summary["training"]["accepted_transitions_total"] == 1
-    assert summary["prediction"]["evaluated"] is False
+    assert summary["consequence_forecast"]["issued_count"] == 0
     assert (tmp_path / "run_summary.md").is_file()
     rules = tmp_path / "detection_rules"
     report = json.loads((rules / "manifest.json").read_text(encoding="utf-8"))
@@ -164,7 +166,8 @@ def test_attack_run_exports_local_rules_and_keeps_source_unconfirmed(tmp_path: P
     model = GNetBaselineBuilder().build()
     destination = tmp_path / "network_dynamics.json"
     runtime = export_stationary_dynamics(
-        model, destination, DynamicsConfig(step_count=8, step_seconds=5, attack_scenario="mitre-demo"),
+        model, destination, DynamicsConfig(step_count=10, step_seconds=5, attack_scenario="mitre-demo"),
+        detailed_output=False,
     )
     rules = tmp_path / "detection_rules"
     report = json.loads((rules / "manifest.json").read_text(encoding="utf-8"))
@@ -184,58 +187,73 @@ def test_attack_run_exports_local_rules_and_keeps_source_unconfirmed(tmp_path: P
         assert trigger["source_confirmed"] is False
         assert "review_confirmed_attack_sources" not in trigger["controls"]
 
-    export_stationary_dynamics(model, destination, DynamicsConfig(step_count=0))
+    export_stationary_dynamics(model, destination, DynamicsConfig(step_count=0), detailed_output=False)
     assert not (rules / "gnet9.rules").exists()
     assert not (rules / "gnet9.yml").exists()
     assert not (rules / "observations.jsonl").exists()
 
 
-def test_sigma_matches_observed_hypotheses_and_preserves_simulation_truth(tmp_path: Path) -> None:
-    snapshot = {
-        "step_index": 2, "time_seconds": 10,
-        "koopman": {"forecast_entity_records": [
-            {"observation_type": "precursor", "target_id": "C1", "kind": "dos",
-             "mitre_technique_candidates": ["T1498.001"]},
-        ], "signature_entity_records": [
-            {"observation_type": "observed_signature", "target_id": "C2", "kind": "dos",
-             "mitre_technique_candidates": ["T1498.001"], "feature_match": {"margin_ratio": 1.0}},
-            {"observation_type": "observed_signature", "target_id": "C1", "kind": "bgp_hijack",
-             "mitre_technique_candidates": []},
-        ]},
-        "attacks": {"events": [
-            {"target_id": "M1_01", "kind": "brute_force", "mitre_technique_id": "T1110.001"},
-        ]},
-    }
-    # Прогноз продолжающегося события и журнал сигнатур ссылаются на одно измерение.
-    snapshot["koopman"]["forecast_entity_records"].append(snapshot["koopman"]["signature_entity_records"][0])
-    export_detection_rules(None, [snapshot], tmp_path)
+def test_rules_and_playbook_use_only_classification_after_detection(tmp_path: Path) -> None:
+    early = {"step_index": 1, "time_seconds": 5, "incident_forecast": {"status": "pending"},
+             "attacks": {"events": [{"target_id": "C1", "kind": "brute_force",
+                                     "mitre_technique_id": "T1110.001"}]}}
+    snapshot = {"step_index": 2, "time_seconds": 10, "incident_forecast": {
+        "status": "issued", "issued_step": 2, "issued_time_seconds": 10,
+        "detected_step": 1, "detected_time_seconds": 5, "target_ids": ["C2"],
+        "horizons": [], "interpretation": {"classifications": [
+            {"target_id": "C2", "level": "L2", "kind": "dos", "technique_id": "T1498.001"},
+            {"target_id": "C2", "level": "L2", "kind": "unknown", "technique_id": None}],
+            "kill_chain": [{"target_id": "C2", "level": "L2"}]}},
+        "arbitrator": {"recommendation": {"steps_ru": ["Сверить журнал C2."]}}}
+    export_detection_rules(None, [early, snapshot], tmp_path)
+    logs = [json.loads(line) for line in (tmp_path / "observations.jsonl").read_text(encoding="utf8").splitlines()]
+    assert [x["technique_id"] for x in logs] == ["T1498.001", None]
+    assert all(x["detected_step"] == 1 and x["issued_step"] == 2 for x in logs)
+    sigma = (tmp_path / "gnet9.yml").read_text(encoding="utf8")
+    assert "technique_id: 'T1498.001'" in sigma and "T1110.001" not in sigma
+    incidents = json.loads((tmp_path / "soc_playbook.json").read_text(encoding="utf8"))["incidents"]
+    assert len(incidents) == 1
+    case = incidents[0]
+    assert case["kill_chain"] == [{"target_id": "C2", "level": "L2"}]
+    assert case["steps_ru"] == ["Сверить журнал C2."]
+    assert case["target_ids"] == ["C2"] and case["issued_time_seconds"] == 10
+    ref, = case["rules"]
+    assert ref["format"] == "Sigma" and ref["target_id"] == "C2"
+    assert ref["id"] in (tmp_path / ref["file"]).read_text(encoding="utf8")
 
-    logs = [
-        json.loads(line)
-        for line in (tmp_path / "observations.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert [row["classification_source"] for row in logs] == [
-        "precursor_heuristic", "observed_numeric_hypothesis", "observed_numeric_hypothesis",
-        "simulated_active_event",
-    ]
-    assert logs[1]["feature_match"] == {"margin_ratio": 1.0}
-    assert logs[2]["technique_id"] is None and logs[2]["attack_kind"] == "bgp_hijack"
-    assert logs[3]["technique_id"] == "T1110.001"
-    sigma = (tmp_path / "gnet9.yml").read_text(encoding="utf-8")
-    assert "technique_id: 'T1498.001'" in sigma
-    assert "attack_kind: 'bgp_hijack'" in sigma and "attack.bgp_hijack" not in sigma
-    assert "classification_source:\n            - 'precursor_heuristic'" in sigma
-    assert "'observed_numeric_hypothesis'" in sigma
-    assert "T1110.001" not in sigma and "simulated_active_event" not in sigma
+
+def test_playbook_for_issued_incident_does_not_change_with_future_observations(tmp_path):
+    from types import SimpleNamespace
+    import networkx as nx
+    graph = nx.Graph()
+    graph.add_node("A", ip_address="192.0.2.250")
+    graph.add_node("B", ip_address="192.0.2.1")
+    model = SimpleNamespace(graph=graph)
+    def snapshot(target, step):
+        return {"step_index": step, "time_seconds": step * 2, "incident_forecast": {
+            "status": "issued", "detected_step": step - 1, "issued_step": step, "target_ids": [target],
+            "horizons": [{"horizon_seconds": 2, "target_time_seconds": 2 * (step + 1),
+                          "metrics": {"OBS.legitimate_loss_ratio": .2}}],
+            "interpretation": {"classifications": [
+                {"target_id": target, "kind": "syn_flood", "technique_id": "T1499.001"}]}}}
+    first, later = snapshot("A", 2), snapshot("B", 4)
+    def export(snapshots):
+        export_detection_rules(model, snapshots, tmp_path)
+        return json.loads((tmp_path / "soc_playbook.json").read_text(encoding="utf8"))["incidents"]
+    first_case, = export([first])
+    cases = export([first, later])
+    assert first_case == cases[0] and len(cases) == 2
+    assert "observed_metrics" not in first_case["expected_consequences"][0]
+    alert, = [r for r in first_case["rules"] if r["format"] == "Suricata"]
+    assert any(f"sid:{alert['sid']};" in line and "192.0.2.250" in line
+               for line in (tmp_path / alert["file"]).read_text().splitlines())
 
 
 def test_yara_rule_matches_only_the_benign_fixture_and_clears_on_rerun(tmp_path: Path) -> None:
-    snapshot = {
-        "step_index": 2, "time_seconds": 10, "koopman": {"forecast_entity_records": []},
-        "attacks": {"events": [
-            {"target_id": "M1_01", "kind": "user_execution", "mitre_technique_id": "T1204"},
-        ]},
-    }
+    snapshot = {"step_index": 2, "time_seconds": 10, "incident_forecast": {
+        "status": "issued", "detected_step": 1, "issued_step": 2, "target_ids": ["M1_01"],
+        "horizons": [], "interpretation": {"classifications": [
+            {"target_id": "M1_01", "kind": "user_execution", "technique_id": "T1204"}]}}}
     export_detection_rules(None, [snapshot], tmp_path)
 
     report = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
@@ -282,32 +300,7 @@ def test_cli_rejects_attack_scenario_without_packet_model() -> None:
         parse_args(["--no-packet-simulation", "--attack-scenario", "predictive-demo"])
 
 
-def test_cli_rejects_predictive_window_shorter_than_its_precursor() -> None:
-    required = predictive_demo_minimum_steps(2)
-    with pytest.raises(SystemExit):
-        parse_args(
-            [
-                "--attack-scenario",
-                "predictive-demo",
-                "--dynamics-steps",
-                str(required - 1),
-            ]
-        )
-
-
-def test_cli_rejects_simultaneous_validation_and_calibration_profile() -> None:
-    with pytest.raises(SystemExit):
-        parse_args(
-            [
-                "--validate-telemetry-csv",
-                "telemetry.csv",
-                "--calibration-report",
-                "profile.json",
-            ]
-        )
-
-
-def test_cli_allows_external_warning_occupancy_budget():
-    args = parse_args(["--validate-telemetry-csv", "telemetry.csv",
-                       "--telemetry-max-warning-occupancy-ratio", "0.15"])
-    assert args.telemetry_max_warning_occupancy_ratio == 0.15
+def test_cli_accepts_signal_on_first_step_after_t0():
+    args = parse_args(["--attack-scenario", "predictive-demo", "--attack-start-step", "1",
+                       "--dynamics-steps", "4"])
+    assert args.attack_start_step == 1 and args.dynamics_steps == 4

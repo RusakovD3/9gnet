@@ -413,11 +413,11 @@ def gold_threat_proximity_view(model, attack_state: dict, *, routing: FixedTopol
     if isinstance(attack_state, dict):
         events.extend(
             {
-                "target_id": item.get("sensor_node_id") or item.get("suspected_target_id"),
+                "target_id": item["sensor_node_id"],
                 "routes": [],
             }
-            for item in attack_state.get("precursors", [])
-            if item.get("sensor_node_id") or item.get("suspected_target_id")
+            for item in attack_state.get("signature_observations", [])
+            if item.get("sensor_node_id") and item.get("signals")
         )
     affected_nodes = sorted(set(_affected_targets_from_events(events)))
     routing = routing if routing is not None else FixedTopologyRoutes(model)

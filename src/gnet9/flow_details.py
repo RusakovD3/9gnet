@@ -3,6 +3,7 @@
 from collections import Counter
 from typing import Any
 
+from .chart_style import AMBER, BLUE, GREEN, MUTED, PURPLE, RED
 from .constants import ACTION_DISPLAY_NAMES, ATTACK_KIND_DISPLAY_NAMES, SERVICE_DISPLAY_NAMES
 
 FLOW_SHORT_LABELS = {
@@ -88,7 +89,7 @@ def _flow_summary(flows: list[dict[str, Any]]) -> str:
         f"Доставлено пакетов: {delivered_packets:,}",
         f"Предложено: {megabytes:,.1f} МБ · {offered_rate_mbps:,.1f} Мбит/с",
         f"Предложено потоками с маршрутом: {routed_wire_bytes / 1_000_000:,.1f} МБ · {routed_offered_mbps:,.1f} Мбит/с",
-        "Приложения:",
+        "Приложения генератора трафика:",
     ]
     lines.extend(f"  {FLOW_SHORT_LABELS.get(name, name)}: {count}" for name, count in sorted(apps.items()))
     lines.extend(["", "Цвет линии — основная услуга.", "Толщина — предложенный объём за шаг."])
@@ -108,15 +109,16 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
     koopman = snapshot.get("koopman", {})
     step = int(snapshot.get("step_index", 0))
     now = float(snapshot.get("time_seconds", 0.0))
-    warning = bool(koopman.get("forecast_is_early_warning"))
-    if attacks.get("active"):
-        state, color = "НАБЛЮДАЕМАЯ АТАКА", "#fb7185"
-    elif attacks.get("precursor_active"):
-        state, color = "НАБЛЮДАЮТСЯ ПРИЗНАКИ УГРОЗЫ", "#fbbf24"
-    elif koopman.get("risk_state", "nominal") != "nominal":
-        state, color = "ПРОДОЛЖАЕТСЯ НАБЛЮДЕНИЕ", "#fbbf24"
+    incident = snapshot.get("incident_forecast", {})
+    status = incident.get("status")
+    if status == "pending":
+        state, color = "ОБНАРУЖЕН СИГНАЛ", AMBER
+    elif status in {"active", "issued"}:
+        state, color = "НАБЛЮДЕНИЕ ЗА ИНЦИДЕНТОМ", RED
+    elif attacks.get("active"):
+        state, color = "НАБЛЮДАЕМОЕ ВОЗДЕЙСТВИЕ", RED
     else:
-        state, color = "ИСПРАВНАЯ СЕТЬ", "#86efac"
+        state, color = "ШТАТНОЕ НАБЛЮДЕНИЕ", GREEN
     ordinary = [f for f in flows if not f.get("is_attack_traffic")]
     carried = [f for f in flows if _flow_is_visible(f)]
     normal_rate = sum(float(f.get("wire_bytes", 0)) * 8 / max(float(f.get("interval_seconds", 1)), 1e-9) / 1e6
@@ -128,31 +130,35 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
     if "flows" not in snapshot.get("traffic", {}):
         observed[1:3] = ["Обычный трафик: нет подробных потоков",
                          "Атакующий трафик: нет подробных потоков"]
-    events = attacks.get("events", [])
-    if events:
-        kinds = list(dict.fromkeys(str(e.get("kind", "")) for e in events))
+    classifications = incident.get("interpretation", {}).get("classifications", [])
+    if classifications:
+        kinds = list(dict.fromkeys(e["kind"] for e in classifications))
         names = {"dos": "DoS (перегрузка)", "ddos": "DDoS (распределённая перегрузка)",
                  "syn_flood": "SYN-флуд (неполные соединения)", "brute_force": "попытки входа",
                  "dns_flood": "перегрузка DNS-запросами", "application_flood": "тяжёлые запросы приложения",
                  "power_attack": "нарушение питания"}
-        observed.append("Воздействие: " + ", ".join(names.get(kind, kind) for kind in kinds[:2]))
+        observed.append("Гипотеза: " + ", ".join(names.get(kind, kind) for kind in kinds[:2]))
     elif step == 0:
         observed.append("t0: исправный эталон с рабочей нагрузкой")
     observed.append(f"Связей с потоком: {len(loads)} / {model.graph.number_of_edges()}")
 
-    forecast = ["ПРЕДУПРЕЖДЕНИЕ ПОДТВЕРЖДЕНО" if warning else "Подтверждённого предупреждения нет"]
-    if warning:
-        start = koopman.get("forecast_window_start_seconds")
-        end = koopman.get("forecast_window_end_seconds")
-        if start is not None and end is not None:
-            forecast.append(f"Окно: t = {start:g}…{end:g} с")
-            forecast.append(f"От текущего шага: {float(start) - now:+g}…{float(end) - now:+g} с")
-        forecast.append("Область: " + (", ".join(map(str, koopman.get("forecast_target_ids", [])[:3])) or "не локализована"))
-    else:
-        horizon = koopman.get("maximum_forecast_horizon_seconds")
-        forecast.append(f"Горизонт расчёта: до {horizon:g} с" if horizon is not None else "Горизонт: нет текущей оценки")
-    score = koopman.get("forecast_risk_score")
-    forecast.append(f"Риск: {100 * float(score):.1f}% · не вероятность" if score is not None else "Риск: нет текущей оценки")
+    forecast = ["Наблюдение за сетью"]
+    if status == "active":
+        forecast = ["Сигнал сохраняется", "Последний прогноз см. на шаге выдачи"]
+    elif status == "pending":
+        forecast = [f"Сигнал на шаге {incident['detected_step']}", "Расчёт последствий на следующем шаге"]
+    elif incident.get("status") == "issued":
+        forecast = [f"Сигнал на шаге {incident['detected_step']} · прогноз на шаге {incident['issued_step']}"]
+        if incident.get("target_ids"):
+            forecast.append("Узлы наблюдения: " + ", ".join(incident["target_ids"][:3]))
+        if incident.get("horizons"):
+            last = incident["horizons"][-1]
+            forecast.append(f"Горизонт +{last['horizon_seconds']:g} с · время {last['target_time_seconds']:g} с")
+            for key, label, digits in (("OBS.gold_sla_compliance_ratio", "SLA Gold", 1),
+                                       ("OBS.legitimate_loss_ratio", "Потери обычных пакетов", 2)):
+                value = last["metrics"].get(key)
+                if value is not None:
+                    forecast.append(f"{label}: {100 * value:.{digits}f}%")
 
     tiers = {t.get("sla_grade"): t for t in attacks.get("sla_restoration", {}).get("tiers", [])}
     quality = []
@@ -191,10 +197,10 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
         learning.append("Калман: обычный шум сглажен" if kalman["applied_to_nominal_observation"] else "Калман: признаки угрозы сохранены")
     return [
         {"title": f"СЕЙЧАС · ШАГ {step} · {now:g} с", "lines": observed, "color": color},
-        {"title": "ПРОГНОЗ КУПМАНА", "lines": forecast, "color": "#c4b5fd"},
-        {"title": "КАЧЕСТВО УСЛУГ · SLA", "lines": quality, "color": "#bae6fd"},
-        {"title": "РЕКОМЕНДАЦИИ ЧЕЛОВЕКУ", "lines": actions, "color": "#86efac"},
-        {"title": "ОБУЧЕНИЕ И ФИЛЬТР", "lines": learning, "color": "#cbd5e1"},
+        {"title": "ПРОГНОЗ КУПМАНА", "lines": forecast, "color": PURPLE},
+        {"title": "КАЧЕСТВО УСЛУГ · SLA", "lines": quality, "color": BLUE},
+        {"title": "РЕКОМЕНДАЦИИ ЧЕЛОВЕКУ", "lines": actions, "color": GREEN},
+        {"title": "ОБУЧЕНИЕ И ФИЛЬТР", "lines": learning, "color": MUTED},
     ]
 
 

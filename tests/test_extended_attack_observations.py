@@ -5,7 +5,7 @@ import pytest
 from src.gnet9.attack_signatures import match_attack_signature, signature_catalog
 from src.gnet9.attacks import active_attack_events, attack_catalog
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
-from src.gnet9.koopman import _forecast_entities
+from src.gnet9.incident_analysis import capture_incident_evidence, interpret_incident, refresh_incident_evidence
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
 
@@ -136,19 +136,16 @@ def test_exfiltration_mask_scores_accumulated_volume_only_once():
 
 
 def test_volume_history_is_scoped_to_sensor_and_observation_channel():
-    history = {}
-    sample = {"unusual_egress_bytes_per_second": 10_000, "established_channel_transfer_ratio": 1}
-    def reading(node):
-        return {"sensor_node_id": node, "signals": sample}
-    for step in range(1, 12):
-        observations = [reading("a")]
-        if step == 11:
-            observations.append(reading("b"))
-        state = {"signature_observations": observations, "precursors": [reading("a")] if step == 11 else []}
-        result = _forecast_entities(state, history, step, 10)
-        expected_targets = ["a"] if step == 11 else []
-        assert [r["target_id"] for r in result["signature_entity_records"]] == expected_targets
-        assert result["next_entity_records"] == []
+    def reading(node, rate):
+        return {"sensor_node_id": node, "signals": {"unusual_egress_bytes_per_second": rate,
+                                                   "established_channel_transfer_ratio": 1.0}}
+    # При шаге 50 с датчик a уже видел 1,1 МБ. На b передано лишь 0,1 МБ.
+    evidence = capture_incident_evidence([reading("a", 18_000), reading("b", 1000)], {}, None, step_index=1)
+    evidence = refresh_incident_evidence(evidence, [reading("a", 4000), reading("b", 1000)],
+                                         {}, None, step_index=2)
+    first, second = interpret_incident(evidence, step_seconds=50, spectral_radius=.95)["classifications"]
+    assert first["mitre_technique_candidates"] == ["T1041"]
+    assert second["technique_probabilities"] == {"unknown": 1.0}
 
 
 def test_extended_catalog_and_active_signatures():
@@ -177,9 +174,10 @@ def test_bgp_observation_and_execution_preserve_baseline_and_routes():
     bgp = snapshots[20]
     assert bgp["attacks"]["events"][0]["effective_packet_rate_pps"] == 0
     assert bgp["attacks"]["impacted_legitimate_flow_count"] == 0
-    records = snapshots[26]["koopman"]["signature_entity_records"]
-    assert any(record["observation_type"] == "observed_signature"
-               and record["mitre_technique_candidates"] == ["T1204"] for record in records)
+    assert snapshots[26]["incident_forecast"]["status"] == "pending"
+    execution = snapshots[27]["incident_forecast"]
+    assert (execution["detected_step"], execution["issued_step"]) == (26, 27)
+    assert any(record["technique_id"] == "T1204" for record in execution["interpretation"]["classifications"])
     assert snapshots[26]["attacks"]["signature_observations"][0]["signals"]["endpoint_cpu_rise_ratio"] > 0
     exfiltration = snapshots[32]["attacks"]
     assert exfiltration["attack_packet_count"] == exfiltration["impacted_legitimate_flow_count"] == 0
@@ -189,14 +187,15 @@ def test_bgp_observation_and_execution_preserve_baseline_and_routes():
                                     (41, "dos", "dhcp_flood"), (44, "ddos", "dhcp_flood")):
         snapshot = snapshots[step]
         event, = snapshot["attacks"]["events"]
-        record, = snapshot["koopman"]["signature_entity_records"]
+        next_forecast = snapshots[step + 1]["incident_forecast"]
+        assert next_forecast["detected_step"] == step
+        record, = next_forecast["interpretation"]["classifications"]
         assert (event["attack_family"], event["attack_mechanism"]) == (family, mechanism)
         assert (record["attack_family"], record["attack_mechanism"]) == (family, mechanism)
-        assert record["feature_match"]["weighted_score"] > 0.0
+        assert record["technique_id"] == ("T1499.002" if mechanism == "dhcp_flood" else "T1499.001")
         if mechanism == "dhcp_flood":
             assert snapshot["attacks"]["attack_packet_count"] == 0
             assert snapshot["attacks"]["impacted_legitimate_flow_count"] == 0
-    assert dynamics["koopman_evaluation"]["attack_onset_count"] == 18
-    assert dynamics["koopman_evaluation"]["false_positive_warning_count"] == 0
+    assert not snapshots[1]["incident_forecast"]["horizons"]
     assert not snapshots[0]["attacks"]["active"]
     assert set(model.graph.edges) == set(original.edges)

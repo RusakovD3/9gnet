@@ -28,6 +28,62 @@ def _attack_step(step, gold, silver, bronze):
             "attacks": {"active": True, "sla_restoration": {"tiers": tiers}}}
 
 
+def test_consequences_score_only_matching_future_times_and_compare_persistence(tmp_path):
+    loss = "OBS.legitimate_loss_ratio"
+    def snapshot(step, seconds, measured):
+        return {"step_index": step, "time_seconds": seconds,
+                "state_vector": {"metric_names": [loss], "vector": [measured]}}
+
+    issued = snapshot(2, 4, .1)
+    issued["incident_forecast"] = {
+        "status": "issued", "detected_step": 1, "detected_time_seconds": 2,
+        "issued_step": 2, "issued_time_seconds": 4, "target_ids": ["R1"],
+        "horizons": [
+            {"horizon_seconds": h, "target_step": i, "target_time_seconds": 4+h,
+             "metrics": {loss: .35}} for i, h in [(3, 2), (4, 4), (6, 8)]
+        ]}
+    result = export_run_summary({"snapshots": [snapshot(1, 2, .8), issued,
+        snapshot(3, 6, .4), snapshot(4, 9, .35)]}, tmp_path)
+    score = result["consequence_forecast"]
+    assert score["issued_count"] == score["scored_points"] == 1
+    assert score["missing_points"] == score["right_censored_points"] == 1
+    metric = score["by_horizon_seconds"]["2"]["metrics"][loss]
+    assert metric["count"] == 1
+    assert metric["mae"] == pytest.approx(.05)
+    assert metric["persistence_mae"] == pytest.approx(.3)
+    report = (tmp_path / "run_summary.md").read_text(encoding="utf-8")
+    assert "R1" in report and "0.05" in report and "0.3" in report
+    assert "упреждение" not in report and "предупреждений по этому прогону" not in report
+
+
+def test_replayed_forecast_cannot_score_its_own_or_an_earlier_observation():
+    loss = "OBS.legitimate_loss_ratio"
+    snapshots = [{"step_index": t, "time_seconds": t,
+                  "state_vector": {"metric_names": [loss], "vector": [.1]}} for t in (1, 2, 3)]
+    snapshots[1]["incident_forecast"] = {
+        "status": "issued", "issued_step": 2, "issued_time_seconds": 2, "horizons": [
+            {"horizon_seconds": 1, "target_step": t, "target_time_seconds": t,
+             "metrics": {loss: .1}} for t in (1, 2, 3)]}
+    metrics = build_run_summary({"snapshots": snapshots})["consequence_forecast"]
+    assert metrics["scored_points"] == 1 and metrics["missing_points"] == 2
+
+
+def test_link_load_above_capacity_is_scored_in_capacity_units(tmp_path):
+    load = "EDGE.utilization.mean"
+    snapshots = [{"step_index": i, "time_seconds": 5 * i,
+                  "state_vector": {"metric_names": [load], "vector": [value]}}
+                 for i, value in [(1, .5), (2, 1.25)]]
+    snapshots[0]["incident_forecast"] = {
+        "status": "issued", "issued_step": 1, "issued_time_seconds": 5, "horizons": [
+            {"horizon_seconds": 5, "target_step": 2, "target_time_seconds": 10, "metrics": {load: 1.1}}]}
+    report = export_run_summary({"snapshots": snapshots}, tmp_path)
+    quality = report["consequence_forecast"]["by_horizon_seconds"]["5"]["metrics"][load]
+    assert quality["mae"] == pytest.approx(.15)
+    assert quality["persistence_mae"] == .75
+    assert quality["unit"] == "доля пропускной способности"
+    assert "Средняя предложенная нагрузка линий" in (tmp_path / "run_summary.md").read_text(encoding="utf8")
+
+
 def test_gold_priority_compares_concurrent_classes_and_records_first_exception():
     steps = [_attack_step(1, 90, 100, 85), _attack_step(2, 100, 80, 80)]
     result = _resilience_evaluation(steps, step_seconds=2)
@@ -61,17 +117,15 @@ def test_brief_report_highlights_urgent_step_and_detailed_report_preserves_histo
     assert len(detailed["recommendations"]) == 3
 
 
-def test_planned_training_is_distinct_from_accepted_and_sla_uses_denominator(tmp_path):
+def test_accepted_training_and_sla_use_observed_transitions_and_flows(tmp_path):
     dynamics = {"config": {"attack_scenario": "none"},
-        "training_summary": {"clean_training_steps": 10, "nominal_transitions": 1, "first_precursor_step": 2},
-        "snapshots": [_snapshot(0, False, 10), _snapshot(1, True), _snapshot(2, False, 8)],
-        "koopman_evaluation": {"attack_onset_count": 0, "prediction_precision": 0., "prediction_recall": 0.}}
+        "training_summary": {"nominal_transitions": 1},
+        "snapshots": [_snapshot(0, False, 10), _snapshot(1, True), _snapshot(2, False, 8)]}
     original = deepcopy(dynamics)
     report = export_run_summary(dynamics, tmp_path)
-    assert report["training"]["planned_initial_clean_steps"] == 10
-    assert report["training"]["accepted_transitions_before_first_precursor"] == 1
-    assert report["prediction"]["prediction_precision"] is None
-    assert report["prediction"]["prediction_slo_status"] == "NOT_APPLICABLE_NO_OBSERVED_ONSETS"
+    assert report["training"]["accepted_transitions_before_first_detection"] == 1
+    assert report["consequence_forecast"]["issued_count"] == 0
+    assert report["consequence_forecast"]["by_horizon_seconds"] == {}
     row = report["sla"]["by_class"]["gold"]
     assert row["minimum_compliance_ratio"] == .8 and row["worst_step"] == 2
     assert row["accounted_flows_at_worst_step"] == 10
@@ -86,9 +140,9 @@ def test_empty_sla_class_and_missing_observations_are_unavailable():
     report = build_run_summary({"snapshots": [_snapshot(1, False, 0, 0)]})
     assert report["sla"]["by_class"]["gold"]["minimum_compliance_ratio"] is None
     assert report["recommendations"] == []
-    assert report["prediction"]["attack_onset_count"] is None
+    assert report["consequence_forecast"]["records"] == []
     assert report["sla"]["weighted_time_mean_ratio"] is None
-    assert build_run_summary({})["training"]["accepted_transitions_before_first_precursor"] is None
+    assert build_run_summary({})["training"]["accepted_transitions_before_first_detection"] is None
 
 
 def test_export_metadata_keeps_existing_keys_and_input_immutable():
@@ -137,11 +191,11 @@ def test_nonfinite_json_is_rejected_without_overwriting_previous_result(tmp_path
 
 def test_dialogue_distinguishes_proposed_plan_from_executed_actions():
     snapshot = _snapshot(1, False)
-    snapshot["arbitrator"] = {"recommendation": {"action": "OBSERVE"}}
-    snapshot["arbitrator"]["recommendation"] = {"steps_ru": ["Проверьте журнал"]}
+    snapshot["arbitrator"] = {"recommendation": {"action": "OBSERVE", "steps_ru": ["Проверьте журнал"]}}
     snapshot["koopman"]["kalman_filter"] = {"applied_to_nominal_observation": False}
     report = build_algorithm_dialogue({"snapshots": [snapshot]})
     turns = {turn["algorithm"]: turn for turn in report["records"][0]["turns"]}
     assert "Рекомендация человеку" in turns["Выбор защитного действия"]["message_ru"]
+    assert "Вальда" not in turns["Выбор защитного действия"]["message_ru"]
     assert turns["Рекомендации человеку и качество услуг"]["evidence"]["recommendation"]["steps_ru"] == ["Проверьте журнал"]
     assert "Сглаживание обойдено" in turns["Нормировка и фильтр Калмана"]["message_ru"]

@@ -33,8 +33,8 @@ def test_static_dashboard_shows_the_selected_observation_quality_and_complete_ac
               "Подтвердите источник по журналам до решения об ограничении доступа.")
     attack = {"step_index": 8, "time_seconds": 16, "traffic": {"flows": []},
               "attacks": {"events": [{"kind": "dos", "target_id": "C1",
-                                      "routes": [["RAN_A1", "A1", "C1"]]}],
-                         "precursors": [{"sensor_node_id": node} for node in ("A1", "A2", "A3")],
+                                      "routes": [["RAN_A1", "A1", "C1"]]},
+                                     *({"target_id": node, "kind": "dns_flood"} for node in ("C2", "C3", "C4"))],
                          "sla_restoration": {"tiers": [
                              {"sla_grade": "gold", "flow_count": 17, "sla_compliant_flow_count": 14}]}},
               "arbitrator": {"recommendation": {"response_stage": "protect", "primary_action_ru": action,
@@ -61,7 +61,7 @@ def test_static_dashboard_shows_the_selected_observation_quality_and_complete_ac
 
 
 def test_static_dashboard_distinguishes_absent_readings_from_no_alarms(tmp_path, monkeypatch):
-    _, _, text = _export([{"step_index": 0, "time_seconds": 0, "attacks": {"events": [], "precursors": []},
+    _, _, text = _export([{"step_index": 0, "time_seconds": 0, "attacks": {"events": []},
                            "arbitrator": {"recommendation": {"response_stage": "observe"}}}],
                          tmp_path, monkeypatch)
     assert "Признаков угрозы нет" in text and "Наблюдение" in text

@@ -1,25 +1,17 @@
-"""Гибридный прогноз GNet9: Koopman/DMD для нормы и анализ предвестников.
-
-Оператор нормальной динамики обучается на малой детерминированной окрестности
-идеального `t0`. Он измеряет отклонение и одношаговую невязку. Тип угрозы
-определяется отдельно только по уже наблюдаемой телеметрии NetFlow/IDS/UPS —
-идеальное состояние само по себе не содержит примеров будущих атак.
-"""
+"""Наблюдение исправной сети и условный прогноз последствий зарегистрированного инцидента."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
 import json
-import math
 from typing import Any
 
 import numpy as np
 
 from .kalman import DiagonalKalmanFilter, DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE
 from .local_observation import LocalObservationFilter, is_smoothable_metric
-from .attack_signatures import match_attack_signature, signature_history_steps
-from .attacks import MITRE_T1110_001_ATTEMPTS_PER_SECOND, MITRE_TENSOR_MAPPINGS, telemetry_correlation_id
+from .incident_forecast import IncidentMonitor, geometric_alarm, issue_consequences, measured_signatures
 from .arbitrator import build_trigger_card, evaluate_defense_game
 from .metrics import gold_threat_proximity_view
 from .routing import FixedTopologyRoutes
@@ -29,16 +21,10 @@ from .tensor_matrix import TensorKroneckerKoopman, TensorMatrixView, TensorLevel
 THREAT_METRICS = {
     "OBS.dns_query_pressure_ratio",
     "OBS.application_work_pressure_ratio",
-    "OBS.attack_active_count",
-    "OBS.attack_intensity_ratio",
-    "OBS.attack_rate_mbps",
     "OBS.legitimate_loss_ratio",
     "OBS.legitimate_delivery_ratio",
-    "OBS.impacted_gold_flow_count",
     "OBS.gold_sla_compliance_ratio",
     "OBS.maximum_target_utilization_percent",
-    "OBS.precursor_count",
-    "OBS.precursor_confidence",
     "OBS.suspicious_source_count",
     "OBS.source_entropy_ratio",
     "OBS.scan_rate_pps",
@@ -71,69 +57,11 @@ THREAT_METRICS = {
 # а не универсальная граница устойчивости для реального оператора связи.
 LYAPUNOV_REMAP_RESPONSE_SCALE_PER_SECOND = 0.025
 
-# Горизонт — верхняя граница причинного прогноза, а не обещание безусловно
-# распознать любую атаку за 20 секунд. Для штатного такта 2 с анализатор
-# строит десять последовательных rollout-состояний. Более дальняя экстраполяция
-# для короткого лабораторного ряда была бы заметно менее надёжной.
+# При такте 2 с один прогноз последствий содержит десять следующих отсчётов.
 KOOPMAN_MAXIMUM_FORECAST_SECONDS = 20
-# Окно локального тренда короче горизонта: оно достаточно для подавления
-# единичного выброса, но не смешивает несколько соседних эпизодов воздействия.
-KOOPMAN_TREND_WINDOW_SECONDS = 12
-# Порог относится к ненормированному risk-score стенда. Сам по себе он не
-# создаёт тревогу: дополнительно нужны распознанный класс, локализованный
-# сенсор и два последовательных причинных отсчёта.
-KOOPMAN_WARNING_RISK_THRESHOLD = 0.30
-NOMINAL_THREAT_SCORE_LIMIT = 0.10
 INPUT_SINGULAR_VALUE_TOLERANCE = 1e-7
 DIAGONAL_RIDGE = 1e-4
 MAXIMUM_NOMINAL_COEFFICIENT = 0.995
-CONFIRMATION_SECONDS = 4
-NORMAL_ARRIVAL_METRIC = "OBS.normal_arrival_rate_pps"
-
-
-@dataclass
-class NominalArrivalFit:
-    """Аффинный AR(1) в пакетах/с по парам исходных исправных наблюдений."""
-
-    count: int = 0
-    mean_x: float = 0.0
-    mean_y: float = 0.0
-    centered_xx: float = 0.0
-    centered_xy: float = 0.0
-    low: float = math.inf
-    high: float = -math.inf
-
-    def add_pair(self, x: float, y: float) -> None:
-        self.count += 1
-        delta = x - self.mean_x
-        self.mean_x += delta / self.count
-        self.mean_y += (y - self.mean_y) / self.count
-        self.centered_xx += delta * (x - self.mean_x)
-        self.centered_xy += delta * (y - self.mean_y)
-        self.low = min(self.low, x)
-        self.high = max(self.high, x)
-
-    def parameters(self) -> dict[str, Any]:
-        mean = (self.mean_x + self.mean_y) / 2.0
-        raw_slope = None
-        if self.count >= 2 and self.high > self.low:
-            # Переход от раздельных средних x,y к общему стационарному среднему.
-            offset = self.mean_x - mean
-            xx = self.centered_xx + self.count * offset**2
-            xy = self.centered_xy + self.count * offset * (self.mean_y - mean)
-            raw_slope = xy / xx
-        return {
-            "metric": NORMAL_ARRIVAL_METRIC,
-            "input": "raw_normal_arrivals_from_accepted_healthy_pairs",
-            "transition_count": self.count,
-            "mean_of_pair_endpoints_pps": mean if self.count else None,
-            "raw_lag_one_coefficient": raw_slope,
-            "lag_one_coefficient": (
-                float(np.clip(raw_slope, -MAXIMUM_NOMINAL_COEFFICIENT, MAXIMUM_NOMINAL_COEFFICIENT))
-                if raw_slope is not None else None
-            ),
-            "observed_input_range_pps": [self.low, self.high] if self.count else None,
-        }
 
 
 def _physical_domains(names: list[str]) -> dict[str, dict[str, float | None]]:
@@ -141,7 +69,7 @@ def _physical_domains(names: list[str]) -> dict[str, dict[str, float | None]]:
     fractions = {
         "L1.sla_margin.min", "L2.stability_margin.min", "EDGE.stability_margin.min",
         "EDGE.loss_probability.max", "L8.terrain_risk.max", "L7.remap_pressure.mean",
-        "OBS.state_hausdorff_normalized", "OBS.account_lockout_pressure", "OBS.precursor_confidence",
+        "OBS.state_hausdorff_normalized", "OBS.account_lockout_pressure",
     }
     nonnegative = {
         "L1.traffic_intensity_rho.mean", "EDGE.utilization.mean",
@@ -187,11 +115,13 @@ def _healthy_quality_observation(metric_names, vector, attack_state) -> bool:
     """
     full_ratios = {"OBS.gold_sla_compliance_ratio", "OBS.legitimate_delivery_ratio",
                    "OBS.gold_delivery_ratio", "OBS.silver_delivery_ratio", "OBS.bronze_delivery_ratio"}
-    zero_counts = {"OBS.legitimate_loss_ratio", "OBS.impacted_gold_flow_count",
+    zero_counts = {"OBS.legitimate_loss_ratio",
                    "OBS.isolated_flow_count", "OBS.rerouted_gold_flow_count",
                    "OBS.rerouted_silver_flow_count", "OBS.rerouted_bronze_flow_count",
                    "OBS.service_failover_count", "OBS.route_change_ratio"}
     for name, value in zip(metric_names, vector):
+        if name == "EDGE.utilization.mean" and value > 1.0:
+            return False
         if name in full_ratios and value < 1.0 - 1e-9:
             return False
         if name in zero_counts and abs(value) > 1e-9:
@@ -236,28 +166,18 @@ class KoopmanOnlineAnalyzer:
     lyapunov_matrix: np.ndarray
     lyapunov_solver_iterations: int
     lyapunov_solver_residual: float
-    state_history: list[np.ndarray] = field(default_factory=list)
-    sensor_streaks: dict[str, int] = field(default_factory=dict)
-    last_sensor_step: int | None = None
-    signature_history: dict[tuple[str, str], dict[int, dict | None]] = field(default_factory=dict)
-    delay_embedding_depth: int = 4
     maximum_forecast_horizon_steps: int = 5
-    required_prediction_lead_seconds: int = 10
-    warning_risk_threshold: float = KOOPMAN_WARNING_RISK_THRESHOLD
-    warning_threshold_origin: str = "model_default_not_externally_validated"
     previous_vector: np.ndarray | None = None
     previous_analysis_operator_revision: int | None = None
     analysis_revision: int = 0
     operator_revision: int = 0
     nominal_observation_count: int = 0
-    nominal_arrivals: NominalArrivalFit = field(default_factory=NominalArrivalFit)
-    previous_raw_arrival_pps: float | None = None
-    last_observed_threat_step: int | None = None
     previous_transition_was_nominal: bool = True
     tensor_koopman: TensorKroneckerKoopman | None = None
     kalman_filter: DiagonalKalmanFilter | None = None
     local_filter: LocalObservationFilter | None = None
     tensor_filters: dict[str, DiagonalKalmanFilter] = field(default_factory=dict)
+    incident_monitor: IncidentMonitor = field(default_factory=IncidentMonitor)
 
     @classmethod
     def from_t0(
@@ -267,15 +187,12 @@ class KoopmanOnlineAnalyzer:
         *,
         tensor_matrices: TensorMatrixView | None = None,
         step_seconds: int,
-        required_prediction_lead_seconds: int = 10,
-        warning_risk_threshold: float | None = None,
-        warning_threshold_origin: str = "model_default_not_externally_validated",
         runtime_state: dict[str, Any] | None = None,
         kalman_process_variance: float = DEFAULT_PROCESS_VARIANCE,
         kalman_measurement_variance: float = DEFAULT_MEASUREMENT_VARIANCE,
     ) -> "KoopmanOnlineAnalyzer":
         metric_names = list(state_vector["metric_names"])
-        reference = np.asarray(state_vector["vector"], dtype=float)
+        reference = np.array(state_vector["vector"], dtype=float, copy=True)
         if (not metric_names or len(set(metric_names)) != len(metric_names)
                 or reference.shape != (len(metric_names),) or not np.isfinite(reference).all()):
             raise ValueError("Эталону нужны уникальные имена и конечное значение каждой координаты")
@@ -321,24 +238,10 @@ class KoopmanOnlineAnalyzer:
             lyapunov_matrix=lyapunov_matrix,
             lyapunov_solver_iterations=lyapunov_iterations,
             lyapunov_solver_residual=lyapunov_residual,
-            delay_embedding_depth=max(
-                2,
-                math.ceil(KOOPMAN_TREND_WINDOW_SECONDS / max(step_seconds, 1)),
-            ),
             maximum_forecast_horizon_steps=max(
                 1,
                 forecast_horizon_steps_for_sample_period(step_seconds),
             ),
-            required_prediction_lead_seconds=max(
-                1,
-                int(required_prediction_lead_seconds),
-            ),
-            warning_risk_threshold=(
-                KOOPMAN_WARNING_RISK_THRESHOLD
-                if warning_risk_threshold is None
-                else min(1.0, max(0.0, float(warning_risk_threshold)))
-            ),
-            warning_threshold_origin=warning_threshold_origin,
             tensor_koopman=(
                 TensorKroneckerKoopman.from_reference(tensor_matrices, model=model)
                 if tensor_matrices is not None
@@ -362,6 +265,10 @@ class KoopmanOnlineAnalyzer:
         if (list(state_vector.get("metric_names", self.metric_names)) != self.metric_names
                 or raw_current.shape != self.reference_vector.shape or not np.isfinite(raw_current).all()):
             raise ValueError("Ожидается конечный вектор в порядке координат эталона")
+        last_step = self.incident_monitor.last_step
+        if last_step is not None and step_index <= last_step:
+            raise ValueError("Шаг наблюдения должен расти")
+        adjacent = last_step == step_index - 1
         self.analysis_revision += 1
         # Текущий снимок является атомарным: residual, rollout, спектр и
         # Ляпунов используют одну и ту же пару K/P. Возможное online-обновление
@@ -378,15 +285,10 @@ class KoopmanOnlineAnalyzer:
         lyapunov_fingerprint_used = _matrix_fingerprint(lyapunov_matrix_used)
         current = raw_current
         raw_normalized = self._normalize(current)
-        active_attack_score = _attack_score(self.metric_names, current)
-        precursor_score = _precursor_score(self.metric_names, current)
-        observable_precursor_now = _observable_precursor_present(attack_state, precursor_score)
-        forecast_entities = _forecast_entities(attack_state, self.signature_history, step_index, self.step_seconds)
-        observed_events = forecast_entities["current_entity_records"]
-        # Старую запись о событии без измерений пропускаем при обучении нормы.
-        # В современном формате единственный источник — наблюдаемая телеметрия.
-        legacy_unmeasured_event = ("signature_observations" not in attack_state and not observed_events
-                                   and bool(attack_state.get("events")))
+        signatures = measured_signatures(attack_state)
+        sensor_targets = sorted({row["sensor_node_id"] for row in signatures})
+        recovery_observed = any(row.get("power_runtime_phase") in {"rebooting", "health_check", "battery_recharge"}
+                                for row in attack_state.get("target_observations", ()))
         route_hausdorff = attack_state.get("route_observation", {
             "metric": "maximum_per_flow_gold_route_hausdorff_latency",
             "distance_ms": 0.0,
@@ -394,12 +296,6 @@ class KoopmanOnlineAnalyzer:
             "changed_gold_flow_count": 0,
             "gold_flow_count": 0,
         })
-        attack_state = {
-            "events": observed_events,
-            "precursors": attack_state.get("precursors", []),
-            "sla_restoration": attack_state.get("sla_restoration", {}),
-        }
-        observable_attack_now = bool(observed_events)
         healthy_quality = _healthy_quality_observation(self.metric_names, current, attack_state)
         if self.kalman_filter is None:
             self.kalman_filter = DiagonalKalmanFilter(len(self.metric_names))
@@ -407,15 +303,11 @@ class KoopmanOnlineAnalyzer:
                                   for name in self.metric_names])
         # Наблюдаемая угроза не меняет сохранённую оценку исправной сети.
         # Её текущий ущерб проходит в прогноз без задержки от сглаживания.
-        filter_applied = (healthy_quality and not legacy_unmeasured_event
-                          and not observable_attack_now and not observable_precursor_now
-                          and max(active_attack_score, precursor_score) < NOMINAL_THREAT_SCORE_LIMIT)
+        filter_applied = healthy_quality and not sensor_targets and not recovery_observed
         local_observation = (
             self.local_filter.analyze(
                 runtime_state, nominal=filter_applied, step_index=step_index,
-                event_active=observable_attack_now, precursor_active=observable_precursor_now,
-                observed_events=tuple((str(event.get("target_id", "")), str(event.get("kind", "")),
-                                       bool(event.get("is_recovery_effect"))) for event in observed_events),
+                event_active=bool(sensor_targets), diagnostic_masks=False,
             )
             if self.local_filter is not None and runtime_state is not None else None
         )
@@ -436,7 +328,7 @@ class KoopmanOnlineAnalyzer:
         current = np.where(filter_mask & filter_applied, self._denormalize(z_current), current)
         residual = 0.0
         transition_residual_vector = np.zeros_like(z_current)
-        if self.previous_vector is not None:
+        if adjacent:
             z_previous = self._normalize(self.previous_vector)
             predicted_current = operator_used @ z_previous
             transition_residual_vector = z_current - predicted_current
@@ -444,104 +336,32 @@ class KoopmanOnlineAnalyzer:
 
         deviation = _rms(z_current)
         operator_drift = _operator_drift(operator_used, self.ideal_operator)
-        if observable_precursor_now or observable_attack_now:
-            self.last_observed_threat_step = step_index
+        anonymous_targets = geometric_alarm(
+            local_observation, degraded=not healthy_quality and not sensor_targets and not recovery_observed,
+        )
+        incident, due = self.incident_monitor.observe(
+            step=step_index, time=time_seconds, signatures=signatures, geometric_targets=anonymous_targets,
+            local=local_observation, runtime_state=runtime_state, model=model,
+        )
+        if due:
+            issue_consequences(
+                incident, due, names=self.metric_names, reference=self.reference_vector,
+                scales=self.scale_vector, current=z_current, previous=z_previous, operator=operator_used,
+                energy_matrix=lyapunov_matrix_used, revision=operator_revision_used,
+                step_seconds=self.step_seconds, horizon_steps=self.maximum_forecast_horizon_steps,
+            )
+            if local_observation is not None:
+                self.local_filter.reset_after_forecast(local_observation)
+        horizon_forecasts = incident["horizons"]
+        forecast_risk = incident.get("consequence_pressure", 0.)
+        classifications = incident.get("interpretation", {}).get("classifications", [])
+        observed_kind = "+".join(sorted({row["kind"] for row in classifications})) or "none"
         threat_proximity = gold_threat_proximity_view(
-            model,
-            _sanitized_geometry_observation(attack_state),
+            model, {"events": [{"target_id": target, "routes": []} for target in incident["target_ids"]]},
             routing=routing,
         )
-
-        # В прогноз попадают лишь текущий вектор и его прошлая телеметрия. Ни шаг
-        # начала атаки, ни её скрытый идентификатор здесь не используются.
-        delay_history = [*self.state_history, z_current.copy()][-self.delay_embedding_depth :]
-        observed_trend = _delay_trend(delay_history, self.metric_names)
-        observed_sensors = {
-            str(item["sensor_node_id"]) for item in attack_state.get("precursors", [])
-            if item.get("sensor_node_id") and isinstance(item.get("signals"), dict) and item["signals"]
-        }
-        previous_streaks = self.sensor_streaks if self.last_sensor_step == step_index - 1 else {}
-        self.sensor_streaks = {sensor: previous_streaks.get(sensor, 0) + 1 for sensor in observed_sensors}
-        self.last_sensor_step = step_index
-        required_confirmation_samples = max(1, math.ceil(CONFIRMATION_SECONDS / max(1, self.step_seconds)))
-        confirmed_records = [record for record in forecast_entities["next_entity_records"]
-                             if self.sensor_streaks[record["target_id"]] >= required_confirmation_samples]
-        confirmed_sensors = {record["target_id"] for record in confirmed_records}
-        predicted_next_attack = _predicted_precursor_kind(attack_state, confirmed_records)
-        numeric_origins = self._numeric_origins(z_current, nominal=filter_applied)
-        arrival_fit = self.nominal_arrivals.parameters()
-        arrival_index = None
-        if NORMAL_ARRIVAL_METRIC in self.metric_names:
-            arrival_index = self.metric_names.index(NORMAL_ARRIVAL_METRIC)
-            if self.nominal_arrivals.count == 0:
-                origin = "persistence_no_healthy_arrival_pair"
-            elif arrival_fit["lag_one_coefficient"] is None:
-                origin = "nominal_arrival_mean_insufficient_variation"
-            elif self.nominal_arrivals.low <= raw_current[arrival_index] <= self.nominal_arrivals.high:
-                origin = "observed_affine_arrival_dmd"
-            else:
-                origin = "nominal_arrival_mean_outside_observed_range"
-            numeric_origins[arrival_index] = origin
-        support_ranges = [
-            [float(low), float(high)] if low <= high else None
-            for low, high in zip(self.observed_input_low, self.observed_input_high)
-        ]
-        horizon_forecasts = _multi_horizon_forecasts(
-            metric_names=self.metric_names,
-            reference_vector=self.reference_vector,
-            scale_vector=self.scale_vector,
-            operator=operator_used,
-            z_current=z_current,
-            raw_current=raw_current,
-            numeric_origins=numeric_origins,
-            arrival_index=arrival_index,
-            arrival_fit=arrival_fit,
-            physical_domains=self.reference_context["physical_domains"],
-            observed_trend=observed_trend,
-            attack_state=attack_state,
-            target_ids=sorted(confirmed_sensors) or forecast_entities["current_target_ids"],
-            precursor_confirmed=bool(confirmed_records),
-            precursor_kind=predicted_next_attack,
-            precursor_score=precursor_score,
-            active_attack_score=active_attack_score,
-            residual=residual,
-            operator_drift=operator_drift,
-            threat_proximity_risk=float(threat_proximity["proximity_risk"]),
-            step_index=step_index,
-            time_seconds=time_seconds,
-            step_seconds=self.step_seconds,
-            maximum_horizon_steps=self.maximum_forecast_horizon_steps,
-            warning_risk_threshold=self.warning_risk_threshold,
-        )
-        first_forecast = horizon_forecasts[0]
-        predicted_next = first_forecast["predicted_vector"]
-        predicted_reference_distance = float(first_forecast["predicted_reference_distance"])
-        predicted_attack_score = float(first_forecast["predicted_attack_score"])
-        forecast_risk = max(float(item["risk_score"]) for item in horizon_forecasts)
-        slo_horizon_steps = min(
-            self.maximum_forecast_horizon_steps,
-            max(
-                1,
-                math.ceil(
-                    self.required_prediction_lead_seconds / max(self.step_seconds, 1)
-                ),
-            ),
-        )
-        slo_forecast = horizon_forecasts[slo_horizon_steps - 1]
-        component_ablation = {
-            "koopman_dmd_only_max_risk": max(
-                float(item["koopman_dmd_only_risk_score"])
-                for item in horizon_forecasts
-            ),
-            "koopman_plus_delay_trend_max_risk": max(
-                float(item["koopman_plus_delay_trend_risk_score"])
-                for item in horizon_forecasts
-            ),
-            "hybrid_with_precursor_classifier_max_risk": forecast_risk,
-            "semantics": (
-                "diagnostic_ablation_on_same_observation_not_independent_validation"
-            ),
-        }
+        support_ranges = [[float(lo), float(hi)] if lo <= hi else None
+                          for lo, hi in zip(self.observed_input_low, self.observed_input_high)]
 
         # Для dV/dt оба соседних состояния всегда оцениваются одной формой
         # P_used. Если предыдущий шаг использовал иную ревизию, энергия его
@@ -549,11 +369,11 @@ class KoopmanOnlineAnalyzer:
         comparable_previous_lyapunov = 0.0
         lyapunov_transition = None
         lyapunov_basis_rebased = bool(
-            self.previous_vector is not None
+            adjacent
             and self.previous_analysis_operator_revision is not None
             and self.previous_analysis_operator_revision != operator_revision_used
         )
-        if self.previous_vector is not None:
+        if adjacent:
             previous_raw_energy, comparable_previous_lyapunov = _lyapunov_state_energy(
                 z_previous,
                 lyapunov_matrix_used,
@@ -569,7 +389,7 @@ class KoopmanOnlineAnalyzer:
             z_current,
             lyapunov_matrix_used,
         )
-        lyapunov_delta = lyapunov_value - comparable_previous_lyapunov
+        lyapunov_delta = lyapunov_value - comparable_previous_lyapunov if adjacent else 0.
         lyapunov_derivative = lyapunov_delta / max(float(self.step_seconds), 1e-9)
         lyapunov_remap_pressure = min(
             1.0,
@@ -579,81 +399,21 @@ class KoopmanOnlineAnalyzer:
             comparable_previous_lyapunov,
             lyapunov_value,
             self.step_seconds,
-        )
-        predicted_attack = _predicted_attack_kind(attack_state, forecast_risk, predicted_next_attack)
-        current_attack = _current_attack_kind(attack_state)
-        cooldown_age_steps = (
-            None
-            if self.last_observed_threat_step is None
-            else max(0, step_index - self.last_observed_threat_step)
-        )
-        post_incident_cooldown = bool(
-            not observable_attack_now
-            and not observable_precursor_now
-            and cooldown_age_steps is not None
-            and 0 < cooldown_age_steps <= self.delay_embedding_depth
-            and forecast_risk >= 0.25
-        )
-        if post_incident_cooldown:
-            predicted_attack = "post_incident_residual"
-        risk_state = (
-            "active_attack"
-            if observable_attack_now
-            else "causal_precursor_forecast"
-            if observable_precursor_now
-            else "post_incident_cooldown"
-            if post_incident_cooldown
-            else "unattributed_anomaly"
-            if forecast_risk >= 0.25
-            else "nominal"
-        )
-        displayed_alert_level = (
-            "RECOVERY_WATCH"
-            if post_incident_cooldown
-            else _alert_level(forecast_risk)
-        )
-        warning_forecasts = [item for item in horizon_forecasts if bool(item["is_warning"])]
-        early_warning = bool(warning_forecasts)
-        first_warning = warning_forecasts[0] if early_warning else horizon_forecasts[0]
-        last_warning = warning_forecasts[-1] if early_warning else horizon_forecasts[-1]
-        forecast_target_step = int(first_warning["target_step"])
-        forecast_target_time_seconds = int(first_warning["target_time_seconds"])
-        forecast_window_start_step = forecast_target_step
-        forecast_window_end_step = int(last_warning["target_step"])
-        forecast_window_start_seconds = forecast_target_time_seconds
-        forecast_window_end_seconds = int(last_warning["target_time_seconds"])
-        earliest_warning_lead_seconds = (
-            forecast_window_start_seconds - time_seconds if early_warning else 0
-        )
-        maximum_warning_lead_seconds = (
-            forecast_window_end_seconds - time_seconds if early_warning else 0
-        )
-
+        ) if adjacent else 0.
         spectral_radius = float(max(abs(np.linalg.eigvals(operator_used)))) if operator_used.size else 0.0
-        actual_forecast_horizon_seconds = (
-            self.maximum_forecast_horizon_steps * self.step_seconds
-        )
-        coarse_forecast_step = self.step_seconds > KOOPMAN_MAXIMUM_FORECAST_SECONDS
-        protective_pressure = max(0.0, (forecast_risk - 0.20) / 0.80)
         recommendation = _recommendation(
-            forecast_risk,
-            predicted_attack,
-            attack_state=attack_state,
-            warning_confirmed=early_warning or bool(attack_state.get("events", [])),
+            forecast_risk, observed_kind, attack_state=attack_state, incident_confirmed=bool(due),
             lyapunov_remap_pressure=lyapunov_remap_pressure,
         )
 
         # Обучение номинальной динамике коммитится после завершения всех
         # вычислений снимка. Новые K/P не меняют ни одно значение текущего шага.
         update_applied_for_next_step = False
-        nominal_now = filter_applied and forecast_risk < 0.25
-        transition_accepted = (self.previous_vector is not None
-                               and self.previous_transition_was_nominal and nominal_now)
+        nominal_now = filter_applied and incident["status"] == "monitoring"
+        transition_accepted = adjacent and self.previous_transition_was_nominal and nominal_now
         if transition_accepted:
             z_previous_for_update = self._normalize(self.previous_vector)
             self.nominal_observation_count += 1
-            if arrival_index is not None and self.previous_raw_arrival_pps is not None:
-                self.nominal_arrivals.add_pair(self.previous_raw_arrival_pps, float(raw_current[arrival_index]))
             update_applied_for_next_step = self._update_observed_operator(
                 z_previous_for_update,
                 z_current,
@@ -670,19 +430,11 @@ class KoopmanOnlineAnalyzer:
         # Состояние становится предыдущим только после завершения анализа и
         # потенциального коммита модели для следующего шага.
         self.previous_vector = current.copy()
-        if arrival_index is not None:
-            self.previous_raw_arrival_pps = float(raw_current[arrival_index])
         self.previous_transition_was_nominal = nominal_now
         self.previous_analysis_operator_revision = operator_revision_used
-        self.state_history.append(z_current.copy())
-        history_limit = max(
-            self.delay_embedding_depth + 1,
-            self.maximum_forecast_horizon_steps + 1,
-        )
-        if len(self.state_history) > history_limit:
-            del self.state_history[:-history_limit]
         return {
-            "model": "causal_koopman_dmd_plus_lag_trend_and_precursor_classifier",
+            "model": "post_incident_conditional_koopman",
+            "incident_forecast": incident,
             "kalman_filter": {
                 "model": "diagonal_random_walk_on_normalized_observations",
                 "process_variance": self.kalman_filter.process_variance,
@@ -709,7 +461,8 @@ class KoopmanOnlineAnalyzer:
             },
             "training_reference": self.reference_context,
             "training_residual": round(self.training_residual, 8),
-            "numeric_forecast_origin": dict(zip(self.metric_names, numeric_origins)),
+            "numeric_forecast_origin": {name: "incident_conditioned_koopman"
+                                        for name in incident.get("spectrum", {}).get("metric_names", ())},
             "nominal_training": {
                 "observation_eligible": nominal_now,
                 "transition_accepted": transition_accepted,
@@ -719,7 +472,6 @@ class KoopmanOnlineAnalyzer:
                 "diagonal_coefficients_used": np.diag(operator_used).tolist(),
                 "observed_normalized_input_ranges_used": support_ranges,
                 "ridge_penalty": DIAGONAL_RIDGE,
-                "ordinary_arrival_fit_used": arrival_fit,
                 "maximum_coefficient": MAXIMUM_NOMINAL_COEFFICIENT,
             },
             "t0_signature": self.reference_context["t0_signature"],
@@ -737,61 +489,15 @@ class KoopmanOnlineAnalyzer:
                 "operator_revision_after_update_is_effective_from_next_step"
             ),
             "time_seconds": time_seconds,
-            "delay_embedding_depth": self.delay_embedding_depth,
-            "history_trend_depth": self.delay_embedding_depth,
-            "history_trend_window_seconds": self.delay_embedding_depth * self.step_seconds,
-            "delay_history_sample_count": len(delay_history),
-            "delay_state_dimension": len(self.metric_names),
-            "lagged_feature_count": len(self.metric_names) * self.delay_embedding_depth,
-            "uses_augmented_hankel_operator": False,
-            "warning_confirmation_samples": required_confirmation_samples,
-            "warning_confirmation_seconds": CONFIRMATION_SECONDS,
-            "confirmed_sensor_nodes": sorted(confirmed_sensors),
-            "maximum_forecast_horizon_steps": self.maximum_forecast_horizon_steps,
-            "maximum_forecast_horizon_seconds": actual_forecast_horizon_seconds,
-            "prediction_slo_seconds": self.required_prediction_lead_seconds,
-            "prediction_slo_forecast_steps": slo_horizon_steps,
-            "prediction_slo_forecast_seconds": slo_horizon_steps * self.step_seconds,
-            "prediction_slo_forecast_risk_score": float(slo_forecast["risk_score"]),
-            "prediction_slo_forecast_target_step": int(slo_forecast["target_step"]),
-            "prediction_slo_forecast_target_time_seconds": int(
-                slo_forecast["target_time_seconds"]
-            ),
-            "prediction_slo_semantics_ru": (
-                "Целевой минимум времени на защитное решение; аналитический "
-                "rollout может быть длиннее и не ухудшается до этого порога."
-            ),
+            "forecast_horizon_semantics": "consequences_after_observed_incident",
+            "maximum_forecast_horizon_steps": len(horizon_forecasts),
+            "maximum_forecast_horizon_seconds": self.step_seconds * len(horizon_forecasts),
             "configured_forecast_horizon_seconds": KOOPMAN_MAXIMUM_FORECAST_SECONDS,
-            "forecast_horizon_semantics": "maximum_causal_rollout_not_guaranteed_attack_lead_time",
-            "forecast_horizon_discretization": (
-                "single_coarse_step_exceeds_configured_maximum"
-                if coarse_forecast_step
-                else "whole_steps_floored_not_to_exceed_configured_maximum"
-            ),
-            "forecast_horizon_exceeds_configured_maximum": coarse_forecast_step,
-            "warning_risk_threshold": self.warning_risk_threshold,
-            "warning_threshold_origin": self.warning_threshold_origin,
             "observation_cutoff_seconds": time_seconds,
             "future_schedule_used_by_predictor": False,
             "horizon_forecasts": horizon_forecasts,
-            "forecast_component_ablation": component_ablation,
             "tensor_matrix_koopman": tensor_matrix_koopman,
-            # Одношаговые поля сохранены как совместимый с прежним JSON интерфейс.
-            "forecast_horizon_seconds": self.step_seconds,
-            "forecast_horizon_steps": 1,
-            "forecast_lead_time_seconds": earliest_warning_lead_seconds,
-            "lead_time_seconds": earliest_warning_lead_seconds,
-            "earliest_warning_lead_seconds": earliest_warning_lead_seconds,
-            "maximum_warning_lead_seconds": maximum_warning_lead_seconds,
-            "forecast_is_early_warning": early_warning,
-            "forecast_target_step": forecast_target_step,
-            "forecast_target_time_seconds": forecast_target_time_seconds,
-            "forecast_window_start_step": forecast_window_start_step,
-            "forecast_window_end_step": forecast_window_end_step,
-            "forecast_window_start_seconds": forecast_window_start_seconds,
-            "forecast_window_end_seconds": forecast_window_end_seconds,
             "reference_distance": round(deviation, 6),
-            "predicted_reference_distance": round(predicted_reference_distance, 6),
             "one_step_residual": round(residual, 6),
             "operator_drift_norm": round(operator_drift, 6),
             "operator_spectral_radius": round(spectral_radius, 6),
@@ -812,46 +518,17 @@ class KoopmanOnlineAnalyzer:
             "online_operator_update_count": operator_revision_used,
             "online_operator_update_count_after_update": operator_revision_after_update,
             "baseline_frozen_due_to_threat": not nominal_now,
-            "active_attack_score": round(active_attack_score, 6),
-            "precursor_score": round(precursor_score, 6),
-            "predicted_attack_score": round(predicted_attack_score, 6),
-            "forecast_attack_probability": forecast_risk,
             "forecast_risk_score": forecast_risk,
+            "risk_score_semantics": "largest_conditional_consequence_in_physical_range",
             "probability_is_calibrated": False,
-            "risk_score_semantics": "uncalibrated_detection_risk_rank",
-            "forecast_attack_kind": predicted_attack,
-            "forecast_next_attack_kind": predicted_next_attack,
-            "current_attack_kind": current_attack,
-            "forecast_attack_ids": [],
-            "current_attack_ids": [],
-            "forecast_correlation_ids": forecast_entities["correlation_ids"],
-            "forecast_entity_records": (
-                confirmed_records
-                if early_warning else forecast_entities["current_entity_records"]
-            ),
-            "signature_entity_records": forecast_entities["signature_entity_records"],
-            "current_attack_entity_records": forecast_entities["current_entity_records"],
-            "forecast_target_ids": (
-                sorted(confirmed_sensors) if early_warning else forecast_entities["target_ids"]
-            ),
-            "current_attack_target_ids": forecast_entities["current_target_ids"],
-            "forecast_window": f"{forecast_window_start_seconds}-{forecast_window_end_seconds}s",
-            "protective_pressure": round(min(1.0, protective_pressure), 6),
-            "alert_level": displayed_alert_level,
-            "raw_alert_level_from_risk": _alert_level(forecast_risk),
-            "risk_state": risk_state,
-            "post_incident_cooldown_active": post_incident_cooldown,
-            "post_incident_cooldown_age_seconds": (
-                None
-                if cooldown_age_steps is None
-                else cooldown_age_steps * self.step_seconds
-            ),
-            "post_incident_cooldown_window_seconds": (
-                self.delay_embedding_depth * self.step_seconds
-            ),
-            "risk_state_semantics": (
-                "recovery_watch_preserves_causal_lag_residual_without_claiming_a_new_attack"
-            ),
+            "current_attack_kind": observed_kind,
+            "signature_entity_records": classifications,
+            "current_attack_entity_records": classifications,
+            "current_attack_target_ids": incident["target_ids"],
+            "protective_pressure": forecast_risk,
+            "alert_level": _alert_level(forecast_risk),
+            "risk_state": {"issued": "active_attack", "pending": "detected_pending_forecast",
+                           "active": "observed_incident", "monitoring": "nominal"}[incident["status"]],
             "lyapunov_value": round(lyapunov_value, 6),
             "lyapunov_raw_value": round(lyapunov_raw, 6),
             "lyapunov_delta": round(lyapunov_delta, 6),
@@ -902,8 +579,8 @@ class KoopmanOnlineAnalyzer:
             "threat_proximity": threat_proximity,
             "route_hausdorff": route_hausdorff,
             "predicted_next_vector": {
-                "metric_names": self.metric_names,
-                "vector": predicted_next,
+                "metric_names": list(horizon_forecasts[0]["metrics"]) if horizon_forecasts else [],
+                "vector": list(horizon_forecasts[0]["metrics"].values()) if horizon_forecasts else [],
             },
             "top_residual_metrics": _top_residuals(self.metric_names, transition_residual_vector),
             "arbitrator_recommendation": recommendation,
@@ -943,23 +620,6 @@ class KoopmanOnlineAnalyzer:
     def _denormalize(self, normalized: np.ndarray) -> np.ndarray:
         return self.reference_vector + normalized * self.scale_vector
 
-    def _numeric_origins(self, normalized: np.ndarray, *, nominal: bool) -> list[str]:
-        """Определить источник численного прогноза до наблюдения его цели."""
-        origins = []
-        for i, name in enumerate(self.metric_names):
-            if name in THREAT_METRICS:
-                origin = "persistence_untrained_threat_coordinate"
-            elif not nominal:
-                origin = "persistence_non_nominal_observation"
-            elif self.online_gram[i, i] <= INPUT_SINGULAR_VALUE_TOLERANCE ** 2:
-                origin = "persistence_unexcited_coordinate"
-            elif not self.observed_input_low[i] <= normalized[i] <= self.observed_input_high[i]:
-                origin = "persistence_outside_observed_range"
-            else:
-                origin = "observed_diagonal_dmd"
-            origins.append(origin)
-        return origins
-
     def _update_observed_operator(self, previous: np.ndarray, current: np.ndarray) -> bool:
         # Рабочий оператор учится и на небольших изменениях исправного трафика.
         # reference_vector и ideal_operator остаются неизменным эталоном t0.
@@ -992,11 +652,11 @@ def apply_koopman_to_arbitrator(
 ) -> None:
     """Сохранить прогноз и рекомендации; не создавать управляющих планов."""
     snapshot["koopman"] = koopman
+    incident = snapshot["incident_forecast"] = koopman["incident_forecast"]
     arbitrator = snapshot.get("arbitrator", {})
     analysis = arbitrator.setdefault("analysis", {})
     analysis["koopman_residual"] = float(koopman["one_step_residual"])
-    analysis["koopman_forecast_risk"] = float(koopman["forecast_attack_probability"])
-    analysis["koopman_predicted_reference_distance"] = float(koopman["predicted_reference_distance"])
+    analysis["koopman_forecast_risk"] = float(koopman["forecast_risk_score"])
     analysis["koopman_operator_drift"] = float(koopman["operator_drift_norm"])
     analysis["koopman_spectral_radius"] = float(koopman["operator_spectral_radius"])
     analysis["koopman_operator_revision_used"] = int(koopman["operator_revision_used"])
@@ -1006,13 +666,10 @@ def apply_koopman_to_arbitrator(
     analysis["koopman_update_applied_for_next_step"] = bool(
         koopman["update_applied_for_next_step"]
     )
-    analysis["prediction_horizon_seconds"] = int(
-        koopman.get("maximum_forecast_horizon_seconds", koopman["forecast_horizon_seconds"])
-    )
-    analysis["prediction_horizon_steps"] = int(koopman.get("maximum_forecast_horizon_steps", 1))
-    analysis["prediction_window_end_seconds"] = int(
-        koopman.get("forecast_window_end_seconds", koopman["forecast_target_time_seconds"])
-    )
+    analysis["prediction_horizon_seconds"] = koopman["maximum_forecast_horizon_seconds"]
+    analysis["prediction_horizon_steps"] = len(incident["horizons"])
+    horizons = incident["horizons"]
+    analysis["prediction_window_end_seconds"] = horizons[-1]["target_time_seconds"] if horizons else None
     threat_proximity = koopman["threat_proximity"]
     analysis["gold_threat_minimum_distance_ms"] = float(
         threat_proximity.get("minimum_threat_to_gold_latency_ms", 0.0)
@@ -1046,8 +703,6 @@ def apply_koopman_to_arbitrator(
     analysis["finite_time_lyapunov_exponent"] = analysis[
         "finite_time_energy_growth_rate_per_second"
     ]
-    analysis["koopman_early_warning"] = bool(koopman["forecast_is_early_warning"])
-    analysis["koopman_precursor_score"] = float(koopman["precursor_score"])
     tensor_matrix_koopman = koopman.get("tensor_matrix_koopman", {})
     matrix_residual = float(tensor_matrix_koopman.get("one_step_residual", 0.0))
     matrix_maximum_residual = float(tensor_matrix_koopman.get("maximum_residual", 0.0))
@@ -1063,12 +718,12 @@ def apply_koopman_to_arbitrator(
     new_pressure = round(new_pressure, 6)
     analysis["remap_pressure"] = new_pressure
     attacks = snapshot.get("attacks", {})
-    confirmed = koopman["risk_state"] == "active_attack" or koopman["forecast_is_early_warning"]
+    confirmed = incident["status"] == "issued"
     card = build_trigger_card(
         hausdorff=float(analysis.get("state_hausdorff", {}).get("normalized_distance", 0.0)),
         risk=float(koopman["forecast_risk_score"]), lyapunov_pressure=stability_pressure,
         decision_pressure=new_pressure, confirmed=confirmed,
-        attack_kind=str(koopman.get("forecast_attack_kind", "none")),
+        attack_kind=koopman["current_attack_kind"],
         # Точка входа в модель, особенно у отражённого трафика, не подтверждает источник.
         source_confirmed=False,
     )
@@ -1085,21 +740,25 @@ def apply_koopman_to_arbitrator(
         action=card["action"], response_stage=card["response_stage"],
         attack_kind=card["attack_kind"],
         reason_ru=card["reason_ru"],
-        target_ids=list(koopman.get("forecast_target_ids", [])),
-        forecast_window_start_seconds=koopman.get("forecast_window_start_seconds"),
-        forecast_window_end_seconds=koopman.get("forecast_window_end_seconds"),
-        early_warning=bool(koopman.get("forecast_is_early_warning")),
+        target_ids=incident["target_ids"],
+        forecast_window_start_seconds=horizons[0]["target_time_seconds"] if horizons else None,
+        forecast_window_end_seconds=analysis["prediction_window_end_seconds"],
         risk_score=float(koopman["forecast_risk_score"]),
         probability_is_calibrated=False,
     )
     arbitrator["recommendation"] = recommendation
-    if model is not None:
+    if model is not None and confirmed:
         arbitrator["game_theory"] = evaluate_defense_game(
-            model, target_ids=list(koopman.get("forecast_target_ids", [])) or list(koopman.get("current_attack_target_ids", [])),
+            model, target_ids=incident["target_ids"],
             threat_pressure=max(float(koopman["forecast_risk_score"]), new_pressure),
             matrix_koopman_pressure=matrix_pressure,
             sla_tiers=attacks.get("sla_restoration", {}).get("tiers"),
+            horizon_seconds=analysis["prediction_horizon_seconds"],
         )
+        game = incident["game_theory"] = arbitrator["game_theory"]
+        recommendation["action"] = game["recommended_action"]
+        recommendation["selection_mode"] = game["selection_mode"]
+        recommendation["source_confirmation_required"] = True
 
 
 def _operator_from_covariances(
@@ -1110,16 +769,6 @@ def _operator_from_covariances(
     """Оценить DMD-оператор по накопленным ковариациям H @ pinv(G)."""
     stabilized_gram = gram + regularization * np.eye(gram.shape[0])
     return cross @ np.linalg.pinv(stabilized_gram)
-
-
-def _limit_spectral_radius(operator: np.ndarray, maximum: float = 0.995) -> np.ndarray:
-    """Сохранить устойчивость номинального одношагового прогноза."""
-    if not operator.size:
-        return operator
-    radius = float(max(abs(np.linalg.eigvals(operator))))
-    if not np.isfinite(radius) or radius <= maximum:
-        return operator
-    return operator * (maximum / radius)
 
 
 def _discrete_lyapunov_matrix(
@@ -1180,206 +829,6 @@ def _finite_time_energy_growth_rate(previous: float, current: float, step_second
     return float(np.log((max(current, 0.0) + epsilon) / (max(previous, 0.0) + epsilon)) / (2.0 * interval))
 
 
-def _delay_trend(history: list[np.ndarray], metric_names: list[str]) -> np.ndarray:
-    """Оценить робастный локальный тренд только наблюдаемых threat-метрик."""
-    if not history:
-        return np.zeros(len(metric_names), dtype=float)
-    if len(history) < 2:
-        return np.zeros_like(history[-1], dtype=float)
-    samples = np.vstack(history)
-    differences = np.diff(samples, axis=0)
-    weights = np.arange(1, differences.shape[0] + 1, dtype=float)
-    weighted_trend = np.average(differences, axis=0, weights=weights)
-    median_trend = np.median(differences, axis=0)
-    # Медиана гасит одиночный всплеск датчика, а взвешенная составляющая
-    # сохраняет чувствительность к свежему ускорению атаки.
-    trend = 0.65 * weighted_trend + 0.35 * median_trend
-    allowed = np.asarray([name in THREAT_METRICS for name in metric_names], dtype=bool)
-    trend[~allowed] = 0.0
-    # Ограничение не даёт единичному выбросу разогнать экстраполяцию.
-    return np.clip(trend, -0.75, 0.75)
-
-
-def _multi_horizon_forecasts(
-    *,
-    metric_names: list[str],
-    reference_vector: np.ndarray,
-    scale_vector: np.ndarray,
-    operator: np.ndarray,
-    z_current: np.ndarray,
-    raw_current: np.ndarray,
-    numeric_origins: list[str],
-    arrival_index: int | None,
-    arrival_fit: dict[str, Any],
-    physical_domains: dict[str, dict[str, float | None]],
-    observed_trend: np.ndarray,
-    attack_state: dict[str, Any],
-    target_ids: list[str],
-    precursor_confirmed: bool,
-    precursor_kind: str,
-    precursor_score: float,
-    active_attack_score: float,
-    residual: float,
-    operator_drift: float,
-    threat_proximity_risk: float,
-    step_index: int,
-    time_seconds: int,
-    step_seconds: int,
-    maximum_horizon_steps: int,
-    warning_risk_threshold: float,
-) -> list[dict[str, Any]]:
-    """Численная телеметрия и отдельный риск по наблюдаемым признакам."""
-    forecasts: list[dict[str, Any]] = []
-    z_dmd_only = z_current.copy()
-    z_trend = z_current.copy()
-    learned = np.asarray([origin == "observed_diagonal_dmd" for origin in numeric_origins])
-    lower = np.array([physical_domains[name]["lower"] if physical_domains[name]["lower"] is not None
-                      else -np.inf for name in metric_names])
-    upper = np.array([physical_domains[name]["upper"] if physical_domains[name]["upper"] is not None
-                      else np.inf for name in metric_names])
-    threat_indices = [index for index, name in enumerate(metric_names) if name in THREAT_METRICS]
-    current_kind = _current_attack_kind(attack_state)
-    predicted_kind = precursor_kind if precursor_confirmed or current_kind == "none" else current_kind
-    precursor_observed = _observable_precursor_present(attack_state, precursor_score)
-
-    for horizon_steps in range(1, max(1, maximum_horizon_steps) + 1):
-        z_dmd_only = operator @ z_dmd_only
-        raw_dmd = reference_vector + z_dmd_only * scale_vector
-        dmd_prediction = np.clip(raw_dmd, lower, upper)
-        numeric_candidate = np.where(learned, raw_dmd, raw_current)
-        if arrival_index is not None and arrival_fit["transition_count"]:
-            mean_pps = arrival_fit["mean_of_pair_endpoints_pps"]
-            numeric_candidate[arrival_index] = mean_pps
-            if numeric_origins[arrival_index] == "observed_affine_arrival_dmd":
-                slope = arrival_fit["lag_one_coefficient"]
-                numeric_candidate[arrival_index] += slope**horizon_steps * (raw_current[arrival_index] - mean_pps)
-        numeric = np.clip(numeric_candidate, lower, upper)
-        changed = np.flatnonzero(numeric != numeric_candidate)
-        dmd_distance = _rms((dmd_prediction - reference_vector) / scale_vector)
-        dmd_attack_score = _attack_score(metric_names, dmd_prediction)
-        dmd_risk = _forecast_risk(
-            deviation=dmd_distance,
-            residual=residual / np.sqrt(float(horizon_steps)),
-            operator_drift=operator_drift,
-            attack_score=dmd_attack_score,
-            precursor_only=precursor_score > 0.0 and active_attack_score == 0.0,
-            threat_proximity_risk=0.0,
-        )
-        operator_projection = operator @ z_trend
-        trend_projection = z_current + observed_trend * horizon_steps
-        trend_weight = min(0.78, 0.38 + 0.08 * horizon_steps)
-        candidate = operator_projection.copy()
-        for index in threat_indices:
-            candidate[index] = (
-                (1.0 - trend_weight) * operator_projection[index]
-                + trend_weight * trend_projection[index]
-            )
-        trend_prediction = np.clip(reference_vector + candidate * scale_vector, lower, upper)
-        z_trend = (trend_prediction - reference_vector) / scale_vector
-        trend_distance = _rms(z_trend)
-        trend_attack_score = _attack_score(metric_names, trend_prediction)
-        trend_risk = _forecast_risk(
-            deviation=trend_distance,
-            residual=residual / np.sqrt(float(horizon_steps)),
-            operator_drift=operator_drift,
-            attack_score=trend_attack_score,
-            precursor_only=precursor_score > 0.0 and active_attack_score == 0.0,
-            threat_proximity_risk=0.0,
-        )
-        predicted = _inject_precursor_forecast(
-            metric_names,
-            trend_prediction,
-            attack_state,
-            precursor_score=precursor_score,
-            horizon_steps=horizon_steps,
-        )
-        predicted = np.clip(predicted, lower, upper)
-        predicted_distance = _rms((predicted - reference_vector) / scale_vector)
-        predicted_attack_score = _attack_score(metric_names, predicted)
-        hybrid_inputs = dict(
-            deviation=predicted_distance,
-            residual=residual / np.sqrt(float(horizon_steps)),
-            operator_drift=operator_drift,
-            attack_score=predicted_attack_score,
-            precursor_only=precursor_score > 0.0 and active_attack_score == 0.0,
-        )
-        rule_risk = _forecast_risk(**hybrid_inputs, threat_proximity_risk=0.0)
-        proximity = threat_proximity_risk if precursor_observed or active_attack_score > 0.0 else 0.0
-        risk = _forecast_risk(**hybrid_inputs, threat_proximity_risk=proximity)
-        forecasts.append(
-            {
-                "horizon_steps": horizon_steps,
-                "horizon_seconds": horizon_steps * step_seconds,
-                "target_step": step_index + horizon_steps,
-                "target_time_seconds": time_seconds + horizon_steps * step_seconds,
-                "predicted_vector": numeric.tolist(),
-                "dmd_raw_vector": raw_dmd.tolist(),
-                "dmd_projected_vector": dmd_prediction.tolist(),
-                "physical_projection": {
-                    "corrected_metric_count": len(changed),
-                    "correction_by_metric": {
-                        metric_names[i]: float(numeric[i] - numeric_candidate[i]) for i in changed
-                    },
-                },
-                # Ряд риска используют для калибровки. Сохраняем то же
-                # значение, которое ниже сравнивается с порогом предупреждения.
-                "risk_score": risk,
-                "koopman_dmd_only_risk_score": round(dmd_risk, 6),
-                "koopman_plus_delay_trend_risk_score": round(trend_risk, 6),
-                "precursor_classifier_risk_increment": round(max(0.0, rule_risk - trend_risk), 6),
-                "predicted_attack_score": round(_attack_score(metric_names, numeric), 6),
-                "predicted_reference_distance": round(_rms((numeric - reference_vector) / scale_vector), 6),
-                "attack_kind": predicted_kind,
-                "target_ids": target_ids,
-                "alert_level": _alert_level(risk),
-                "is_warning": bool(
-                    precursor_observed
-                    and precursor_confirmed
-                    and risk >= warning_risk_threshold
-                ),
-                "prediction_origin": (
-                    "repeated_koopman_projection_plus_observed_delay_trend_plus_causal_precursor_classifier"
-                ),
-                "risk_components": {
-                    "delay_trend_increment": trend_risk - dmd_risk,
-                    "precursor_rule_increment": rule_risk - trend_risk,
-                    "target_proximity_increment": risk - rule_risk,
-                    "hybrid_attack_score": predicted_attack_score,
-                    "hybrid_reference_distance": predicted_distance,
-                    "class_and_target_source": "current_sensor_observations",
-                },
-            }
-        )
-    return forecasts
-
-
-def _observable_precursor_present(attack_state: dict[str, Any], precursor_score: float) -> bool:
-    """Проверить наличие измеренного сигнала, не обращаясь к расписанию атаки."""
-    if precursor_score <= 0.0 or not isinstance(attack_state, dict):
-        return False
-    return any(
-        isinstance(item.get("signals"), dict) and bool(item["signals"])
-        for item in attack_state.get("precursors", [])
-    )
-
-
-def _sanitized_geometry_observation(attack_state: dict[str, Any]) -> dict[str, Any]:
-    """Подготовить геометрию Хаусдорфа только из уже наблюдаемых узлов-сенсоров."""
-    if not isinstance(attack_state, dict):
-        return {"events": [], "precursors": []}
-    current_events = [
-        {"target_id": item.get("target_id"), "routes": []}
-        for item in attack_state.get("events", [])
-        if item.get("target_id")
-    ]
-    sensor_precursors = [
-        {"suspected_target_id": item.get("sensor_node_id")}
-        for item in attack_state.get("precursors", [])
-        if item.get("sensor_node_id")
-    ]
-    return {"events": current_events, "precursors": sensor_precursors}
-
-
 def _stabilize_threat_dimensions(operator: np.ndarray, metric_names: list[str]) -> np.ndarray:
     stabilized = operator.copy()
     for index, name in enumerate(metric_names):
@@ -1432,16 +881,10 @@ def _ideal_training_vectors(metric_names: list[str], reference: np.ndarray, scal
 def _scale_vector(metric_names: list[str], reference: np.ndarray) -> np.ndarray:
     scale = np.maximum(np.abs(reference), 1.0)
     overrides = {
-        "OBS.attack_active_count": 3.0,
-        "OBS.attack_intensity_ratio": 1.0,
-        "OBS.attack_rate_mbps": 32_000.0,
         "OBS.legitimate_loss_ratio": 0.40,
         "OBS.legitimate_delivery_ratio": 0.40,
-        "OBS.impacted_gold_flow_count": 80.0,
         "OBS.gold_sla_compliance_ratio": 0.40,
         "OBS.maximum_target_utilization_percent": 100.0,
-        "OBS.precursor_count": 5.0,
-        "OBS.precursor_confidence": 1.0,
         "OBS.suspicious_source_count": 1_600.0,
         "OBS.source_entropy_ratio": 1.0,
         "OBS.scan_rate_pps": 150_000.0,
@@ -1546,124 +989,6 @@ def _reference_context(
     }
 
 
-def _attack_score(metric_names: list[str], vector: np.ndarray) -> float:
-    values = {name: float(vector[index]) for index, name in enumerate(metric_names)}
-    return max(
-        min(1.0, values.get("OBS.attack_active_count", 0.0) / 3.0),
-        min(1.0, values.get("OBS.attack_intensity_ratio", 0.0)),
-        min(1.0, values.get("OBS.attack_rate_mbps", 0.0) / 32_000.0),
-        min(1.0, values.get("OBS.legitimate_loss_ratio", 0.0) * 4.0),
-        min(1.0, max(0.0, 1.0 - values.get("OBS.legitimate_delivery_ratio", 1.0)) * 3.0),
-        min(1.0, values.get("OBS.impacted_gold_flow_count", 0.0) / 80.0),
-        min(1.0, max(0.0, 1.0 - values.get("OBS.gold_sla_compliance_ratio", 1.0)) * 3.0),
-        min(1.0, values.get("OBS.maximum_target_utilization_percent", 0.0) / 100.0),
-        min(
-            1.0,
-            values.get("OBS.authentication_failure_rate_per_second", 0.0)
-            / MITRE_T1110_001_ATTEMPTS_PER_SECOND,
-        ),
-        min(1.0, values.get("OBS.authentication_failure_ratio", 0.0)),
-        min(1.0, values.get("OBS.account_lockout_pressure", 0.0)),
-        min(1.0, values.get("OBS.state_hausdorff_normalized", 0.0)),
-        min(1.0, values.get("OBS.isolated_flow_count", 0.0) / 80.0),
-        min(1.0, max(0.0, 1.0 - values.get("OBS.gold_delivery_ratio", 1.0)) * 3.0),
-    )
-
-
-def _precursor_score(metric_names: list[str], vector: np.ndarray) -> float:
-    values = {name: float(vector[index]) for index, name in enumerate(metric_names)}
-    confidence = min(1.0, values.get("OBS.precursor_confidence", 0.0))
-    return max(
-        min(1.0, values.get("OBS.dns_query_pressure_ratio", 0.0)),
-        min(1.0, values.get("OBS.application_work_pressure_ratio", 0.0)),
-        confidence,
-        min(1.0, values.get("OBS.precursor_count", 0.0) / 5.0),
-        min(1.0, values.get("OBS.suspicious_source_count", 0.0) / 1_600.0),
-        min(1.0, values.get("OBS.scan_rate_pps", 0.0) / 150_000.0),
-        min(1.0, values.get("OBS.traffic_acceleration_ratio", 0.0) * 0.90),
-        min(1.0, values.get("OBS.syn_backlog_growth_ratio", 0.0) * 0.96),
-        min(1.0, values.get("OBS.power_control_anomaly_ratio", 0.0) * 0.98),
-        min(1.0, values.get("OBS.power_voltage_sag_ratio", 0.0) / 0.15),
-        min(1.0, values.get("OBS.battery_discharge_rate_ratio", 0.0)),
-        min(
-            1.0,
-            values.get("OBS.authentication_failure_rate_per_second", 0.0)
-            / MITRE_T1110_001_ATTEMPTS_PER_SECOND,
-        ),
-        min(1.0, values.get("OBS.authentication_failure_ratio", 0.0)),
-        min(1.0, values.get("OBS.account_lockout_pressure", 0.0)),
-    )
-
-
-def _forecast_risk(
-    *,
-    deviation: float,
-    residual: float,
-    operator_drift: float,
-    attack_score: float,
-    precursor_only: bool,
-    threat_proximity_risk: float,
-) -> float:
-    active_deviation = deviation > 0.03 or attack_score > 0.0
-    residual_signal = min(1.0, residual / 0.18) if active_deviation else min(0.20, residual / 0.18)
-    # Изменение обученного оператора само по себе не является угрозой.
-    # Его вклад уменьшается вместе с отклонением наблюдаемого состояния.
-    drift_signal = min(1.0, operator_drift * deviation / 0.25) if active_deviation else 0.0
-    model_signal = max(
-        min(1.0, deviation / 0.25),
-        residual_signal,
-        drift_signal,
-    )
-    if precursor_only:
-        # До onset это не калиброванная вероятность, поэтому одиночная большая
-        # невязка не должна автоматически превращаться в «100 % атаки».
-        model_signal = 0.45 * model_signal + 0.55 * attack_score
-    geometry_signal = (
-        0.35 * threat_proximity_risk if attack_score > 0.0 else 0.0
-    )
-    upper_bound = 0.95 if precursor_only else 1.0
-    return min(upper_bound, max(attack_score, model_signal, geometry_signal))
-
-
-def _classify_precursor_signals(signals: dict[str, Any]) -> str:
-    match = match_attack_signature(signals)
-    return match["kind"] if match else "unknown_degradation_or_attack"
-
-
-def _predicted_attack_kind(attack_state: dict[str, Any], forecast_risk: float, precursor_kind: str) -> str:
-    events = attack_state.get("events", [])
-    precursors = attack_state.get("precursors", []) if isinstance(attack_state, dict) else []
-    if events or precursors:
-        kinds = {
-            str(event.get("kind", "unknown"))
-            for event in events
-        }
-        if precursor_kind != "none":
-            kinds.update(precursor_kind.split("+"))
-        return "+".join(sorted(kinds))
-    if forecast_risk >= 0.50:
-        return "unknown_degradation_or_attack"
-    if forecast_risk >= 0.25:
-        return "watch"
-    return "none"
-
-
-def _predicted_precursor_kind(attack_state: dict[str, Any], classified_records=None) -> str:
-    precursors = attack_state.get("precursors", []) if isinstance(attack_state, dict) else []
-    if not precursors:
-        return "none"
-    if classified_records is not None:
-        return "+".join(sorted({item["kind"] for item in classified_records})) or "unknown_degradation_or_attack"
-    return "+".join(sorted({_classify_precursor_signals(item.get("signals", {})) for item in precursors}))
-
-
-def _current_attack_kind(attack_state: dict[str, Any]) -> str:
-    events = attack_state.get("events", []) if isinstance(attack_state, dict) else []
-    if not events:
-        return "none"
-    return "+".join(sorted({str(event.get("kind", "unknown")) for event in events}))
-
-
 def _alert_level(risk: float) -> str:
     if risk >= 0.70:
         return "CRITICAL"
@@ -1676,36 +1001,36 @@ def _alert_level(risk: float) -> str:
 
 def _recommendation(
     risk: float,
-    predicted_attack: str,
+    observed_kind: str,
     *,
     attack_state: dict[str, Any],
-    warning_confirmed: bool,
+    incident_confirmed: bool,
     lyapunov_remap_pressure: float,
 ) -> dict[str, Any]:
     """Описать человеку проверку и возможные меры без исполнения в модели."""
     steps = []
-    if warning_confirmed or attack_state.get("precursors"):
+    if incident_confirmed:
         steps.append("Проверьте показатели и журналы наблюдаемого узла. Сопоставьте соседние отсчёты.")
     primary_index = 0
-    if warning_confirmed:
+    if incident_confirmed:
         class_review = "Оцените влияние на услуги: сначала золотой, затем серебряный и бронзовый классы."
         steps.append(class_review)
         specific_start = len(steps)
-        if any(kind in predicted_attack.split("+") for kind in ("dos", "ddos")):
+        if any(kind in observed_kind.split("+") for kind in ("dos", "ddos")):
             steps.append("Сверьте рост входящего трафика с журналами узла и подтвердите источник до решения об ограничении.")
-        if "ddos" in predicted_attack:
+        if "ddos" in observed_kind:
             steps.append("Согласуйте с оператором вышестоящей сети очистку атакующего трафика.")
-        if "syn_flood" in predicted_attack:
+        if "syn_flood" in observed_kind:
             steps.append("Проверьте очередь незавершённых соединений и настройки защиты SYN.")
-        if "dns_flood" in predicted_attack:
+        if "dns_flood" in observed_kind:
             steps.append("Проверьте частоту DNS-запросов и журнал службы; рассмотрите ограничения запросов после подтверждения источника.")
-        if "dhcp_flood" in predicted_attack:
+        if "dhcp_flood" in observed_kind:
             steps.append("Проверьте журнал выдачи адресов, загрузку службы DHCP и точки, на которых наблюдаются запросы.")
-        if "application_flood" in predicted_attack:
+        if "application_flood" in observed_kind:
             steps.append("Проверьте тяжёлые запросы медиаприложения и загрузку процессора; рассмотрите лимиты дорогих операций после подтверждения источника.")
-        if "brute_force" in predicted_attack:
+        if "brute_force" in observed_kind:
             steps.append("Проверьте ошибки входа; рассмотрите многофакторную аутентификацию и правила блокировки учётных записей.")
-        if "power_attack" in predicted_attack:
+        if "power_attack" in observed_kind:
             steps.append("Проверьте журнал управления питанием, напряжение и запас энергии ИБП (источника бесперебойного питания).")
         for kind, instruction in {
             "bgp_hijack": "Сверьте происхождение префикса с RPKI (реестром полномочий на объявление адресов) и журналом маршрутизации.",
@@ -1715,7 +1040,7 @@ def _recommendation(
             "exfiltration": "Проверьте объём исходящего потока, назначение и связь с известным каналом управления.",
             "mobile_network_dos": "Сравните доступность мобильного абонента с соседними линиями и картой покрытия.",
         }.items():
-            if kind in predicted_attack.split("+"):
+            if kind in observed_kind.split("+"):
                 steps.append(instruction)
         primary_index = specific_start if len(steps) > specific_start else specific_start - 1
         steps.append("Подтвердите источник по журналам до решения об ограничении доступа; решение и выполнение остаются за человеком.")
@@ -1724,97 +1049,15 @@ def _recommendation(
     if not steps:
         steps.append("Продолжайте штатное наблюдение за качеством услуг.")
     return {
-        "decision": "review_threat" if warning_confirmed else "observe",
+        "decision": "review_threat" if incident_confirmed else "observe",
         "decision_pressure": round(max(risk, lyapunov_remap_pressure), 6),
         "execution_mode": "human_only",
-        "requires_human_action": warning_confirmed,
+        "requires_human_action": incident_confirmed,
         "primary_action_ru": steps[primary_index],
         "steps_ru": steps,
         "sla_priority_order": ["gold", "silver", "bronze"],
         "sla_observation": _sla_restoration_plan(attack_state),
     }
-
-
-def _forecast_entities(attack_state: dict[str, Any], history, step_index: int, step_seconds: int) -> dict[str, Any]:
-    precursors = attack_state.get("precursors", []) if isinstance(attack_state, dict) else []
-    # Для раннего прогноза допустимы только идентификатор узла, на котором
-    # измерен сигнал, и сами сигналы. attack_id/start_step намеренно не читаются.
-    depth = signature_history_steps(step_seconds)
-    for channel, samples in list(history.items()):
-        history[channel] = {step: sample for step, sample in samples.items()
-                            if step_index - depth < step < step_index}
-        if not history[channel]:
-            del history[channel]
-    next_records = _signature_records(precursors, "precursor", history, step_index, step_seconds)
-    observations = attack_state.get("signature_observations")
-    if observations is None:
-        # В прежних записях показание датчика хранилось непосредственно в событии.
-        observations = [
-            {"sensor_node_id": item["target_id"], "signals": item["sensor_signals"]}
-            for item in attack_state.get("events", [])
-            if item.get("target_id") and item.get("sensor_signals") and not item.get("is_recovery_effect")
-        ]
-    signature_records = _signature_records(observations,
-                                            "observed_signature", history, step_index, step_seconds)
-    measured_targets = {str(item["sensor_node_id"]) for item in observations if item.get("sensor_node_id")}
-    recovering = set()
-    for item in attack_state.get("target_observations", []):
-        if item.get("target_id"):
-            target = str(item["target_id"])
-            measured_targets.add(target)
-            if item.get("power_runtime_phase") in {"rebooting", "health_check", "battery_recharge"}:
-                recovering.add(target)
-    classified_targets = {record["target_id"] for record in signature_records}
-    current_records = signature_records + [
-        {"observation_type": "unclassified_observation", "target_id": target,
-         "kind": "unknown_degradation_or_attack", "is_recovery_effect": target in recovering}
-        for target in sorted(measured_targets - classified_targets)
-    ]
-    sensor_nodes = sorted({str(item["target_id"]) for item in next_records})
-    current_targets = sorted({str(item["target_id"]) for item in current_records})
-    return {
-        "correlation_ids": sorted(
-            {
-                telemetry_correlation_id(step_index, str(item["sensor_node_id"]))
-                for item in precursors
-                if item.get("sensor_node_id") and item.get("signals")
-            }
-        ),
-        "target_ids": sorted(set(current_targets) | set(sensor_nodes)),
-        "current_target_ids": current_targets,
-        "current_entity_records": current_records,
-        "next_entity_records": next_records,
-        "signature_entity_records": signature_records,
-    }
-
-
-def _signature_records(observations, observation_type, history, step_index, step_seconds):
-    records = []
-    for item in observations:
-        sensor_id = item.get("sensor_node_id")
-        if not sensor_id:
-            continue
-        signals = item.get("signals", {})
-        samples = history.setdefault((observation_type, str(sensor_id)), {})
-        first_step = min(samples, default=step_index)
-        previous = [samples.get(step) for step in range(step_index - 1, first_step - 1, -1)]
-        match = match_attack_signature(signals, history=previous, step_seconds=step_seconds)
-        # Два показания в одной точке в тот же шаг нельзя склеивать в одну сигнатуру.
-        samples[step_index] = None if step_index in samples else dict(signals)
-        if match is None:
-            continue
-        kind = match["kind"]
-        records.append({
-            "observation_type": observation_type,
-            "target_id": str(sensor_id),
-            "kind": kind,
-            "feature_match": match,
-            **{key: match[key] for key in ("attack_family", "attack_mechanism", "attack_label_ru") if key in match},
-            "mitre_technique_candidates": [mapping.technique_id for mapping in MITRE_TENSOR_MAPPINGS
-                                           if mapping.attack_kind.value == kind],
-            "source_ids": sorted(str(source) for source in item.get("observed_source_node_ids", []) if source),
-        })
-    return records
 
 
 def _sla_restoration_plan(attack_state: dict[str, Any]) -> dict[str, Any]:
@@ -1844,61 +1087,6 @@ def _sla_restoration_plan(attack_state: dict[str, Any]) -> dict[str, Any]:
         "order": ["gold", "silver", "bronze"],
         "tiers": tiers,
     }
-
-
-def _inject_precursor_forecast(
-    metric_names: list[str],
-    predicted_next: np.ndarray,
-    attack_state: dict[str, Any],
-    *,
-    precursor_score: float,
-    horizon_steps: int = 1,
-) -> np.ndarray:
-    precursors = attack_state.get("precursors", []) if isinstance(attack_state, dict) else []
-    if not precursors:
-        return predicted_next
-    result = predicted_next.copy()
-    index = {name: offset for offset, name in enumerate(metric_names)}
-
-    def set_at_least(name: str, value: float) -> None:
-        if name in index:
-            result[index[name]] = max(float(result[index[name]]), value)
-
-    # Это прогноз возможного состояния, а не подмена текущего наблюдения.
-    # Сила экстраполяции растёт с горизонтом, но определяется только уже
-    # измеренным precursor_score.
-    activation = min(1.0, 0.72 + 0.07 * max(0, horizon_steps - 1))
-    set_at_least("OBS.attack_active_count", float(len(precursors)) * activation)
-    set_at_least("OBS.attack_intensity_ratio", min(1.0, precursor_score * activation))
-    set_at_least(
-        "OBS.maximum_target_utilization_percent",
-        min(100.0, precursor_score * (80.0 + 4.0 * max(0, horizon_steps - 1))),
-    )
-    signals = [item.get("signals", {}) for item in precursors]
-    authentication_rate = sum(
-        float(item.get("authentication_failure_rate_per_second", 0.0))
-        for item in signals
-    )
-    authentication_failure_ratio = max(
-        (float(item.get("authentication_failure_ratio", 0.0)) for item in signals),
-        default=0.0,
-    )
-    account_lockout_pressure = max(
-        (float(item.get("account_lockout_pressure", 0.0)) for item in signals),
-        default=0.0,
-    )
-    if authentication_rate > 0.0:
-        set_at_least(
-            "OBS.authentication_failure_rate_per_second",
-            authentication_rate * activation,
-        )
-        set_at_least(
-            "OBS.authentication_failure_ratio", authentication_failure_ratio,
-        )
-        set_at_least(
-            "OBS.account_lockout_pressure", account_lockout_pressure * activation,
-        )
-    return result
 
 
 def _top_residuals(metric_names: list[str], residual_vector: np.ndarray, limit: int = 5) -> list[dict[str, Any]]:

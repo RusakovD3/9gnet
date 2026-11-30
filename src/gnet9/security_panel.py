@@ -6,7 +6,7 @@ import textwrap
 
 from matplotlib.patches import FancyBboxPatch
 
-from .plot_style import BORDER, MUTED, PANEL, TEXT
+from .plot_style import AMBER, BLUE, BORDER, GREEN, MUTED, PANEL, SELECTED, SURFACE, TEXT
 from .security_dashboard import build_security_dashboard
 
 
@@ -69,6 +69,7 @@ class SecurityPanel:
     def _base(self, name, title, color=TEXT):
         ax = self.axes[name]
         ax.clear()
+        ax.set_facecolor(PANEL)
         ax.set_axis_off()
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
@@ -96,7 +97,7 @@ class SecurityPanel:
             count = self.data["severity_counts"].get(key, 0)
             x = .022 + i * .195
             ax.add_patch(FancyBboxPatch((x, .31), .183, .30, boxstyle="round,pad=.003",
-                         facecolor="#1e293b", edgecolor=colors[key] if count else BORDER, linewidth=1))
+                         facecolor=SURFACE, edgecolor=colors[key] if count else BORDER, linewidth=1))
             ax.text(x + .012, .53, f"{count}  {label}", fontsize=9.4,
                     color=colors[key] if count else MUTED, va="top")
         ax.text(.025, .18, "Уровень из расчёта · цвет строки и карты — тип атаки", fontsize=8.5, color=MUTED, va="top")
@@ -106,17 +107,17 @@ class SecurityPanel:
         pages = max(1, (len(alarms) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         current = len(alarms) - self.data["history_count"]
         ax = self._base("alarms", f"ТРЕВОГИ: {current} · ИСТОРИЯ: {self.data['history_count']}")
-        ax.text(.975, .95, f"‹  {self.page + 1}/{pages}  ›", color="#bae6fd", fontsize=11,
+        ax.text(.975, .95, f"‹  {self.page + 1}/{pages}  ›", color=BLUE, fontsize=11,
                 ha="right", va="top")
         self.visible_alarms = alarms[self.page * self.PAGE_SIZE:(self.page + 1) * self.PAGE_SIZE]
         if not alarms:
-            ax.text(.04, .70, "Наблюдаемых атак и предвестников нет", color="#86efac", fontsize=11)
+            ax.text(.04, .70, "Инциденты не обнаружены", color=GREEN, fontsize=11)
             ax.text(.04, .54, "Продолжайте наблюдение за сетью.", color=MUTED, fontsize=10)
         for i, alarm in enumerate(self.visible_alarms):
             top = .82 - i * .18
             selected = alarm["key"] == self.selected_key
             ax.add_patch(FancyBboxPatch((.025, top - .155), .95, .151, boxstyle="round,pad=.002",
-                         facecolor="#1e293b" if selected else PANEL,
+                         facecolor=SELECTED if selected else PANEL,
                          edgecolor=alarm["color"] if selected else BORDER, linewidth=1.4 if selected else .6))
             ax.plot([.033, .033], [top - .14, top - .015], color=alarm["color"], linewidth=3)
             ax.text(.05, top - .018, f"{alarm['target_id']} · {alarm['phase_label']}", color=alarm["color"],
@@ -150,23 +151,24 @@ class SecurityPanel:
             known = stage["status"] in {"observed", "current"}
             stage_color = color if known else MUTED
             ax.add_patch(FancyBboxPatch((x, .52), .216, .102, boxstyle="round,pad=.003",
-                         facecolor="#1e293b", edgecolor=stage_color if known else BORDER))
+                         facecolor=SURFACE, edgecolor=stage_color if known else BORDER))
             ax.text(x + .008, .60, f"{'●' if known else '○'} {stage['label']}", color=stage_color, fontsize=10, va="top")
             if i < 3:
                 ax.text(x + .225, .58, "›", color=MUTED, fontsize=11, va="top")
         # Полная классическая цепочка не выводится из одного сетевого признака.
         classic = alarm.get("classic_chain", [])
-        labels = [f"{'●' if s['status'] in {'observed', 'current'} else '○'} {s['label']}" for s in classic]
-        ax.text(.03, .46, "Классическая схема · ○ нет данных, ● наблюдалось", color=MUTED, fontsize=8.6, va="top")
+        markers = {"observed": "●", "current": "●", "hypothesis": "◇"}
+        labels = [f"{markers.get(s['status'], '○')} {s['label']}" for s in classic]
+        ax.text(.03, .46, "○ нет данных   ◇ гипотеза   ● наблюдалось", color=MUTED, fontsize=8.6, va="top")
         ax.text(.03, .37, " → ".join(labels[:4]) + "\n" + " → ".join(labels[4:]),
-                color="#cbd5e1", fontsize=9, va="top", linespacing=1.35)
+                color=TEXT, fontsize=9, va="top", linespacing=1.35)
         evidence = self._evidence_lines()
         self.evidence_offset = min(self.evidence_offset, max(0, len(evidence) - 2))
         ax.text(.03, .225, "\n".join(evidence[self.evidence_offset:self.evidence_offset + 2]),
                 color=TEXT, fontsize=10, va="top", linespacing=1.25)
         ax.text(.03, .035, f"Факты {self.evidence_offset + 1}–{min(len(evidence), self.evidence_offset + 2)} из {len(evidence)} · колесо / клик ‹ ›",
                 color=MUTED, fontsize=8.5, va="bottom")
-        ax.text(.97, .035, "‹    ›", color="#bae6fd", fontsize=12, ha="right", va="bottom")
+        ax.text(.97, .035, "‹    ›", color=BLUE, fontsize=12, ha="right", va="bottom")
 
     def _evidence_lines(self):
         evidence = self.selected["evidence_lines"] if self.selected else []
@@ -183,7 +185,7 @@ class SecurityPanel:
         rec = self.data["recommendation"]
         requires = rec.get("requires_human_action")
         title = "НУЖНО РЕШЕНИЕ ЧЕЛОВЕКА" if requires else "ДЕЙСТВИЯ · НАБЛЮДЕНИЕ"
-        ax = self._base("recommendations", title, "#fbbf24" if requires else "#86efac")
+        ax = self._base("recommendations", title, AMBER if requires else GREEN)
         ax.text(.03, .79, "Для текущего шага · приоритет: золотой → серебряный → бронзовый",
                 color=MUTED, fontsize=8.8, va="top")
         lines = self._recommendation_lines()
@@ -192,7 +194,7 @@ class SecurityPanel:
         ax.text(.03, .67, "\n".join(visible), fontsize=9.7, color=TEXT, va="top", linespacing=1.35)
         suffix = f"Строки {self.recommendation_offset + 1}–{min(len(lines), self.recommendation_offset + 6)} из {len(lines)} · колесо / клик ‹ ›"
         ax.text(.03, .08, suffix, color=MUTED, fontsize=8.5, va="bottom")
-        ax.text(.97, .08, "‹    ›", color="#bae6fd", fontsize=12, ha="right", va="bottom")
+        ax.text(.97, .08, "‹    ›", color=BLUE, fontsize=12, ha="right", va="bottom")
 
     def _click(self, event):
         if not self.visible or event.xdata is None or event.ydata is None:

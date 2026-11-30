@@ -8,7 +8,9 @@ import platform
 from importlib import metadata
 from pathlib import Path
 
-from .constants import ATTACK_KIND_DISPLAY_NAMES, DYNAMICS_CHART_FILES, RESPONSE_STAGE_DISPLAY_NAMES
+from .constants import (ACTION_DISPLAY_NAMES, ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
+                        DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES,
+                        NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES)
 from .flow_details import TRAFFIC_LABELS
 from .security_dashboard import peak_security_step
 
@@ -43,38 +45,74 @@ def _sla_by_class(snapshots):
     return result
 
 
-def _prediction_summary(evaluation):
-    result = {key: evaluation.get(key) for key in (
-        "attack_onset_count", "predicted_before_onset_count", "prediction_recall",
-        "prediction_precision", "false_positive_warning_count", "right_censored_warning_count", "minimum_observed_lead_seconds",
-        "maximum_observed_lead_seconds", "median_observed_lead_seconds", "prediction_slo_predicted_count", "prediction_slo_seconds", "prediction_slo_status",
-        "warning_episode_count", "observed_duration_seconds", "gap_duration_seconds",
-        "warning_duration_seconds", "warning_occupancy_ratio", "false_warnings_per_simulated_hour")}
-    result["evaluated"] = bool(evaluation.get("attack_onset_count"))
-    if not result["evaluated"]:
-        for key in ("prediction_recall", "prediction_precision", "minimum_observed_lead_seconds",
-                    "maximum_observed_lead_seconds"):
-            result[key] = None
-        result["prediction_slo_status"] = ("NOT_APPLICABLE_NO_OBSERVED_ONSETS"
-            if result["attack_onset_count"] == 0 else None)
-    if not result["predicted_before_onset_count"]:
-        for key in ("minimum_observed_lead_seconds", "median_observed_lead_seconds", "maximum_observed_lead_seconds"):
-            result[key] = None
-    result["records"] = evaluation.get("records", [])
-    result["false_positive_warnings"] = evaluation.get("false_positive_warnings", [])
-    result["right_censored_warnings"] = evaluation.get("right_censored_warnings", [])
-    return result
+def _observed_metrics(snapshot):
+    state = snapshot.get("state_vector", {})
+    return {name: value for name, value in zip(state.get("metric_names", ()), state.get("vector", ()))
+            if name in CONSEQUENCE_METRICS and _number(value) is not None}
+
+
+def evaluate_consequences(snapshots):
+    """Сравнить выпущенные точки с измерением ровно в указанном шаге и времени."""
+    observed = {(s.get("step_index"), s["time_seconds"]): _observed_metrics(s)
+                for s in snapshots if _number(s.get("time_seconds")) is not None}
+    last_time = max((t for _, t in observed), default=None)
+    records = []
+    by_horizon = {}
+    counts = {"scored_points": 0, "right_censored_points": 0, "missing_points": 0}
+    for snapshot in snapshots:
+        forecast = snapshot.get("incident_forecast", {})
+        if forecast.get("status") != "issued":
+            continue
+        baseline = _observed_metrics(snapshot)
+        record = {key: forecast.get(key) for key in ("detected_step", "detected_time_seconds",
+                  "issued_step", "issued_time_seconds", "target_ids", "detection", "spectrum", "lyapunov_stability_factor",
+                  "forcing_assumption", "interpretation", "game_theory")}
+        record["recommendation"] = snapshot.get("arbitrator", {}).get("recommendation", {})
+        record["horizons"] = []
+        for point in forecast.get("horizons", ()):
+            horizon = point["horizon_seconds"]
+            summary = by_horizon.setdefault(f"{horizon:g}", {k: 0 for k in counts} | {"metrics": {}})
+            target = point["target_time_seconds"]
+            future_point = (horizon > 0 and point["target_step"] > snapshot["step_index"]
+                            and point["target_time_seconds"] > snapshot["time_seconds"]
+                            and math.isclose(target - snapshot["time_seconds"], horizon, rel_tol=0, abs_tol=1e-9))
+            actual = observed.get((point["target_step"], target), {}) if future_point else {}
+            measured = {}
+            for name, predicted in point["metrics"].items():
+                if name not in CONSEQUENCE_METRICS:
+                    continue
+                metric = summary["metrics"].setdefault(name, {"count": 0, "mae": 0.0, "persistence_mae": 0.0,
+                                                             "unit": CONSEQUENCE_METRICS[name][1]})
+                if name not in actual or name not in baseline or _number(predicted) is None:
+                    continue
+                measured[name] = actual[name]
+                metric["count"] += 1
+                metric["mae"] += abs(predicted - actual[name])
+                metric["persistence_mae"] += abs(baseline[name] - actual[name])
+            status = ("scored" if measured else "right_censored" if future_point and last_time is not None and target > last_time
+                      else "missing")
+            summary[f"{status}_points"] += 1
+            counts[f"{status}_points"] += 1
+            record["horizons"].append({**point, "observed_metrics": measured, "evaluation_status": status})
+        records.append(record)
+    for summary in by_horizon.values():
+        for metric in summary["metrics"].values():
+            for key in ("mae", "persistence_mae"):
+                metric[key] = metric[key] / metric["count"] if metric["count"] else None
+    final_observation = snapshots[-1].get("incident_forecast", {}) if snapshots else {}
+    return {"issued_count": len(records), "pending_target_ids_at_end": final_observation.get("pending_target_ids", []),
+            **counts, "by_horizon_seconds": by_horizon, "records": records}
 
 
 def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
     """Сохранять отсутствие наблюдений как null, а не как успех или нулевую нагрузку."""
     snapshots = dynamics.get("snapshots", [])
-    evaluation = dynamics.get("koopman_evaluation", {})
     training = dynamics.get("training_summary", {})
-    precursor_step = training.get("first_precursor_step")
     accepted = [snapshot for snapshot in snapshots
                 if snapshot.get("koopman", {}).get("nominal_training", {}).get("transition_accepted") is True]
     acceptance_available = any("nominal_training" in snapshot.get("koopman", {}) for snapshot in snapshots)
+    first_detection = next((s["step_index"] for s in snapshots
+                            if s.get("incident_forecast", {}).get("status") == "pending"), None)
     finite_times = [time for snapshot in snapshots
                     if (time := _number(snapshot.get("time_seconds"))) is not None]
     observed_attacks = [snapshot for snapshot in snapshots if snapshot.get("attacks", {}).get("events")]
@@ -85,7 +123,7 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
         action_snapshots = [action_snapshots[highlight]]
         highlight = 0
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "scope": "offline_simulation_not_independent_external_validation",
         "runtime": {"python": platform.python_version(),
                     "packages": {name: metadata.version(name) for name in ("numpy", "networkx", "matplotlib")}},
@@ -98,16 +136,15 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
             "first_observed_attack_step": observed_attacks[0].get("step_index") if observed_attacks else None,
         },
         "training": {
-            "planned_initial_clean_steps": training.get("clean_training_steps"),
-            "accepted_transitions_before_first_precursor": sum(
+            "accepted_transitions_before_first_detection": sum(
                 1 for snapshot in accepted
-                if precursor_step is None or snapshot.get("step_index", 0) < precursor_step)
+                if first_detection is None or snapshot.get("step_index", 0) < first_detection)
                 if acceptance_available else None,
             "accepted_transitions_total": training.get("nominal_transitions"),
             "acceptance_flags_available": acceptance_available,
             "updated_rule_applies_from_next_step": True,
         },
-        "prediction": _prediction_summary(evaluation),
+        "consequence_forecast": evaluate_consequences(snapshots),
         "sla": {
             "weighted_time_mean_ratio": _number(dynamics.get("sla_resilience", {}).get("time_mean")),
             "weighted_minimum_ratio": _number(dynamics.get("sla_resilience", {}).get("minimum")),
@@ -134,17 +171,19 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
             "target_id", "first_step", "last_step", "actions", "response_stages")}
             for record in dynamics.get("attack_response_evaluation", [])],
         "interpretation_ru": [
-            "Риск — расчётная оценка, не калиброванная вероятность атаки.",
-            "Отсутствующее измерение записано как null; это не подтверждение исправности.",
-            "Без наблюдённых начал атак точность предупреждения не оценивается.",
-            "Купман обучается на исправных парах; тензорный канал — отдельная проверка согласованности.",
-            "Ляпунов относится к выбранной линейной модели; внешний перенос точности не подтверждён.",
-            "SLA относится к проверяемым требованиям; полнота их моделирования указана отдельно в assessment_coverage_ratio_at_worst_step.",
+            "На шаге после сигнала Купман учитывает измеренный импульс на ближайшем интервале и рассчитывает дальнейшее свободное развитие. В JSON приведены также продолжительное воздействие и свободное восстановление.",
+            "Ошибка модели и ошибка сохранения текущего значения рассчитаны на одних измерениях в исходных единицах.",
+            "Пустое значение означает отсутствие измерения. Качество оценено в пределах этого прогона.",
+            "Купман обучается на исправных парах. Коэффициент Ляпунова относится к выбранному оператору.",
         ],
-        "files": {"step_log": "step_log.csv",
-                  **({"complete_result": "network_dynamics.json", "decisions": "algorithm_dialogue.md",
-                      "detection_rules": "detection_rules/manifest.json"} if detailed_output else {}),
-                  **({key: f"charts/{name}" for key, name in DYNAMICS_CHART_FILES.items()} if include_charts else {})},
+        "files": {"step_log": "step_log.csv", "detection_rules": "detection_rules/manifest.json",
+                  "soc_playbook": "detection_rules/soc_playbook.json",
+                  **({"complete_result": "network_dynamics.json", "decisions": "algorithm_dialogue.md"}
+                     if detailed_output else {}),
+                  **({key: f"charts/{name}" for key, name in
+                      (DYNAMICS_CHART_FILES | {"network": NETWORK_MAP_FILE}).items()} if include_charts else {}),
+                  **({key: f"charts/{name}" for key, name in (DETAILED_CHART_FILES | DETAILED_MAP_FILES).items()}
+                     if include_charts and detailed_output else {})},
     }
 
 
@@ -181,8 +220,8 @@ def _service_forecast_text(summary):
         lines.append(f"| {TRAFFIC_LABELS.get(service, service)} "
                      f"| {_display(row['minimum_compliance_ratio'], percent=True)} "
                      f"| {row['worst_time_seconds']} | {description} | {timing} |")
-    lines += ["", "Измерения получены из пакетной модели. Для каждого потока Купман прогнозирует "
-              "запас до действующего порога. Сигнатуры атак в этот прогноз не входят. "
+    lines += ["", "Пакетная модель измеряет качество потоков на каждом шаге. При выпуске прогноза "
+              "последствий на шаге после обнаружения Купман оценивает запас потока до порога SLA. "
               "Текущее нарушение учитывается только при первом наблюдаемом переходе через порог.", "",
               "| Горизонт, с | Метод | Предупреждены / начала | Ложные | Ложные / ч | Время под тревогой | Окно не проверено | Средняя ошибка момента, с¹ |",
               "|---:|---|---:|---:|---:|---:|---:|---:|"]
@@ -260,41 +299,65 @@ def write_run_summary(summary, directory: Path):
     directory.mkdir(parents=True, exist_ok=True)
     json_path, text_path = directory / "run_summary.json", directory / "run_summary.md"
     json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    prediction, training = summary["prediction"], summary["training"]
+    prediction, training = summary["consequence_forecast"], summary["training"]
     lines = ["# Итог прогона GNet9", "",
         f"Сценарий: `{summary['config'].get('attack_scenario', 'не указан')}`. "
         f"Период наблюдений: {_display(summary['observation']['first_time_seconds'])}–"
         f"{_display(summary['observation']['last_time_seconds'])} с.", ""]
-    if prediction.get("attack_onset_count"):
-        lines.append(f"Предупреждены {_display(prediction['predicted_before_onset_count'])} "
-            f"из {_display(prediction['attack_onset_count'])} начал атак; "
-            f"ложных эпизодов — {_display(prediction['false_positive_warning_count'])}; "
-            f"минимальное упреждение — {_display(prediction['minimum_observed_lead_seconds'])} с.")
-        lines.append(f"Точность предупреждений — {_display(prediction['prediction_precision'], percent=True)}, "
-                     f"полнота по началам атак — {_display(prediction['prediction_recall'], percent=True)}. "
-                     f"За {_display(prediction['prediction_slo_seconds'])} с или раньше предупреждено "
-                     f"{_display(prediction['prediction_slo_predicted_count'])} из {_display(prediction['attack_onset_count'])}.")
-        if prediction["records"]:
-            lines += ["", "| Событие | Цель | Начало, с | Предупреждение, с | Упреждение, с |",
-                      "|---|---|---:|---:|---:|"]
-            for event in prediction["records"]:
-                warned = event["predicted_before_onset"]
-                lines.append(f"| {event['attack_id']} | {event['target_id']} | {_display(event['onset_time_seconds'])} "
-                             f"| {_display(event['warning_time_seconds']) if warned else 'пропуск'} "
-                             f"| {_display(event['lead_time_seconds']) if warned else '—'} |")
-            lines.append("")
+    lines += ["## Последствия обнаруженных инцидентов", ""]
+    if not prediction["issued_count"]:
+        lines.append("За время наблюдения прогноз последствий не выпущен.")
     else:
-        lines.append("Наблюдённых начал атак нет: точность предупреждений по этому прогону не оценивается.")
-    if prediction.get("observed_duration_seconds") is not None:
-        lines.append(
-            f"Время под тревогой — {_display(prediction['warning_duration_seconds'])} с "
-            f"из {_display(prediction['observed_duration_seconds'])} с наблюдения "
-            f"({_display(prediction['warning_occupancy_ratio'], percent=True)}). "
-            f"Ложных эпизодов за час наблюдения — {_display(prediction['false_warnings_per_simulated_hour'])}."
-        )
-    if prediction.get("right_censored_warning_count"):
-        lines.append(f"Непроверенные предупреждения с окном за концом прогона — "
-                     f"{prediction['right_censored_warning_count']}.")
+        lines += [f"Выпущено прогнозов — {prediction['issued_count']}. "
+                  f"Точек горизонта с измерением — {prediction['scored_points']}, "
+                  f"за концом прогона — {prediction['right_censored_points']}, "
+                  f"с пропуском измерения — {prediction['missing_points']}.", "",
+                  "| Сигнал, шаг / с | Выпуск, шаг / с | Цель | Техника MITRE | Горизонт, с | Потери к концу горизонта, прогноз / факт |",
+                  "|---|---|---|---|---:|---|"]
+        for record in prediction["records"]:
+            points = record["horizons"]
+            last = max(points, key=lambda p: p["horizon_seconds"]) if points else {}
+            loss = "OBS.legitimate_loss_ratio"
+            techniques = sorted({c["technique_id"] for c in (record.get("interpretation") or {}).get("classifications", [])
+                                 if c.get("technique_id")})
+            lines.append(f"| {record['detected_step']} / {_display(record['detected_time_seconds'])} "
+                         f"| {record['issued_step']} / {_display(record['issued_time_seconds'])} "
+                         f"| {', '.join(record['target_ids'] or []) or 'нет данных'} "
+                         f"| {', '.join(techniques) or 'не определена'} | {_display(last.get('horizon_seconds'))} "
+                         f"| {_display(last.get('metrics', {}).get(loss), percent=True)} / "
+                         f"{_display(last.get('observed_metrics', {}).get(loss), percent=True)} |")
+        lines += ["", "<details>", "<summary>Признаки, устойчивость и решение арбитра по инцидентам</summary>", ""]
+        for record in prediction["records"]:
+            spectrum = record.get("spectrum") or {}
+            chain = (record.get("interpretation") or {}).get("kill_chain", [])
+            stages = [f"{s.get('level', '?')} · {s['label_ru']} ({s['technique_id']})"
+                      for s in chain if s.get("status") == "hypothesis"]
+            lines += [f"**Шаг {record['issued_step']}.** Спектральный радиус — {_display(spectrum.get('spectral_radius'))}. "
+                      f"Коэффициент Ляпунова V(Kz)/V(z) — {_display(record.get('lyapunov_stability_factor'))}.",
+                      "Гипотезы об этапах по наблюдениям — " + (", ".join(stages) if stages else "нет данных") + "."]
+            game = record.get("game_theory") or {}
+            action = game.get("recommended_action")
+            if action:
+                costs = game.get("economics", {}).get("costs_by_action", {}).get(action, {})
+                lines.append(f"По критерию Вальда — {ACTION_DISPLAY_NAMES.get(action, action)}. "
+                             f"Чистых равновесий Нэша — {len(game.get('pure_nash_equilibria', []))}. "
+                             f"Разовые затраты (CAPEX) — {_display(costs.get('capex_points'))}, "
+                             f"текущие за горизонт (OPEX) — {_display(costs.get('opex_points'))} условных единиц.")
+            lines += [f"- {action}" for action in record["recommendation"].get("steps_ru", [])]
+            lines.append("")
+        lines += ["</details>", "", "<details>", "<summary>Ошибки по каждому горизонту и показателю</summary>", "",
+                  "Средняя абсолютная ошибка (MAE) приведена в единицах показателя. "
+                  "Базовый прогноз сохраняет значение на момент выпуска. Для обеих ошибок использованы одни и те же пары.", "",
+                  "| Горизонт, с | Показатель | Единица | Пар | MAE Купмана | MAE базового прогноза |",
+                  "|---:|---|---|---:|---:|---:|"]
+        for h, row in sorted(prediction["by_horizon_seconds"].items(), key=lambda item: float(item[0])):
+            for name, metric in row["metrics"].items():
+                lines.append(f"| {h} | {CONSEQUENCE_METRICS[name][0]} | {metric['unit']} | {metric['count']} "
+                             f"| {_display(metric['mae'])} | {_display(metric['persistence_mae'])} |")
+        lines += ["", "</details>"]
+    if prediction["pending_target_ids_at_end"]:
+        targets = ", ".join(prediction["pending_target_ids_at_end"])
+        lines += ["", f"На последнем шаге получен новый сигнал для {targets}. Шаг выпуска за пределами прогона."]
     at_issue_horizon = summary.get("service_sla_forecast", {}).get("operator_alert_evaluation", {}).get("2")
     if at_issue_horizon:
         lines += ["", "**Предупреждения о нарушении SLA (требований к качеству услуг) за 2 с.** "
@@ -329,12 +392,11 @@ def write_run_summary(summary, directory: Path):
     else:
         lines.append("Сигналов, требующих защитных действий человека, не было.")
     lines += ["", "<details>", "<summary>Проверка прогноза, обучение и наблюдённые события</summary>", "",
-              f"В обучение принято переходов: {_display(training['accepted_transitions_total'])}; "
-              f"до первых предвестников — {_display(training['accepted_transitions_before_first_precursor'])}. "
-              f"Начальный участок по плану: {_display(training['planned_initial_clean_steps'])} шагов."]
+              f"За весь прогон принято исправных переходов — {_display(training['accepted_transitions_total'])}. "
+              f"До первого сигнала — {_display(training['accepted_transitions_before_first_detection'])}."]
     if "service_sla_forecast" in summary:
         lines += _service_forecast_text(summary)
-    lines += ["", "## Наблюдённые события", ""]
+    lines += ["", "## События сценария для сверки", ""]
     for event in summary["events"]:
         label = event["attack_label_ru"] or ATTACK_KIND_DISPLAY_NAMES.get(event["kind"], event["kind"])
         lines.append(f"- `{event['attack_id']}` · {label}. "
@@ -344,13 +406,18 @@ def write_run_summary(summary, directory: Path):
     lines += ["", "</details>"]
     lines += ["", "## Как читать результат", ""]
     lines += [f"- {text}" for text in summary["interpretation_ru"]]
-    lines += ["", "[Журнал шагов](step_log.csv)", ""]
+    lines += ["", "[Журнал шагов](step_log.csv) · [План SOC](detection_rules/soc_playbook.json) · "
+              "[Правила наблюдения](detection_rules/manifest.json)", ""]
     if "complete_result" in summary["files"]:
-        lines += ["[Расчёты JSON](network_dynamics.json) · [Пояснения решений](algorithm_dialogue.md) · "
-                  "[Правила наблюдения](detection_rules/manifest.json)", ""]
+        lines += ["[Расчёты JSON](network_dynamics.json) · [Пояснения решений](algorithm_dialogue.md)", ""]
+    if "levels" in summary["files"]:
+        lines += ["[Уровни сети](charts/network_levels.png) · [План адресации](charts/ip_address_map.png) · "
+                  "[Потоки на карте](charts/service_flow_map.png) · [Панель безопасности](charts/security_dashboard.png)",
+                  "", "[Нагрузка линий](charts/link_utilization.png) · [Ресурсы узлов](charts/resource_utilization.png)", ""]
     if "koopman" in summary["files"]:
-        lines += ["[Прогноз, доставка и качество услуг на одной шкале времени](charts/incident_overview.png)", "",
-                  "[Купман](charts/koopman_risk.png) · [Ляпунов](charts/lyapunov_growth.png) · "
+        lines += ["[Топология сети](charts/network_topology.png) · "
+                  "[Прогноз, доставка и качество услуг на одной шкале времени](charts/incident_overview.png)", "",
+                  "[Купман](charts/koopman_consequences.png) · [Ляпунов](charts/lyapunov_growth.png) · "
                   "[Хронология](charts/event_timeline.png) · [Арбитр](charts/arbitrator_signals.png)", "",
                   "[Обычный трафик](charts/native_traffic.png) · [Трафик атак](charts/attack_traffic.png) · "
                   "[SLA сети](charts/sla_by_class.png) · [SLA атакованных узлов](charts/attacked_node_sla.png)", "",

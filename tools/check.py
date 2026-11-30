@@ -22,14 +22,15 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("numpy", "networkx", "matplotlib", "pytest")
 QUICK_TESTS = (
     "tests/test_main_exports.py",
-    "tests/test_telemetry_validation.py",
+    "tests/test_run_report.py",
     "tests/test_check_tool.py",
 )
 SMOKE_FILES = (
-    "charts/incident_overview.png", "charts/koopman_risk.png", "charts/lyapunov_growth.png", "charts/native_traffic.png",
+    "charts/incident_overview.png", "charts/koopman_consequences.png", "charts/lyapunov_growth.png", "charts/native_traffic.png",
     "charts/attack_traffic.png", "charts/sla_by_class.png", "charts/attacked_node_sla.png",
     "charts/event_timeline.png", "charts/arbitrator_signals.png", "charts/capacity_bottlenecks.png",
-    "step_log.csv",
+    "charts/network_topology.png",
+    "step_log.csv", "detection_rules/manifest.json", "detection_rules/soc_playbook.json",
     "run_summary.json", "run_summary.md",
 )
 
@@ -110,8 +111,11 @@ def verify_smoke_exports(output: Path) -> dict[str, str]:
             raise ValueError(f"Broken report link: {name}")
     if summary["observation"]["snapshot_count"] != 2 or not summary["observation"]["ideal_t0_ok"]:
         raise ValueError("Expected healthy t0 and one subsequent snapshot")
-    if summary["prediction"]["evaluated"] or summary["prediction"]["prediction_precision"] is not None:
-        raise ValueError("Исправный smoke не должен утверждать точность прогноза атак")
+    if summary["consequence_forecast"]["issued_count"] or summary["consequence_forecast"]["scored_points"]:
+        raise ValueError("Исправный smoke неожиданно выпустил или оценил прогноз последствий")
+    playbook = json.loads((output / summary["files"]["soc_playbook"]).read_bytes())
+    if playbook["incidents"] != []:
+        raise ValueError("В плане SOC исправного прогона появились инциденты")
     for grade in ("gold", "silver", "bronze"):
         if summary["sla"]["by_class"][grade]["minimum_compliance_ratio"] != 1.0:
             raise ValueError(f"Smoke не подтвердил SLA класса {grade}")

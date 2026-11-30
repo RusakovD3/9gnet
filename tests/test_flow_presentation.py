@@ -49,21 +49,24 @@ def test_loads_and_particles_exclude_unavailable_or_empty_flows():
 
 def test_cards_separate_prediction_from_observed_actions_and_all_sla_classes(model):
     snapshot = {"step_index": 20, "time_seconds": 40,
-                "attacks": {"precursor_active": True, "sla_accounted_flow_count": 20,
+                "attacks": {"sla_accounted_flow_count": 20,
                             "security_excluded_flow_count": 2,
                             "sla_restoration": {"tiers": [
                                 {"sla_grade": "gold", "flow_count": 10, "sla_compliant_flow_count": 9},
                                 {"sla_grade": "silver", "flow_count": 10, "sla_compliant_flow_count": 4},
                                 {"sla_grade": "bronze", "flow_count": 0}]}},
                 "arbitrator": {"recommendation": {"steps_ru": ["Проверьте источники"]}},
-                "koopman": {"forecast_is_early_warning": True, "forecast_risk_score": 0.85,
-                            "forecast_window_start_seconds": 50, "forecast_window_end_seconds": 60,
-                            "forecast_target_ids": ["C1"],
-                            "nominal_training": {"transition_accepted": False, "observation_eligible": False}}}
+                "incident_forecast": {"status": "issued", "detected_step": 19, "issued_step": 20,
+                                      "target_ids": ["C1"], "horizons": [
+                                          {"horizon_seconds": 20, "target_time_seconds": 60,
+                                           "metrics": {"OBS.gold_sla_compliance_ratio": .75,
+                                                       "OBS.legitimate_loss_ratio": .012}}]},
+                "koopman": {"nominal_training": {"transition_accepted": False, "observation_eligible": False}}}
     sections = _interactive_status_sections(snapshot, [], {}, True, model)
-    assert "ПРИЗНАКИ УГРОЗЫ" in sections[0]["lines"][0]
+    assert "ИНЦИДЕНТОМ" in sections[0]["lines"][0]
     forecast = "\n".join(sections[1]["lines"])
-    assert "+10…+20 с" in forecast and "50…60 с" in forecast and "не вероятность" in forecast
+    assert "+20 с" in forecast and "75.0%" in forecast and "1.20%" in forecast
+    assert "C1" in forecast
     quality = "\n".join(sections[2]["lines"])
     assert "Золотой: 90.00% · 9/10" in quality
     assert "Серебряный: 40.00% · 4/10" in quality
@@ -166,8 +169,11 @@ def test_animation_stops_at_last_snapshot_and_empty_frames_do_not_disappear(mode
 
 def test_status_cards_and_legend_fit_their_panels(model, packet, tmp_path):
     snapshot = _snapshots(packet)[1]
-    snapshot["koopman"].update(forecast_is_early_warning=True, forecast_window_start_seconds=30,
-                               forecast_window_end_seconds=40, forecast_target_ids=["C1", "SRV_MEDIA", "RAN_A1"])
+    snapshot["incident_forecast"] = {"status": "issued", "detected_step": 9, "issued_step": 10,
+                                     "target_ids": ["C1", "SRV_MEDIA", "RAN_A1"],
+                                     "horizons": [{"target_time_seconds": 40, "horizon_seconds": 20,
+                                                   "metrics": {"OBS.gold_sla_compliance_ratio": .5,
+                                                               "OBS.legitimate_loss_ratio": 0.1}}]}
     snapshot["koopman"]["nominal_training"] = {"transition_accepted": False, "observation_eligible": False}
     snapshot["arbitrator"] = {"recommendation": {"steps_ru": ["Проверьте журнал", "Проверьте классы услуг",
         "Проверьте журнал управления питанием, напряжение и запас энергии ИБП (источника бесперебойного питания)."]}}
@@ -217,6 +223,32 @@ def _mouse(window, ax, x, y, name="button_press_event", **extra):
     px, py = ax.transData.transform((x, y))
     event = MouseEvent(name, window.fig.canvas, px, py, **extra)
     window.fig.canvas.callbacks.process(name, event)
+
+
+def test_live_map_highlights_measured_target_before_classification(model, packet):
+    import numpy as np
+    from matplotlib.colors import to_rgb
+    from src.gnet9.chart_style import MUTED
+
+    snapshots = _snapshots(packet)
+    snapshots[1]["attacks"]["events"] = [{"target_id": "C9", "kind": "power_attack"}]
+    snapshots[1]["incident_forecast"] = {"status": "pending", "pending_target_ids": ["C1"], "detected_step": 10}
+    window = ServiceFlowWindow(model, snapshots)
+    try:
+        window.animation.event_source.stop()
+        window._select_step(1)
+        assert np.allclose(window.attack_targets.get_offsets(), [window.pos["C1"]])
+        assert np.allclose(window.attack_targets.get_edgecolors()[0][:3], to_rgb(MUTED))
+        assert len(window.warning_targets.get_offsets()) == 0
+        assert "C1" in window.attack_location.get_text()
+        window.fig.set_size_inches(19.2, 10.8)
+        window.fig.canvas.draw()
+        renderer = window.fig.canvas.get_renderer()
+        badge = window.attack_location.get_bbox_patch().get_window_extent(renderer)
+        assert not badge.overlaps(window.legend_ax.get_legend().get_window_extent(renderer))
+        assert not badge.overlaps(window.ax.get_window_extent(renderer))
+    finally:
+        plt.close(window.fig)
 
 
 def test_alarm_selection_paging_and_recommendations_are_linked_to_map(model, packet, tmp_path):

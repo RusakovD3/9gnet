@@ -8,11 +8,9 @@ from uuid import NAMESPACE_OID, uuid5
 from .attacks import AttackKind, MITRE_TENSOR_MAPPINGS
 
 
-OBSERVED_CLASSIFICATION_SOURCES = {
-    "precursor": "precursor_heuristic",
-    "observed_signature": "observed_numeric_hypothesis",
-}
-SIMULATED_EVENT_SOURCE = "simulated_active_event"
+CLASSIFICATION_SOURCE = "incident_sensor_hypothesis"
+# Иллюстративный порог локального правила, SYN-пакетов к одному адресу за секунду.
+DEMO_SYN_THRESHOLD_PPS = 100
 USER_EXECUTION_FIXTURE = "GNET9_SYNTHETIC_USER_EXECUTION\ntechnique_id=T1204\n"
 
 
@@ -22,64 +20,66 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
     known_kinds = {kind.value for kind in AttackKind}
     observations = []
     sigma_selectors = set()
-    syn_rates = {}
+    syn_ids = {}
     has_user_execution_fixture = False
+    cases = []
     for snapshot in snapshots:
-        position = {key: snapshot[key] for key in ("step_index", "time_seconds")}
-        koopman = snapshot["koopman"]
-        signatures = koopman.get("signature_entity_records", ())
-        forecasts = [record for record in koopman["forecast_entity_records"] if record not in signatures]
-        for record in (*forecasts, *signatures):
-            source = OBSERVED_CLASSIFICATION_SOURCES.get(record.get("observation_type"))
-            if source is None:
-                continue
-            attack_kind = record.get("kind")
-            technique_ids = [
-                technique_id for technique_id in record.get("mitre_technique_candidates", [])
-                if technique_id in mappings
-            ]
-            observation = position | {
-                "target_id": record["target_id"],
-                "attack_kind": attack_kind,
-                "classification_source": source,
-                **{key: record[key] for key in ("attack_family", "attack_mechanism", "attack_label_ru") if key in record},
-            }
-            if "feature_match" in record:
-                observation["feature_match"] = record["feature_match"]
-            for technique_id in technique_ids:
-                observations.append(observation | {"technique_id": technique_id})
-                sigma_selectors.add(("technique_id", technique_id))
-            if not technique_ids and attack_kind in known_kinds:
-                observations.append(observation | {"technique_id": None})
-                sigma_selectors.add(("attack_kind", attack_kind))
-        for event in snapshot["attacks"].get("events", []):
-            if event.get("is_recovery_effect"):
-                continue
-            target = event["target_id"]
-            technique_id = event.get("mitre_technique_id")
-            attack_kind = event["kind"]
-            observations.append(position | {
-                "target_id": target, "technique_id": technique_id,
-                "attack_kind": attack_kind, "attack_id": event.get("attack_id"),
-                "classification_source": SIMULATED_EVENT_SOURCE,
-                **{key: event[key] for key in ("attack_family", "attack_mechanism", "attack_label_ru") if key in event},
-            })
-            if attack_kind == AttackKind.USER_EXECUTION.value and technique_id == "T1204":
+        incident = snapshot.get("incident_forecast", {})
+        if incident.get("status") != "issued":
+            continue
+        position = {k: incident.get(k) for k in ("detected_step", "detected_time_seconds",
+                                                   "issued_step", "issued_time_seconds")}
+        interpretation = incident.get("interpretation", {})
+        recommendation = snapshot.get("arbitrator", {}).get("recommendation", {})
+        rules = []
+        cases.append({**position, "rules": rules, "target_ids": incident["target_ids"],
+                      "expected_consequences": incident["horizons"],
+                      "forcing_assumption": incident.get("forcing_assumption"),
+                      "probability_is_calibrated": interpretation.get("probability_is_calibrated", False),
+                      "recommended_action": recommendation.get("action"),
+                      "classifications": interpretation.get("classifications", []),
+                      "kill_chain": interpretation.get("kill_chain", []),
+                      "game_theory": incident.get("game_theory", {}),
+                      "steps_ru": recommendation.get("steps_ru", []),
+                      "response_stage": recommendation.get("response_stage"),
+                      "source_confirmed": snapshot.get("arbitrator", {}).get("trigger_card", {}).get("source_confirmed", False)})
+        for row in interpretation.get("classifications", []):
+            target = row["target_id"]
+            kind = row.get("kind")
+            technique = row.get("technique_id")
+            observations.append({**position, "classification_source": CLASSIFICATION_SOURCE,
+                                 "target_id": target, "level": row.get("level"), "attack_kind": kind,
+                                 "technique_id": technique, "technique_probabilities": row.get("technique_probabilities", {})})
+            if technique in mappings:
+                selector = ("technique_id", technique)
+            elif kind in known_kinds:
+                selector = ("attack_kind", kind)
+            else:
+                selector = None
+            if selector:
+                sigma_selectors.add(selector)
+                rules.append({"format": "Sigma", "file": "gnet9.yml", "id": _sigma_id(*selector),
+                              "target_id": target})
+            if kind == AttackKind.USER_EXECUTION.value and technique == "T1204":
                 has_user_execution_fixture = True
-            rate = event.get("effective_packet_rate_pps", 0)
-            if attack_kind == AttackKind.SYN_FLOOD.value and event.get("routes") and rate > 0:
-                address = model.graph.nodes[target].get("ip_address")
+                rules.append({"format": "YARA", "file": "gnet9.yar", "id": "gnet9_synthetic_user_execution",
+                              "sample": "user_execution_fixture.txt", "target_id": target})
+            if kind == AttackKind.SYN_FLOOD.value and technique == "T1499.001" and model is not None:
+                address = model.graph.nodes[target].get("ip_address") if target in model.graph else None
                 if address:
                     destination = str(ip_address(address))
-                    syn_rates[destination] = min(rate, syn_rates.get(destination, rate))
+                    sid = syn_ids.setdefault(destination, 9_000_001 + len(syn_ids))
+                    rules.append({"format": "Suricata", "file": "gnet9.rules", "sid": sid, "target_id": target})
 
+    playbook = {"schema_version": 1, "mode": "human_review", "incidents": cases}
+    (directory / "soc_playbook.json").write_text(json.dumps(playbook, ensure_ascii=False, indent=2,
+                                                           allow_nan=False) + "\n", encoding="utf-8")
     sigma = "\n---\n".join(
         _sigma_rule(field, value, mappings[value].mitre_url if field == "technique_id" else None)
         for field, value in sorted(sigma_selectors)
     )
     suricata = "".join(
-        _suricata_syn_rule(destination, rate, sid=9_000_001 + index)
-        for index, (destination, rate) in enumerate(sorted(syn_rates.items()))
+        _suricata_syn_rule(destination, DEMO_SYN_THRESHOLD_PPS, sid=sid) for destination, sid in syn_ids.items()
     )
     _write_optional(directory / "gnet9.yml", sigma)
     _write_optional(directory / "gnet9.rules", suricata)
@@ -93,18 +93,19 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
     _write_optional(yara_sample, USER_EXECUTION_FIXTURE if has_user_execution_fixture else "")
     manifest = {
         "scope": "simulation_review_only",
+        "playbook": {"file": "soc_playbook.json", "incident_count": len(cases)},
         "sigma": {
             "rule_count": len(sigma_selectors), "file": "gnet9.yml" if sigma else None,
             "input": "observations.jsonl" if observations else None,
             "semantics": "matches_gnet9_observed_hypotheses",
             "required_fields": ["classification_source", *sorted({field for field, _ in sigma_selectors})],
-            "observed_classification_sources": list(OBSERVED_CLASSIFICATION_SOURCES.values()),
-            "simulation_truth_classification_source": SIMULATED_EVENT_SOURCE,
+            "observed_classification_sources": [CLASSIFICATION_SOURCE],
         },
         "suricata": {
-            "rule_count": len(syn_rates), "file": "gnet9.rules" if suricata else None,
-            "semantics": "alert_only_at_simulated_syn_rates",
-            "syn_rate_thresholds_packets_per_second": syn_rates,
+            "rule_count": len(syn_ids), "file": "gnet9.rules" if suricata else None,
+            "semantics": "alert_only_demo_threshold_at_observed_target",
+            "threshold_basis": "illustrative_setting_not_measured_syn_rate",
+            "syn_rate_thresholds_packets_per_second": dict.fromkeys(syn_ids, DEMO_SYN_THRESHOLD_PPS),
         },
         "yara": {
             "rule_count": int(has_user_execution_fixture),
@@ -124,11 +125,14 @@ def _write_optional(path: Path, content: str) -> None:
         path.unlink(missing_ok=True)
 
 
+def _sigma_id(field: str, value: str) -> str:
+    return str(uuid5(NAMESPACE_OID, f"gnet9.sigma.{field}.{value}"))
+
+
 def _sigma_rule(field: str, value: str, mitre_url: str | None) -> str:
-    rule_id = uuid5(NAMESPACE_OID, f"gnet9.sigma.{field}.{value}")
+    rule_id = _sigma_id(field, value)
     reference = f"references:\n    - '{mitre_url}'\n" if mitre_url else ""
     tags = f"tags:\n    - 'attack.{value.lower()}'\n" if mitre_url else ""
-    sources = "".join(f"            - '{source}'\n" for source in OBSERVED_CLASSIFICATION_SOURCES.values())
     return (
         f"title: 'GNet9 Observation {value}'\n"
         f"id: '{rule_id}'\n"
@@ -143,7 +147,7 @@ def _sigma_rule(field: str, value: str, mitre_url: str | None) -> str:
         "    selection:\n"
         f"        {field}: '{value}'\n"
         "        classification_source:\n"
-        f"{sources}"
+        f"            - '{CLASSIFICATION_SOURCE}'\n"
         "    condition: 'selection'\n"
         "falsepositives:\n"
         "    - 'Допустимые отклонения с теми же признаками.'\n"

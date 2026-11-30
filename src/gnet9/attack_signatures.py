@@ -16,6 +16,7 @@ MITRE_T1110_001_ATTEMPTS_PER_SECOND = MITRE_T1110_001_APT28_MIN_ATTEMPTS_PER_HOU
 MITRE_AN0969_PACKET_RATE_PPS = 10_000
 MITRE_AN0988_VOLUME_BYTES = 1_000_000
 MITRE_AN0988_WINDOW_SECONDS = 300
+POWER_CONTROL_THRESHOLD = 0.18
 # Длительность окна в секундах, стратегия и аналитика с примером настройки.
 MITRE_OBSERVATION_WINDOWS = {
     "T1046": (60, "DET0376", "AN1057"),
@@ -260,7 +261,7 @@ def match_attack_signature(signals: dict, *, history: list[dict | None] | None =
     power_control = _signal(signals, "power_control_anomaly_ratio")
     voltage_sag = _signal(signals, "power_voltage_sag_ratio")
     values[SIGNATURE_COLUMNS.index("power_observation_ratio")] = max(
-        power_control / 0.18, voltage_sag / 0.02,
+        power_control / POWER_CONTROL_THRESHOLD, voltage_sag / 0.02,
     )
     masked = (values / SIGNATURE_SCALE) * SIGNATURE_MASK
     if volume_exceeded:

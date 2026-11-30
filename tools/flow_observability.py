@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from src.gnet9.attacks import active_attack_events, advance_power_runtime_state, observe_attack_precursors
+from src.gnet9.attacks import active_attack_events, advance_power_runtime_state
 from src.gnet9.dynamics import DynamicsConfig
 from src.gnet9.packet_simulator import simulate_packet_snapshot
 from src.gnet9.route_stress import SIGNALS, RouteStressMonitor, evaluate_route_stress
@@ -29,10 +29,10 @@ def packets_for_run(scenario, seed):
         params = dict(**options, step_count=config.step_count, seed=config.attack_seed, config=config)
         events = active_attack_events(model, config.attack_scenario, **params)
         events, runtime = advance_power_runtime_state(model, events, power, **options)
-        sensors = observe_attack_precursors(model, config.attack_scenario, **params)
         packet = simulate_packet_snapshot(model, **options, detail="summary", retain_flows=True,
-            attack_events=events, attack_precursors=sensors, attack_scenario=config.attack_scenario,
+            attack_events=events, attack_scenario=config.attack_scenario,
             power_runtime_state=runtime, routing=routing)
+        sensors = packet["attack_state"]["signature_observations"]
         yield step * 2, packet["flows"], packet["summary"]["observed_links"], sensors
 
 

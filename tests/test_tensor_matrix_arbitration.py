@@ -36,17 +36,20 @@ def test_factorised_kronecker_channel_matches_dense_numpy_kron_for_t0() -> None:
     assert report["factorised_parameter_count"] < report["dense_equivalent_parameter_count"]
 
 
-def test_arbitrator_exports_kvu_game_and_safe_sdn_intent() -> None:
+def test_arbitrator_compares_games_after_detection_and_records_operator_action() -> None:
     dynamics = simulate_stationary_dynamics(
         MODEL,
         DynamicsConfig(
-            step_count=2,
+            step_count=3,
             snapshot_detail="summary",
             packet_detail="summary",
             attack_scenario="mitre-demo",
         ),
     )
     snapshot = dynamics["snapshots"][-1]
+    pending = dynamics["snapshots"][2]
+    assert pending["incident_forecast"]["status"] == "pending" and not pending["incident_forecast"]["horizons"]
+    assert "game_theory" not in pending["arbitrator"]
     hierarchy = snapshot["arbitrator"]["critical_node_hierarchy"]
     assert hierarchy
     assert hierarchy[0]["gold_subscriber_count"] >= hierarchy[-1]["gold_subscriber_count"]

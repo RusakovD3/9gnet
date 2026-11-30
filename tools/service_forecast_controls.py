@@ -57,11 +57,11 @@ def run():
     base = [110]*10
     gradual = [115, 120, 125, 130, 135, 140]
     cases = {
-        "длинный предвестник": (base + gradual + [145,150,155,160], 6),
+        "постепенный рост задержки": (base + gradual + [145,150,155,160], 6),
         "такой же сигнал без нарушения": (base + gradual + [138,136,133,130], None),
-        "короткий сильный предвестник": (base + [120,140,165,170], 1),
+        "резкий рост задержки": (base + [120,140,165,170], 1),
         "легитимный всплеск": (base + [120,135,149,125,115], None),
-        "физический отказ без предвестника": (base + [180,178,175], 0),
+        "внезапный отказ": (base + [180,178,175], 0),
         "разрыв телеметрии": (base + gradual + [None,None,None,170,175,165], 6),
         "отложенный колебательный режим": (base + [127,117,137,129,148,135,153,143,161], 3),
     }
@@ -97,8 +97,8 @@ if __name__ == "__main__":
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
     from src.gnet9.dynamics_charts import _plot_service_forecast
     cases = {}
-    for outcome, scenario in (("hit", "длинный предвестник"), ("false_alarm", "такой же сигнал без нарушения"),
-                              ("miss", "физический отказ без предвестника")):
+    for outcome, scenario in (("hit", "постепенный рост задержки"), ("false_alarm", "такой же сигнал без нарушения"),
+                              ("miss", "внезапный отказ")):
         case = result["test_cases"][scenario]
         cases[outcome] = {**case["cases"][outcome], "impact_time_seconds": case["impact_time_seconds"]}
     _plot_service_forecast({"cases": cases, "step_seconds": 2}, args.output.with_suffix(".png"))

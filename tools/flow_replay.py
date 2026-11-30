@@ -44,7 +44,7 @@ class _Writer:
         self.stream = stream
         self.schemas = {}
 
-    def frame(self, time_seconds, nominal, flows, sensors):
+    def frame(self, time_seconds, nominal, flows, sensors, issue_forecast):
         added, rows = [], []
         for flow in flows:
             if flow.get("security_excluded_from_sla_accounting"):
@@ -68,12 +68,12 @@ class _Writer:
             queue = flow.get("transport_queue", {})
             rows.append([index, [flow.get(k) for k in FLOW_VALUES], [queue.get(k) for k in QUEUE_VALUES], values])
         self.stream.write(_json({"t": time_seconds, "nominal": nominal, "schemas": added, "rows": rows,
-                                 "route_sensors": sensors}) + "\n")
+                                 "route_sensors": sensors, "issue_forecast": issue_forecast}) + "\n")
 
 
 def _header(stream):
     data = json.loads(stream.readline())
-    if data.get("format") != "gnet9-flow-observations-v1":
+    if data.get("format") not in {"gnet9-flow-observations-v1", "gnet9-flow-observations-v2"}:
         raise ValueError("Неизвестный формат измерений")
     return data
 
@@ -83,7 +83,7 @@ def archive_info(path):
         return _header(stream)
 
 
-def observations(path, *, with_sensors=False):
+def observations(path, *, with_sensors=False, with_issue=False):
     """По одному кадру (время, пригодность к обучению, потоки), в порядке симуляции."""
     with gzip.open(path, "rt", encoding="utf8") as stream:
         info = _header(stream)
@@ -115,7 +115,12 @@ def observations(path, *, with_sensors=False):
                 flow["slo_evaluation"] = {"metrics": metrics}
                 flows.append(flow)
             sample = frame["t"], frame["nominal"], flows
-            yield (*sample, frame.get("route_sensors")) if with_sensors else sample
+            enabled = True if info["format"] == "gnet9-flow-observations-v1" else frame.get("issue_forecast")
+            if not isinstance(enabled, bool):
+                raise ValueError("В кадре архива отсутствует признак разрешения прогноза")
+            if with_sensors:
+                sample += (frame.get("route_sensors"),)
+            yield (*sample, enabled) if with_issue else sample
             count += 1
         raise ValueError("В архиве отсутствует завершающая запись")
 
@@ -130,8 +135,8 @@ def replay(path, forecaster=None):
     info = archive_info(path)
     if forecaster is None:
         forecaster = ServiceSLAForecaster(info["step_seconds"], retain_trace=True)
-    return [forecaster.observe(flows, time_seconds=t, nominal=nominal)
-            for t, nominal, flows in observations(path)]
+    return [forecaster.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=enabled)
+            for t, nominal, flows, enabled in observations(path, with_issue=True)]
 
 
 def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seconds=2, start_step=70,
@@ -145,7 +150,7 @@ def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seco
     config = DynamicsConfig(step_seconds=step_seconds, step_count=step_count, attack_start_step=start_step,
                             attack_seed=seed, attack_scenario=scenario, snapshot_detail="summary",
                             packet_detail="summary")
-    info = {"format": "gnet9-flow-observations-v1", "step_seconds": step_seconds, "step_count": step_count,
+    info = {"format": "gnet9-flow-observations-v2", "step_seconds": step_seconds, "step_count": step_count,
             "scenario": scenario, "seed": seed, "vary_demand": vary_demand, "start_step": start_step,
             "demand_seed": demand_seed if vary_demand else None, "records_route_sensors": True,
             "operator_version": OPERATOR_VERSION, "recorded_sensor_lag_steps": 0,
@@ -164,25 +169,28 @@ def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seco
             with io.TextIOWrapper(compressed, encoding="utf8", newline="\n") as stream:
                 stream.write(_json(info) + "\n")
                 writer = _Writer(stream)
-                nominal_at = {}
+                issued_at = {}
 
-                def capture(model, flows, *, time_seconds, nominal=True):
-                    nominal_at[time_seconds] = nominal
-                    view = original(model, flows, time_seconds=time_seconds, nominal=nominal)
+                def capture(model, flows, *, time_seconds, nominal=True, issue_forecast):
+                    issued_at[time_seconds] = nominal, issue_forecast
+                    view = original(model, flows, time_seconds=time_seconds, nominal=nominal, issue_forecast=issue_forecast)
                     _add_digest(digest, view)
                     return view
 
                 original_route = RouteStressMonitor.observe
-                def capture_route(monitor, flows, readings, *, time_seconds):
+                def capture_route(monitor, flows, readings, *, time_seconds, issue_forecast):
                     sensors = None if readings is None else [
                         {"sensor_node_id": row["sensor_node_id"],
                          "signals": {k: row["signals"][k] for k in SIGNALS if k in row.get("signals", {})}}
                         for row in readings if row.get("sensor_node_id")]
-                    writer.frame(time_seconds, nominal_at.pop(time_seconds), flows, sensors)
-                    return original_route(monitor, flows, readings, time_seconds=time_seconds)
+                    nominal, enabled = issued_at.pop(time_seconds)
+                    if enabled != issue_forecast:
+                        raise ValueError("Разрешения выдачи прогноза потока и маршрутного датчика различаются")
+                    writer.frame(time_seconds, nominal, flows, sensors, enabled)
+                    return original_route(monitor, flows, readings, time_seconds=time_seconds, issue_forecast=enabled)
 
                 def shifted(expected_count, *, node_id, step):
-                    # Тот же отложенный профиль, что и forecast_experiment --vary-demand.
+                    # Отдельный профиль спроса для проверки переноса.
                     factor = 1 + .12 * np.sin(2 * np.pi * step / 32)
                     return poisson_arrivals(factor * expected_count, node_id=node_id, step=step, seed=demand_seed)
 
@@ -208,10 +216,18 @@ def _footer(path):
     return json.loads(last)
 
 
+def _recorded_view(view, info):
+    if info["format"] == "gnet9-flow-observations-v1":
+        # В первой версии признак режима отсутствовал в подписанном представлении.
+        return {key: value for key, value in view.items() if key != "forecast_enabled"}
+    return view
+
+
 def verify(path, views):
     digest = hashlib.sha256()
+    info = archive_info(path)
     for view in views:
-        _add_digest(digest, view)
+        _add_digest(digest, _recorded_view(view, info))
     expected = _footer(path)["views_sha256"]
     if digest.hexdigest() != expected:
         raise ValueError(f"Прогноз отличается от версии или параметров при записи: "
@@ -221,9 +237,9 @@ def verify(path, views):
 
 def _with_lagged_sensors(frames, period):
     previous_time, previous_sensors = None, None
-    for t, nominal, flows, sensors in frames:
+    for t, nominal, flows, sensors, enabled in frames:
         delayed = previous_sensors if previous_time == t - period else None
-        yield t, nominal, flows, sensors, delayed
+        yield t, nominal, flows, sensors, enabled, delayed
         previous_time, previous_sensors = t, sensors
 
 
@@ -243,10 +259,12 @@ def _operator_views(path, variants, *, baseline=False):
     series = {name: [] for name in variants}
     if baseline:
         series["baseline"] = []
-    for t, nominal, flows, sensors, delayed in _with_lagged_sensors(observations(path, with_sensors=True), 2):
-        raw = forecaster.observe(flows, time_seconds=t, nominal=nominal)
-        _add_digest(raw_digest, raw)
-        issued = {key: monitor.observe(flows, delayed if key[1] else sensors, time_seconds=t)["operator_warnings"]
+    frames = observations(path, with_sensors=True, with_issue=True)
+    for t, nominal, flows, sensors, enabled, delayed in _with_lagged_sensors(frames, 2):
+        raw = forecaster.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=enabled)
+        _add_digest(raw_digest, _recorded_view(raw, info))
+        issued = {key: monitor.observe(flows, delayed if key[1] else sensors, time_seconds=t,
+                                       issue_forecast=enabled)["operator_warnings"]
                   for key, monitor in monitors.items()}
         _add_digest(issued_digest, issued[recorded])
         common = {k: raw[k] for k in ("time_seconds", "step_seconds", "services", "onsets",

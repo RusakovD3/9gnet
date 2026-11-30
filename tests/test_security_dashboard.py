@@ -7,12 +7,35 @@ import pytest
 from src.gnet9.security_dashboard import build_security_dashboard
 
 
-def snapshot(time, *, events=(), precursors=(), records=(), stage="observe", observations=()):
+def test_panel_text_and_status_colors_remain_readable_on_white():
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import to_rgb
+    from src.gnet9.security_panel import SecurityPanel
+    from src.gnet9.security_dashboard import ATTACK_COLORS, LEVEL_COLORS
+
+    def luminance(color):
+        components = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in to_rgb(color)]
+        return sum(a * b for a, b in zip(components, (.2126, .7152, .0722)))
+
+    fig = plt.figure()
+    try:
+        panel = SecurityPanel(fig, [snapshot(0), snapshot(2, events=[event()], stage="emergency")], lambda: None)
+        for index in (0, 1):
+            panel.update(index)
+            for axis in panel.axes.values():
+                assert all(luminance(patch.get_facecolor()) > .80 for patch in axis.patches)
+                assert all(luminance(t.get_color()) < .185 for t in axis.texts)
+        assert all(luminance(c) < .185 for c in (*ATTACK_COLORS.values(), *LEVEL_COLORS.values()))
+    finally:
+        plt.close(fig)
+
+
+def snapshot(time, *, events=(), stage="observe", observations=()):
     return {
         "time_seconds": time, "step_index": time // 2,
-        "attacks": {"events": list(events), "precursors": list(precursors),
+        "attacks": {"events": list(events),
                     "target_observations": list(observations)},
-        "koopman": {"forecast_entity_records": list(records)},
+        "koopman": {},
         "arbitrator": {"recommendation": {
             "response_stage": stage, "execution_mode": "human_only",
             "requires_human_action": stage in {"prepare", "protect", "emergency"},
@@ -24,16 +47,6 @@ def event(kind="dos", target="C1", event_id="A1", **extra):
     return {"attack_id": event_id, "kind": kind, "target_id": target,
             "ingress_nodes": ["RAN_A1"], "routes": [["RAN_A1", "A1", target]],
             "effective_offered_rate_mbps": 100, "effective_packet_rate_pps": 1000, **extra}
-
-
-def precursor(target="C1", **extra):
-    return {"sensor_node_id": target, "observed_source_node_ids": ["RAN_A1"],
-            "signals": {"scan_rate_pps": 12}, **extra}
-
-
-def record(kind="dos", target="C1"):
-    return {"observation_type": "precursor", "kind": kind, "target_id": target,
-            "source_ids": ["RAN_A1"]}
 
 
 def test_nominal_has_no_alarms_and_preserves_saved_recommendation():
@@ -65,25 +78,6 @@ def test_severity_reads_saved_stage_not_risk_threshold(stage, level):
     assert build_security_dashboard([current], 0)["severity"] == level
 
 
-def test_precursor_merges_with_observed_event_without_future_knowledge():
-    snapshots = [snapshot(0), snapshot(2, precursors=[precursor()], records=[record()], stage="prepare"),
-                 snapshot(4, events=[event()], stage="protect",
-                          observations=[{"target_id": "C1", "service_availability_ratio": 0.75}])]
-    before = deepcopy(snapshots)
-    warning = build_security_dashboard(snapshots, 1)
-    alarm = warning["alarms"][0]
-    assert alarm["phase"] == "precursor" and alarm["routes"] == []
-    assert alarm["kind"] == "dos" and alarm["source_ids"] == ["RAN_A1"]
-    assert alarm["chain"][1]["status"] == "unknown"
-    active = build_security_dashboard(snapshots, 2)
-    assert len(active["alarms"]) == 1
-    alarm = active["alarms"][0]
-    assert alarm["phase"] == "active"
-    assert alarm["first_seen_seconds"] == 2 and alarm["last_seen_seconds"] == 4
-    assert [item["status"] for item in alarm["chain"]] == ["observed", "current", "current", "unknown"]
-    assert snapshots == before
-
-
 def test_overlapping_types_have_distinct_colors_and_only_global_urgency():
     current = snapshot(4, events=[event(), event("dns_flood", "SRV_DATA", "A2"),
                                   event("brute_force", "C2", "A3")], stage="emergency")
@@ -92,14 +86,6 @@ def test_overlapping_types_have_distinct_colors_and_only_global_urgency():
     assert len({alarm["color"] for alarm in panel["alarms"]}) == 3
     assert panel["severity_counts"]["critical"] == 3
     assert {alarm["severity_scope"] for alarm in panel["alarms"]} == {"network"}
-
-
-def test_observation_gap_does_not_attach_old_precursor_to_new_attack():
-    snapshots = [snapshot(2, precursors=[precursor()], records=[record()]),
-                 snapshot(4), snapshot(6, events=[event()])]
-    active = next(a for a in build_security_dashboard(snapshots, 2)["alarms"] if a["phase"] == "active")
-    assert active["first_seen_seconds"] == 6
-    assert active["chain"][0]["status"] == "unknown"
 
 
 def test_reflected_ddos_distinguishes_query_initiators_from_response_ingress():
@@ -163,12 +149,6 @@ def test_non_packet_events_do_not_create_flood_paths(kind):
     assert not any("Мбит/с" in line or "пак./с" in line for line in alarm["evidence_lines"])
 
 
-def test_multiple_classified_precursors_at_one_sensor_stay_separate():
-    current = snapshot(2, precursors=[precursor()], records=[record(), record("dns_flood")])
-    alarms = build_security_dashboard([current], 0)["alarms"]
-    assert {alarm["kind"] for alarm in alarms} == {"dos", "dns_flood"}
-
-
 def test_power_recovery_and_absent_signal_do_not_mean_resolved():
     attack = event("power_attack", event_id="P1", routes=[], effective_offered_rate_mbps=0,
                    effective_packet_rate_pps=0)
@@ -198,23 +178,34 @@ def test_voltage_sag_is_not_outage_and_shared_sla_is_not_individual_damage():
     assert not any("SLA" in line for line in alarm["evidence_lines"])
 
 
-def test_future_snapshots_and_hidden_precursor_schedule_cannot_change_panel():
-    snapshots = [snapshot(0), snapshot(2, precursors=[precursor()], records=[record()]),
-                 snapshot(4, events=[event()])]
-    expected = build_security_dashboard(snapshots, 1)
-    altered = deepcopy(snapshots)
-    altered[2] = {"time_seconds": 999, "attacks": {"events": [event("power_attack", "SECRET")]}}
-    altered[1]["future_attack_schedule"] = [{"start_step": 1000, "target": "SECRET"}]
-    altered[1]["attacks"]["precursors"][0].update(
-        attack_id="SECRET", kind="power_attack", target_id="SECRET", temporal={"start_step": 1000})
-    assert build_security_dashboard(altered, 1) == expected
-
-
-def test_unclassified_precursor_is_not_classified_by_schedule():
-    current = snapshot(2, precursors=[precursor(kind="power_attack", attack_id="future")])
-    alarm = build_security_dashboard([current], 0)["alarms"][0]
-    assert alarm["kind"] == "unknown_degradation_or_attack"
-    assert alarm["routes"] == []
+def test_incident_panel_shows_detection_then_only_issued_hypotheses_and_their_level():
+    samples = [snapshot(t, events=[event("power_attack", target="SECRET", mitre_technique_id="T1529")])
+               for t in (2, 4, 6, 8)]
+    for step, sample in enumerate(samples):
+        sample["incident_forecast"] = {
+            "status": ("monitoring", "pending", "issued", "active")[step],
+            "target_ids": [] if step == 0 else ["C1"],
+            "detected_step": 2 if step in (1, 2) else None,
+            "pending_target_ids": ["C1"] if step == 1 else [],
+        }
+    samples[2]["incident_forecast"]["interpretation"] = {
+        "classifications": [{"target_id": "C1", "kind": "syn_flood", "technique_id": "T1499.001",
+                             "level": "L2", "mitre_technique_candidates": ["T1499.001"],
+                             "technique_probabilities": {"T1499.001": 0.75, "unknown": 0.25},
+                             "queue_evidence": {"mean_queue_packets": 8.0}}],
+        "kill_chain": [{"stage": "actions_on_objectives", "label_ru": "Цель", "status": "hypothesis",
+                        "level": "L2", "target_id": "C1", "technique_id": "T1499.001"}],
+    }
+    assert build_security_dashboard(samples, 0)["alarms"] == []
+    pending, = build_security_dashboard(samples, 1)["alarms"]
+    assert pending["target_id"] == "C1" and pending["mitre_technique_candidates"] == []
+    for index in (2, 3):
+        alarm, = build_security_dashboard(samples, index)["alarms"]
+        assert alarm["mitre_technique_ids"] == [] and alarm["mitre_technique_candidates"] == ["T1499.001"]
+        assert alarm["first_seen_seconds"] == 4 and alarm["last_seen_seconds"] == samples[index]["time_seconds"]
+        assert "L2" in " ".join(alarm["evidence_lines"])
+        assert any(stage["status"] == "hypothesis" and stage["level"] == "L2"
+                   for stage in alarm["classic_chain"])
 
 
 @pytest.mark.parametrize("index", [-1, 1])

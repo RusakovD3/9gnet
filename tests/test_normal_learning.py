@@ -61,7 +61,8 @@ def test_observed_threat_does_not_pollute_nominal_filter_memory():
                                          (2, [95., 800.], True), (3, [10., 100.], False)]:
         state = {**reference, "vector": vector}
         before = analyzer.kalman_filter.state.copy() if analyzer.kalman_filter else None
-        result = analyzer.analyze_step(model, state, attack_state={"events": [{"kind": "dos"}]} if observed_threat else {},
+        result = analyzer.analyze_step(model, state, attack_state={"signature_observations": [{"sensor_node_id": "C1",
+                "signals": {"syn_backlog_growth_ratio": 0.9}}]} if observed_threat else {},
                                       step_index=step, time_seconds=2 * step)["kalman_filter"]
         if observed_threat:
             assert not result["applied_to_nominal_observation"]
@@ -139,7 +140,7 @@ def test_normal_learning_uses_filtered_observations_and_keeps_sla():
         names = step["state_vector"]["metric_names"]
         assert "OBS.normal_arrival_rate_pps" in kalman["filtered_metric_names"]
         raw, filtered = kalman["raw_normalized_vector"], kalman["filtered_normalized_vector"]
-        for name in ("OBS.legitimate_loss_ratio", "OBS.gold_sla_compliance_ratio", "OBS.attack_rate_mbps"):
+        for name in ("OBS.legitimate_loss_ratio", "OBS.gold_sla_compliance_ratio", "OBS.authentication_failure_rate_per_second"):
             index = names.index(name)
             assert raw[index] == filtered[index]
 

@@ -49,7 +49,7 @@ class RouteStressMonitor:
         self.had_sensor_coverage = False
         self.last_time = None
 
-    def _delay_warnings(self, flow, metrics, adjacent, delays, time_seconds):
+    def _observe_delays(self, flow, metrics, adjacent, delays, time_seconds, issue_forecast):
         queue = flow.get("transport_queue", {})
         criteria = ("one_way_media_latency_ms",)
         if self.operator_version >= 3:
@@ -66,7 +66,8 @@ class RouteStressMonitor:
             extra = queue.get("additional_delay_ms")
             base = value - extra if extra is not None and isfinite(extra) and 0 <= extra <= value else None
             delays[key] = value, base
-            if not (adjacent and key in self.previous_delay and delay["compliant"] and flow.get("observed_dropped_packets", 0) > 0):
+            if not (issue_forecast and adjacent and key in self.previous_delay and delay["compliant"]
+                    and flow.get("observed_dropped_packets", 0) > 0):
                 continue
             previous, old_base = self.previous_delay[key]
             queue_measured = base is not None and old_base is not None
@@ -83,10 +84,11 @@ class RouteStressMonitor:
             if forecast > limit:
                 yield _next_step_warning(flow, criterion, delay, forecast, time_seconds, source, **details)
 
-    def observe(self, flows, precursor_observations, *, time_seconds):
+    def observe(self, flows, sensor_observations, *, time_seconds, issue_forecast=True):
+        """Запомнить текущие датчики, задержки и потери для следующего шага."""
         # Читаются только место измерения и три числовых канала.
         readings = {}
-        for sample in precursor_observations or ():
+        for sample in sensor_observations or ():
             sensor = sample.get("sensor_node_id")
             if not sensor:
                 continue
@@ -98,7 +100,7 @@ class RouteStressMonitor:
         rising = defaultdict(list)
         jumps = {}
         adjacent = self.last_time == time_seconds - self.period
-        if adjacent:
+        if issue_forecast and adjacent:
             for (sensor, channel), value in sorted(readings.items()):
                 previous = self.previous.get((sensor, channel))
                 if previous is not None and previous < value:
@@ -111,13 +113,13 @@ class RouteStressMonitor:
                     jumps[sensor] = {"sensor_id": sensor, "signal": channel,
                                      "previous": previous or 0., "current": value}
         self.previous, self.last_time = readings, time_seconds
-        self.had_sensor_coverage = precursor_observations is not None
+        self.had_sensor_coverage = sensor_observations is not None
 
         warnings, one_drop_only, sensor_only = [], [], []
         issued, delays, losses_now = [], {}, {}
         has_measurements = False
         new_projection = self.period == OPERATOR_PERIOD and self.operator_version >= 3
-        if new_projection:
+        if issue_forecast and new_projection:
             flows = tuple(flows)
             offers, queries, server_counts = flow_projection_inputs(flows, include_spread=self.operator_version >= 4)
         for flow in flows:
@@ -127,7 +129,7 @@ class RouteStressMonitor:
             service = flow.get("traffic_kind")
             client = flow.get("client_node") or flow.get("flow_id")
             if self.period == OPERATOR_PERIOD:
-                issued.extend(self._delay_warnings(flow, metrics, adjacent, delays, time_seconds))
+                issued.extend(self._observe_delays(flow, metrics, adjacent, delays, time_seconds, issue_forecast))
             if new_projection and "media_bitrate_kbps" in metrics:
                 metric = metrics["media_bitrate_kbps"]
                 packets = flow.get("packet_count", 0)
@@ -135,13 +137,14 @@ class RouteStressMonitor:
                 if packets > 0 and 0 <= lost <= packets and metric.get("compliant") is not None:
                     stream = service, client
                     losses_now[stream] = lost / packets
-                    past = self.previous_loss.get(stream) if adjacent else None
-                    rate = project_bitrate(flow, metric, past, losses_now[stream], offers)
-                    if rate:
-                        predicted, budget, inputs = rate
-                        issued.append(_next_step_warning(flow, "media_bitrate_kbps", metric, predicted,
-                            time_seconds, "group_demand_growing_loss", forecast_budget=budget, **inputs))
-            if new_projection and adjacent and "dns_timeout_ratio_percent" in metrics:
+                    if issue_forecast:
+                        past = self.previous_loss.get(stream) if adjacent else None
+                        rate = project_bitrate(flow, metric, past, losses_now[stream], offers)
+                        if rate:
+                            predicted, budget, inputs = rate
+                            issued.append(_next_step_warning(flow, "media_bitrate_kbps", metric, predicted,
+                                time_seconds, "group_demand_growing_loss", forecast_budget=budget, **inputs))
+            if issue_forecast and new_projection and adjacent and "dns_timeout_ratio_percent" in metrics:
                 metric = metrics["dns_timeout_ratio_percent"]
                 dns = project_dns_timeout(flow, metric, readings, queries, server_counts)
                 if dns:
@@ -157,7 +160,7 @@ class RouteStressMonitor:
                         or metric.get("unit") != "%"):
                     continue
                 has_measurements = True
-                if not self.horizon or not metric["compliant"]:
+                if not issue_forecast or not self.horizon or not metric["compliant"]:
                     continue
                 is_dns = criterion == "dns_timeout_ratio_percent"
                 count = flow.get("dns_queries" if is_dns else "packet_count", 0)
@@ -198,6 +201,7 @@ class RouteStressMonitor:
         self.previous_delay = delays
         self.previous_loss = losses_now
         return {"time_seconds": time_seconds, "step_seconds": self.period, "operator_warnings": issued,
+                "forecast_enabled": issue_forecast,
                 "has_measurements": has_measurements, "horizon_seconds": self.horizon,
                 "warnings": warnings, "one_drop_only": one_drop_only, "sensor_only": sensor_only}
 

@@ -104,7 +104,7 @@ def build_trigger_card(
     if decision_pressure <= observe_limit:
         action, stage = "OBSERVE", "observe"
     elif not confirmed:
-        action, stage = "OBSERVE_PRECURSOR", "confirm_observation"
+        action, stage = "VERIFY_INCIDENT", "confirm_observation"
     else:
         action = "RECOMMEND_REVIEW"
         stage = "prepare" if decision_pressure < protection_limit else "protect" if decision_pressure < emergency_limit else "emergency"
@@ -209,8 +209,16 @@ def evaluate_defense_game(
     threat_pressure: float,
     matrix_koopman_pressure: float,
     sla_tiers: list[dict[str, Any]] | None = None,
+    horizon_seconds: float = 20.0,
 ) -> dict[str, Any]:
-    """Сравнить минимальные выигрыши рекомендаций при трёх заданных нагрузках."""
+    """Вычесть CAPEX и OPEX за горизонт из выигрыша при трёх нагрузках.
+
+    CAPEX — разовая стоимость дополнительной ёмкости средств мониторинга,
+    OPEX — работа аналитика и эксплуатация за секунду модельного времени.
+    Пример для RECOMMEND_REVIEW за 20 с: (4 + 0,40 × 20) / 100 = 0,12.
+    """
+    if not math.isfinite(horizon_seconds) or horizon_seconds <= 0:
+        raise ValueError("Горизонт оценки затрат должен быть положительным и конечным")
     hierarchy = critical_node_hierarchy(model, limit=100)
     max_gold = max((row["gold_subscriber_count"] for row in hierarchy), default=0)
     target_rows = []
@@ -245,15 +253,27 @@ def evaluate_defense_game(
         1.0,
         max(float(threat_pressure), 0.35 * float(matrix_koopman_pressure), sla_risk or 0.0),
     )
+    # Относительно штатного мониторинга: эффект меры, разовые баллы,
+    # баллы в секунду. Коэффициенты заданы для сравнения вариантов стенда.
+    budget_points = 100.0
     defender_actions = (
-        ("OBSERVE", 0.00, 0.00),
-        ("OBSERVE_PRECURSOR", 0.12, 0.025),
-        ("RECOMMEND_REVIEW", 0.58, 0.12),
-        ("REVIEW_CONFIRMED_SOURCES", 0.76, 0.23),
+        ("OBSERVE", 0.00, 0.0, 0.0),
+        ("VERIFY_INCIDENT", 0.12, 0.0, 0.125),
+        ("RECOMMEND_REVIEW", 0.58, 4.0, 0.40),
+        ("REVIEW_CONFIRMED_SOURCES", 0.76, 8.0, 0.75),
     )
     attacker_actions = (("MAINTAIN", 0.72), ("ESCALATE", 1.00), ("DISTRIBUTE", 0.88))
     matrix: list[dict[str, Any]] = []
-    for defense_name, effectiveness, action_cost in defender_actions:
+    costs = {}
+    for defense_name, effectiveness, capex, opex_rate in defender_actions:
+        opex = opex_rate * horizon_seconds
+        total_cost = capex + opex
+        action_cost = total_cost / budget_points
+        costs[defense_name] = {
+            "capex_points": capex, "opex_points_per_second": opex_rate,
+            "opex_points": opex, "total_cost_points": total_cost,
+            "normalized_cost": action_cost,
+        }
         for attack_name, attack_multiplier in attacker_actions:
             damage = min(
                 1.0,
@@ -284,7 +304,7 @@ def evaluate_defense_game(
             pure_equilibria.append(cell)
     worst_case = {
         action: min(item["defender_payoff"] for item in matrix if item["defender_action"] == action)
-        for action, _, _ in defender_actions
+        for action in costs
     }
     wald_action = max(worst_case, key=worst_case.get)
     selected = min(
@@ -300,6 +320,13 @@ def evaluate_defense_game(
             "Порядок проверки услуг человеком задаётся отдельно."
         ),
         "scenario_multipliers": dict(attacker_actions),
+        "economics": {
+            "horizon_seconds": horizon_seconds, "unit": "model_cost_points",
+            "budget_points": budget_points, "costs_by_action": costs,
+            "assumption_ru": "При принятии меры разово учитывается дополнительная ёмкость "
+                             "средств наблюдения и за весь горизонт оплачивается работа. "
+                             "Цены и эффективность заданы в условных единицах стенда.",
+        },
         "target_rows": target_rows,
         "target_criticality": round(target_criticality, 6),
         "threat_pressure": round(effective_threat, 6),
@@ -308,6 +335,10 @@ def evaluate_defense_game(
         "payoff_matrix": matrix,
         "pure_nash_equilibria": pure_equilibria,
         "wald_maximin": {"action": wald_action, "worst_payoff_by_action": worst_case},
+        "minimax_loss": {
+            "action": wald_action, "value": round(1.0 - worst_case[wald_action], 6),
+            "worst_loss_by_action": {key: round(1.0 - value, 6) for key, value in worst_case.items()},
+        },
         "equilibrium_found": bool(pure_equilibria),
         "selection_mode": "wald_maximin_fixed_load_scenarios",
         "selected": selected,
@@ -364,11 +395,9 @@ def build_state_vector(
         for item in attacks.get("sla_restoration", {}).get("tiers", [])
     }
     observed_names = [
-        "OBS.attack_active_count", "OBS.attack_intensity_ratio", "OBS.attack_rate_mbps",
         "OBS.legitimate_loss_ratio", "OBS.legitimate_delivery_ratio",
-        "OBS.impacted_gold_flow_count", "OBS.gold_sla_compliance_ratio",
+        "OBS.gold_sla_compliance_ratio",
         "OBS.maximum_target_utilization_percent",
-        "OBS.precursor_count", "OBS.precursor_confidence",
         "OBS.suspicious_source_count", "OBS.source_entropy_ratio",
         "OBS.scan_rate_pps", "OBS.traffic_acceleration_ratio",
         "OBS.syn_backlog_growth_ratio", "OBS.power_control_anomaly_ratio",
@@ -385,16 +414,10 @@ def build_state_vector(
         "OBS.gold_delivery_ratio", "OBS.silver_delivery_ratio", "OBS.bronze_delivery_ratio",
     ]
     observed_vector = [
-        float(attacks.get("active_count", 0.0)),
-        float(attacks.get("maximum_intensity_ratio", 0.0)),
-        float(attacks.get("attack_rate_mbps", 0.0)),
         float(attacks.get("legitimate_loss_ratio", traffic.get("observed_loss_ratio", 0.0))),
         float(attacks.get("legitimate_delivery_ratio", 1.0)),
-        float(attacks.get("impacted_gold_flow_count", 0.0)),
         float(attacks.get("gold_sla_compliance_ratio", 1.0)),
         float(attacks.get("maximum_target_utilization_percent", 0.0)),
-        float(attacks.get("precursor_count", 0.0)),
-        float(attacks.get("precursor_confidence", 0.0)),
         float(attacks.get("suspicious_source_count", 0.0)),
         float(attacks.get("source_entropy_ratio", 0.0)),
         float(attacks.get("scan_rate_pps", 0.0)),
@@ -472,21 +495,13 @@ def remap_pressure_from_tensors(
 
 def _attack_signals(observation: dict[str, Any]) -> dict[str, float]:
     attacks = observation.get("attacks", {})
-    active_count = float(attacks.get("active_count", 0.0))
-    intensity = float(attacks.get("maximum_intensity_ratio", 0.0))
-    resource = float(attacks.get("target_resource_pressure", 0.0))
+    utilization = float(attacks.get("maximum_target_utilization_percent", 0.0)) / 100.0
     loss = float(attacks.get("legitimate_loss_ratio", 0.0))
     gold_compliance = float(attacks.get("gold_sla_compliance_ratio", 1.0))
-    precursor_confidence = float(attacks.get("precursor_confidence", 0.0))
-    attack_pressure = max(resource, intensity * 0.65, min(1.0, loss * 4.0), 1.0 - gold_compliance)
+    attack_pressure = min(1.0, max(0.0, utilization, loss * 4.0, 1.0 - gold_compliance))
     return {
-        "attack_active_count": active_count,
-        "attack_intensity_ratio": intensity,
         "attack_pressure": round(attack_pressure, 6),
         "gold_sla_compliance_ratio": gold_compliance,
-        "precursor_active_count": float(attacks.get("precursor_count", 0.0)),
-        "precursor_confidence": precursor_confidence,
-        "early_warning_pressure": round(precursor_confidence, 6),
     }
 
 

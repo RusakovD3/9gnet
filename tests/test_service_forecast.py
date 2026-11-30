@@ -106,6 +106,52 @@ def test_integration_summary_and_flows_use_same_480_observations():
         assert len(services) == 6 and sum(row["assessed_flows"] for row in services.values()) == 480
 
 
+def test_real_service_and_route_forecasts_are_issued_only_after_incident_detection():
+    from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
+    from src.gnet9.topology_builder import GNetBaselineBuilder
+
+    run = simulate_stationary_dynamics(GNetBaselineBuilder().build(), DynamicsConfig(
+        attack_scenario="mitre-demo", attack_seed=42, step_seconds=2, step_count=12,
+        snapshot_detail="summary", packet_detail="summary"), compact_traffic_history=True)
+    snapshots = run["snapshots"]
+    assert {s["incident_forecast"]["status"] for s in snapshots} == {"monitoring", "pending", "issued", "active"}
+    warning_keys = ("warnings", "operator_warnings", "route_stress_warnings")
+    for snapshot in snapshots:
+        incident, view = snapshot["incident_forecast"], snapshot["service_sla_forecast"]
+        assert view["forecast_enabled"] == (incident["status"] == "issued")
+        assert sum(row["assessed_flows"] for row in view["services"].values()) == 480
+        if not view["forecast_enabled"]:
+            assert all(not view[key] for key in warning_keys)
+            assert all(row["earliest_koopman_warning"] is None for row in view["services"].values())
+        else:
+            assert incident["issued_step"] == incident["detected_step"] + 1
+            assert all(w["issue_time_seconds"] == snapshot["time_seconds"] for key in warning_keys for w in view[key])
+    assert all(any(s["service_sla_forecast"][key] for s in snapshots) for key in warning_keys)
+    assert snapshots[2]["incident_forecast"]["status"] == "pending" and snapshots[2]["service_sla_forecast"]["onsets"]
+
+
+def test_paused_flow_forecast_keeps_healthy_training_and_skips_projection(monkeypatch):
+    import src.gnet9.service_forecast as sla
+    import src.gnet9.route_stress as route
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Проекция запущена при выключенной выдаче")
+
+    model = ServiceSLAForecaster(2)
+    monitor = route.RouteStressMonitor(2)
+    with monkeypatch.context() as patch:
+        patch.setattr(sla, "_crossing", unexpected)
+        patch.setattr(sla, "_route_delay_drift", unexpected)
+        patch.setattr(route, "flow_projection_inputs", unexpected)
+        for i, value in enumerate((2., 4., 6.)):
+            flows = [_flow(value)]
+            assert not model.observe(flows, time_seconds=2*i, issue_forecast=False)["warnings"]
+            assert not monitor.observe(flows, [], time_seconds=2*i, issue_forecast=False)["operator_warnings"]
+    first = model.observe([_flow(8.)], time_seconds=6, issue_forecast=True)
+    w = next(w for w in first["warnings"] if w["method"] == "koopman")
+    assert (w["training_pairs_used"], w["predicted_value"], w["target_time_seconds"]) == (1, 12., 10)
+
+
 def test_rate_projected_demand_and_delivered_value_share_the_same_future_budget():
     model = ServiceSLAForecaster(2)
 
