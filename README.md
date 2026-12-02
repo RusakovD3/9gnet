@@ -126,7 +126,7 @@ python -m venv .venv
 | `python main.py --attack-scenario mitre-demo` | 18 фиксированных эпизодов, включая DoS и DDoS для SYN и DHCP. [Полный перечень](doc/full_project_explanation_ru.md#сценарии-атак-и-датчики) | 45 переходов по 5 с = 225 с |
 | `python main.py --attack-scenario predictive-demo` | Обучение на норме, наблюдение инцидентов и прогноз последствий | 160 переходов по 2 с = 320 с; первая атака на шаге 70 |
 | `python main.py --dynamics-steps 0` | Только `t0`, без последующих переходов | 0 с |
-| `python main.py --no-packet-simulation` | Состояния без расчёта пакетных потоков | По выбранным шагам; для обзора структуры, без атак |
+| `python main.py --no-packet-simulation` | Состояния без расчёта пакетных потоков. В обычном режиме сохраняется одна карта топологии | По выбранным шагам; для обзора структуры, без атак |
 
 Время модели отличается от времени ожидания расчёта на компьютере.
 Есть `t0` и ещё N переходов: при `--dynamics-steps 100` получается 101 снимок.
@@ -286,7 +286,7 @@ python tools/forecast_experiment.py --scenario predictive-demo --start-step 12 -
 
 | Режим | Каталог | Что сохраняется |
 |---|---|---|
-| Обычный | `output/` | Компактный отчёт в Markdown и JSON, журнал CSV, десять графиков и карта сети |
+| Обычный | `output/` | Краткий отчёт, JSON, журнал CSV, карта сети и четыре графика. Если Купман выпустил прогноз, появится ещё один график с его проверкой |
 | `--reports-only` | `output/reports/` | Компактный отчёт в обоих форматах и журнал CSV |
 | `--detailed-output` | `output/details/` | Расширенный отчёт, журнал, графики и карты, снимки, пошаговые пояснения и справочники |
 | `--reports-only --detailed-output` | `output/reports/details/` | Расширенный отчёт, журнал, снимки и пошаговые пояснения |
@@ -323,21 +323,22 @@ Import-Csv -LiteralPath .\output\step_log.csv |
 
 | Файл | Что читать |
 |---|---|
-| `run_summary.md`, `run_summary.json` | Раздел `consequence_forecast` содержит выданные траектории и сравнение с будущим измерением. Рядом приведены SLA и рекомендация |
+| `run_summary.md`, `run_summary.json` | В начале отчёта видны состояние эталона, худший шаг для каждого класса SLA и приоритетная рекомендация. В JSON раздел `consequence_forecast` содержит траектории и последующие измерения |
 | `step_log.csv` | Для каждого шага указаны время, состояние прогноза, шаг сигнала и шаг выдачи, обычный и атакующий трафик, доля доставленных обычных пакетов, SLA классов и решение арбитра |
-| `charts/koopman_consequences.png`, `charts/lyapunov_growth.png` | Прогнозируемые последствия и наблюдаемое изменение меры Ляпунова |
+| `charts/koopman_consequences.png` | Загрузка целей и качество Gold после выпуска прогноза |
 | `charts/incident_overview.png` | Прогноз последствий, доставка пакетов и выполнение SLA на одной оси секунд |
-| `charts/native_traffic.png`, `charts/attack_traffic.png` | Обычные поступления Пуассона и пакетная интенсивность каждого эпизода |
-| `charts/sla_by_class.png`, `charts/attacked_node_sla.png` | Соблюдение SLA по классам и по атакованным узлам |
-| `charts/event_timeline.png`, `charts/arbitrator_signals.png` | Хронология обучения, обычного трафика и атак; отдельно — сигналы арбитра |
+| `charts/sla_by_class.png` | Выполнение SLA по классам |
+| `charts/event_timeline.png` | Хронология обучения и наблюдаемых событий |
 | `charts/capacity_bottlenecks.png` | Восемь линий с наибольшей нагрузкой, их пики и шаг достижения |
-| `charts/network_topology.png` | Схема сети с группами абонентов, узлами доступа и ядром |
+| `charts/network_topology.png` | Оборудование, услуги и число абонентов у каждого узла доступа. Пунктирным кольцом отмечена цель первого выпущенного прогноза. Для цели-абонента кольцо выделяет её узел доступа, а подпись указывает абонента |
 | `detection_rules/soc_playbook.json`, `detection_rules/manifest.json` | План SOC по выпущенным прогнозам и перечень применимых правил |
 
 Для подробных исходных данных добавьте `--detailed-output`. Файлы этого прогона записываются отдельно в `details/`.
 
 | Дополнительный файл | Содержимое |
 |---|---|
+| `charts/native_traffic.png`, `charts/attack_traffic.png` | Обычные поступления Пуассона и пакетная интенсивность эпизодов |
+| `charts/lyapunov_growth.png`, `charts/arbitrator_signals.png`, `charts/attacked_node_sla.png` | Изменение меры Ляпунова, сигналы арбитра и выполнение SLA у затронутых узлов |
 | `network_dynamics.json` | Снимки и оценки модели за весь прогон |
 | `algorithm_dialogue.md`, `algorithm_dialogue.json` | Пояснения расчётов по шагам |
 | `charts/network_levels.png`, `charts/ip_address_map.png` | Схема уровней и план адресации |
@@ -361,7 +362,7 @@ Import-Csv -LiteralPath .\output\step_log.csv |
 |---|---|
 | `debug/process_flow.png`, `debug/runtime_call_graph.png`, `debug/runtime_trace.json`, `debug/process_flow.json` | Диагностика при `--debug-diagram` или `--show-debug` |
 
-На карте сети можно проследить маршрут `SRV_MEDIA → C1 → A1 → RAN1 → M1_01` от медиасервера через ядро, агрегацию и радиодоступ к мобильному абоненту. Золотое кольцо выделяет оборудование, важное для обслуживания Gold. В основном документе разобраны все фигуры, цвета, подписи серверов, услуг и групп. [Как читать карту сетевых устройств](doc/full_project_explanation_ru.md#как-читать-карту-сетевых-устройств)
+На обзорной карте можно проследить маршрут от медиасервера через `C1` и `A1` до группы `RAN1`. В окне `--show-window` виден и конечный абонент `M1_01`. Золотое кольцо выделяет оборудование, важное для обслуживания Gold. [Как читать карту сетевых устройств](doc/full_project_explanation_ru.md#как-читать-карту-сетевых-устройств)
 
 Большой JSON начинается с `export_metadata` (версия и единицы представления)
 и `result_summary` (краткий итог). Каждый снимок занимает одну строку массива

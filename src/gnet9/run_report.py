@@ -9,8 +9,8 @@ from importlib import metadata
 from pathlib import Path
 
 from .constants import (ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
-                        DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES,
-                        NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES, SLA_COMPLIANCE_METRICS)
+                        DETAILED_MAP_FILES, NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES,
+                        SLA_COMPLIANCE_METRICS, dynamics_chart_files)
 from .decision_dialogue import describe_defense_choice
 from .flow_details import TRAFFIC_LABELS
 from .incident_analysis import observed_target_loads
@@ -174,6 +174,8 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
     if not detailed_output and highlight is not None:
         action_snapshots = [action_snapshots[highlight]]
         highlight = 0
+    forecast = evaluate_consequences(snapshots)
+    charts = dynamics_chart_files(dynamics, detailed=detailed_output)
     return {
         "schema_version": 3,
         "scope": "offline_simulation_not_independent_external_validation",
@@ -196,7 +198,7 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
             "acceptance_flags_available": acceptance_available,
             "updated_rule_applies_from_next_step": True,
         },
-        "consequence_forecast": evaluate_consequences(snapshots),
+        "consequence_forecast": forecast,
         "sla": {
             "weighted_time_mean_ratio": _number(dynamics.get("sla_resilience", {}).get("time_mean")),
             "weighted_minimum_ratio": _number(dynamics.get("sla_resilience", {}).get("minimum")),
@@ -233,8 +235,8 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
                   **({"complete_result": "network_dynamics.json", "decisions": "algorithm_dialogue.md"}
                      if detailed_output else {}),
                   **({key: f"charts/{name}" for key, name in
-                      (DYNAMICS_CHART_FILES | {"network": NETWORK_MAP_FILE}).items()} if include_charts else {}),
-                  **({key: f"charts/{name}" for key, name in (DETAILED_CHART_FILES | DETAILED_MAP_FILES).items()}
+                      (charts | {"network": NETWORK_MAP_FILE}).items()} if include_charts else {}),
+                  **({key: f"charts/{name}" for key, name in DETAILED_MAP_FILES.items()}
                      if include_charts and detailed_output else {})},
     }
 
@@ -347,6 +349,42 @@ def export_run_summary(dynamics, directory: Path):
     return write_run_summary(build_run_summary(dynamics), directory)
 
 
+def _operator_overview(summary):
+    if summary["config"].get("include_packet_simulation") is False:
+        return ["Пакетный расчёт отключён. В этом режиме доступны структура сети и состояния модели."]
+    lines = ["## Качество услуг", "", f"Средняя взвешенная доля выполнения SLA: {_display(summary['sla']['weighted_time_mean_ratio'], percent=True)}.",
+              "", "| Класс | Худшее выполнение SLA | Шаг / время, с | Выполнили / учтены | Охват требований¹ |",
+              "|---|---:|---:|---:|---:|"]
+    for grade, label in (("gold", "Золотой"), ("silver", "Серебряный"), ("bronze", "Бронзовый")):
+        row = summary["sla"]["by_class"][grade]
+        lines.append(f"| {label} | {_display(row['minimum_compliance_ratio'], percent=True)} "
+            f"| {_display(row['worst_step'])} / {_display(row.get('worst_time_seconds'))} "
+            f"| {_display(row['compliant_flows_at_worst_step'])} / "
+            f"{_display(row['accounted_flows_at_worst_step'])} | "
+            f"{_display(row['assessment_coverage_ratio_at_worst_step'], percent=True)} |")
+    lines += ["", "¹ Средняя по потокам доля обязательных требований, которые удалось проверить на указанном шаге."]
+    exception = summary["sla"].get("first_gold_disadvantage")
+    if exception:
+        lines += ["", f"Впервые золотой класс уступил другому классу во время воздействия "
+                  f"на шаге {exception['step_index']} ({exception['time_seconds']} с)."]
+    lines += ["", "## Решение для оператора", ""]
+    if summary["recommendations"]:
+        item = summary["recommendations"][summary.get("highlighted_recommendation_index", 0)]
+        stage = RESPONSE_STAGE_DISPLAY_NAMES.get(item.get("response_stage"), "проверка")
+        targets = ", ".join(item.get("target_ids", ())) or "не определены"
+        lines += [f"**Шаг {item['step_index']} · {item['time_seconds']} с · {stage}.** "
+                  f"Наблюдаемые цели — {targets}.", ""]
+        primary_action = item.get("primary_action_ru") or next(iter(item.get("steps_ru", ())), None)
+        if primary_action:
+            lines.append(primary_action)
+        if item.get("gold_path_review_ru"):
+            lines.append(item["gold_path_review_ru"])
+        lines += ["", "[План действий по инцидентам](detection_rules/soc_playbook.json) · [Журнал всех шагов](step_log.csv)."]
+    else:
+        lines.append("Сигналов, требующих защитных действий человека, не было.")
+    return lines
+
+
 def write_run_summary(summary, directory: Path):
     directory.mkdir(parents=True, exist_ok=True)
     json_path, text_path = directory / "run_summary.json", directory / "run_summary.md"
@@ -356,7 +394,16 @@ def write_run_summary(summary, directory: Path):
         f"Сценарий: `{summary['config'].get('attack_scenario', 'не указан')}`. "
         f"Период наблюдений: {_display(summary['observation']['first_time_seconds'])}–"
         f"{_display(summary['observation']['last_time_seconds'])} с.", ""]
-    lines += ["## Последствия обнаруженных инцидентов", ""]
+    t0 = {True: "исправен", False: "проверка выявила нарушения"}.get(summary["observation"]["ideal_t0_ok"], "нет данных")
+    lines += [f"Эталон `t0` — {t0}. Снимков — {summary['observation']['snapshot_count']}. "
+              f"Прогнозов последствий — {prediction['issued_count']}.", ""]
+    overview_links = [f"[{label}]({summary['files'][key]})"
+                      for key, label in (("overview", "Потери, доставка и SLA"), ("network", "Карта сети"))
+                      if key in summary["files"]]
+    if overview_links:
+        lines += [" · ".join(overview_links), ""]
+    lines += _operator_overview(summary)
+    lines += ["", "## Последствия обнаруженных инцидентов", ""]
     if not prediction["issued_count"]:
         lines.append("За время наблюдения прогноз последствий не выпущен.")
     else:
@@ -396,7 +443,8 @@ def write_run_summary(summary, directory: Path):
                              f"Чистых равновесий Нэша — {len(game.get('pure_nash_equilibria', []))}. "
                              f"Разовые затраты (CAPEX) — {_display(costs.get('capex_points'))}, "
                              f"текущие за горизонт (OPEX) — {_display(costs.get('opex_points'))} условных единиц.")
-            lines += [f"- {action}" for action in record["recommendation"].get("steps_ru", [])]
+            if "complete_result" in summary["files"]:
+                lines += [f"- {step}" for step in record["recommendation"].get("steps_ru", [])]
             lines.append("")
         lines += ["</details>", "", "<details>", "<summary>Ошибки по каждому горизонту и показателю</summary>", "",
                   "Средняя абсолютная ошибка (MAE) приведена в единицах показателя. "
@@ -420,35 +468,6 @@ def write_run_summary(summary, directory: Path):
                   f"Подтверждено {at_issue_horizon['hits']} из {at_issue_horizon['onsets']} начал нарушений "
                   f"по потокам. Ложных предупреждений — {at_issue_horizon['false_alarms']}, "
                   f"с незавершённым окном проверки — {at_issue_horizon['censored']}."]
-    lines += ["", f"Средняя взвешенная доля выполнения SLA: {_display(summary['sla']['weighted_time_mean_ratio'], percent=True)}.",
-              "", "| Класс | Худшее выполнение SLA | Шаг | Выполнили / учтены | Охват требований¹ |",
-              "|---|---:|---:|---:|---:|"]
-    for grade, label in (("gold", "Золотой"), ("silver", "Серебряный"), ("bronze", "Бронзовый")):
-        row = summary["sla"]["by_class"][grade]
-        lines.append(f"| {label} | {_display(row['minimum_compliance_ratio'], percent=True)} "
-            f"| {_display(row['worst_step'])} | {_display(row['compliant_flows_at_worst_step'])} / "
-            f"{_display(row['accounted_flows_at_worst_step'])} | "
-            f"{_display(row['assessment_coverage_ratio_at_worst_step'], percent=True)} |")
-    lines += ["", "¹ Средняя по потокам доля обязательных требований, которые удалось проверить на указанном шаге."]
-    exception = summary["sla"].get("first_gold_disadvantage")
-    if exception:
-        lines += ["", f"Впервые золотой класс уступил другому классу во время воздействия "
-                  f"на шаге {exception['step_index']} ({exception['time_seconds']} с)."]
-    lines += ["", "## Решение для оператора", ""]
-    if summary["recommendations"]:
-        item = summary["recommendations"][summary.get("highlighted_recommendation_index", 0)]
-        stage = RESPONSE_STAGE_DISPLAY_NAMES.get(item.get("response_stage"), "проверка")
-        targets = ", ".join(item.get("target_ids", ())) or "не определены"
-        lines += [f"**Шаг {item['step_index']} · {item['time_seconds']} с · {stage}.** "
-                  f"Наблюдаемые цели — {targets}.", ""]
-        primary_action = item.get("primary_action_ru") or next(iter(item.get("steps_ru", ())), None)
-        if primary_action:
-            lines.append(primary_action)
-        if item.get("gold_path_review_ru"):
-            lines.append(item["gold_path_review_ru"])
-        lines += ["", "Полный план действий для каждого шага доступен в [журнале](step_log.csv)."]
-    else:
-        lines.append("Сигналов, требующих защитных действий человека, не было.")
     lines += ["", "<details>", "<summary>Проверка прогноза, обучение и наблюдённые события</summary>", "",
               f"За весь прогон принято исправных переходов — {_display(training['accepted_transitions_total'])}. "
               f"До первого сигнала — {_display(training['accepted_transitions_before_first_detection'])}."]
@@ -472,13 +491,14 @@ def write_run_summary(summary, directory: Path):
         lines += ["[Уровни сети](charts/network_levels.png) · [План адресации](charts/ip_address_map.png) · "
                   "[Потоки на карте](charts/service_flow_map.png) · [Панель безопасности](charts/security_dashboard.png)",
                   "", "[Нагрузка линий](charts/link_utilization.png) · [Ресурсы узлов](charts/resource_utilization.png)", ""]
-    if "koopman" in summary["files"]:
-        lines += ["[Топология сети](charts/network_topology.png) · "
-                  "[Прогноз, доставка и качество услуг на одной шкале времени](charts/incident_overview.png)", "",
-                  "[Купман](charts/koopman_consequences.png) · [Ляпунов](charts/lyapunov_growth.png) · "
-                  "[Хронология](charts/event_timeline.png) · [Арбитр](charts/arbitrator_signals.png)", "",
-                  "[Обычный трафик](charts/native_traffic.png) · [Трафик атак](charts/attack_traffic.png) · "
-                  "[SLA сети](charts/sla_by_class.png) · [SLA атакованных узлов](charts/attacked_node_sla.png)", "",
-                  "[Линии с наибольшей предложенной нагрузкой](charts/capacity_bottlenecks.png)", ""]
+    chart_labels = {
+        "sla": "Выполнение SLA по классам", "timeline": "Хронология",
+        "capacity": "Наиболее загруженные линии", "koopman": "Прогноз Купмана по целям и Gold",
+        "lyapunov": "Ляпунов", "arbitrator": "Арбитр", "native_traffic": "Обычный трафик",
+        "attack_traffic": "Трафик атак", "target_sla": "SLA атакованных узлов",
+    }
+    for key, label in chart_labels.items():
+        if key in summary["files"]:
+            lines.append(f"- [{label}]({summary['files'][key]})")
     text_path.write_text("\n".join(lines), encoding="utf-8")
     return summary

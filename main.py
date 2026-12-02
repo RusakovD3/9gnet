@@ -330,10 +330,14 @@ def export_stationary_dynamics(
     packet_detail: str | None = None,
     include_charts: bool = True,
     detailed_output: bool = True,
+    compact_traffic_history: bool = False,
 ) -> dict[str, Any]:
-    """Simulate once, export the selected detail and retain runtime flows."""
+    """Keep the flow history required by the requested export and its visualizations."""
+    compact_summary = packet_detail == "summary" and (
+        not include_charts or (compact_traffic_history and not detailed_output)
+    )
     dynamics = simulate_stationary_dynamics(
-        model, config, compact_traffic_history=not include_charts and packet_detail == "summary",
+        model, config, compact_traffic_history=compact_summary,
     )
     export_detail = packet_detail or str(dynamics.get("config", {}).get("packet_detail", "sample"))
     if detailed_output:
@@ -627,7 +631,9 @@ def _export_charts(model, dynamics, flow_snapshots, output_dir: Path, *, detaile
     directory = output_dir / "charts"
     diagrams = GNetVisualizer(model)
     charts["network"] = directory / NETWORK_MAP_FILE
-    diagrams.draw_network_logic(charts["network"])
+    first_forecast = next((s["incident_forecast"] for s in dynamics["snapshots"]
+                           if s.get("incident_forecast", {}).get("status") == "issued"), None)
+    diagrams.draw_network_logic(charts["network"], forecast=first_forecast)
     if detailed:
         from src.gnet9.address_visualizer import draw_ip_address_map
         from src.gnet9.flow_visualizer import draw_security_dashboard, draw_service_flow_map
@@ -662,9 +668,10 @@ def main() -> None:
         runtime_tracer = RuntimeCallTracer(project_root)
         runtime_tracer.start()
 
+    step_count, step_seconds = _simulation_timing(args)
+    print(f"Расчёт сети · сценарий {args.attack_scenario} · шагов — {step_count}, интервал — {step_seconds} с.", flush=True)
     d0sl_policy_path = project_root / "policies" / "l1_policies.d0sl"
     model = GNetBaselineBuilder(d0sl_policy_path=d0sl_policy_path).build()
-    step_count, step_seconds = _simulation_timing(args)
     export_packet_detail = args.packet_detail
     runtime_packet_detail = (
         "flows"
@@ -694,10 +701,12 @@ def main() -> None:
         packet_detail=export_packet_detail,
         include_charts=not args.reports_only,
         detailed_output=detailed_output,
+        compact_traffic_history=not detailed_output and not args.show_window,
     )
     flow_snapshots = dynamics["snapshots"] if dynamics_config.include_packet_simulation else []
     chart_paths = {}
     if not args.reports_only:
+        print("Сохраняю графики и карту сети…", flush=True)
         chart_paths = _export_charts(model, dynamics, flow_snapshots, output_dir, detailed=detailed_output)
     debug_paths: dict[str, Path] = {}
     if debug_enabled:
@@ -705,28 +714,17 @@ def main() -> None:
         debug_paths = export_debug_artifacts(runtime_tracer, output_dir / "debug")
 
     print("Готово.")
-    print(f"Результаты сохранены в: {output_dir}")
-    print(
-        "Динамика: "
-        f"{dynamics_config.step_count} шагов по {dynamics_config.step_seconds} с, "
-        f"детализация снимка={dynamics_config.snapshot_detail}, "
-        f"пакетная симуляция={dynamics_config.include_packet_simulation}, "
-        f"детализация экспорта пакетов={export_packet_detail}"
-        + (
-            f", внутренний расчёт={runtime_packet_detail}"
-            if runtime_packet_detail != export_packet_detail
-            else ""
-        )
-        + f", сценарий атак={dynamics_config.attack_scenario}"
-    )
     issued_forecasts = [s["incident_forecast"] for s in dynamics["snapshots"]
                         if s.get("incident_forecast", {}).get("status") == "issued"]
     training = dynamics["training_summary"]
     print(f"Обучение: принято исправных переходов — {training['nominal_transitions']}.")
-    print(f"Итог прогона: {output_dir / 'run_summary.md'}; журнал — {output_dir / 'step_log.csv'}")
+    print(f"Отчёт — {output_dir / 'run_summary.md'}")
+    print(f"Журнал — {output_dir / 'step_log.csv'}")
     horizon = max((p["horizon_seconds"] for f in issued_forecasts for p in f["horizons"]), default=0)
-    print(f"Купман выпустил прогнозов последствий: {len(issued_forecasts)}. "
-          f"Максимальный выданный горизонт: {horizon:g} с.")
+    if issued_forecasts:
+        print(f"Купман выпустил прогнозов последствий — {len(issued_forecasts)}. Горизонт до {horizon:g} с.")
+    else:
+        print("За этот прогон прогнозов последствий не выпущено.")
     if chart_paths:
         print(f"Графики ({len(chart_paths)}): {output_dir / 'charts'}")
     if debug_paths:

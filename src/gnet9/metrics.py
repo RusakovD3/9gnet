@@ -256,11 +256,16 @@ def _state_delta_vectors(
         record = records[record_id]
         baseline = reference.get(record_id, {})
         baseline_metrics = baseline.get("metrics", {})
+        if record["metrics"] == baseline_metrics:
+            continue
         for metric_name, value in record["metrics"].items():
+            initial = baseline_metrics.get(metric_name, 0.0)
+            if value == initial:
+                continue
             key = (str(record["level"]), metric_name)
             column = basis_index[key]
             vectors[row, column] = (
-                float(value) - float(baseline_metrics.get(metric_name, 0.0))
+                float(value) - float(initial)
             ) / max(float(scales[key]), 1e-12)
     return vectors
 

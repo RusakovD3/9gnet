@@ -112,6 +112,33 @@ def test_topology_title_legend_and_nodes_are_readable_on_white():
         plt.close(fig)
 
 
+@pytest.mark.parametrize("target, mark", [(None, None), ("C1", "C1"), ("M1_01", "RAN1")])
+def test_overview_map_counts_subscribers_at_their_access_nodes(tmp_path, monkeypatch, target, mark):
+    import matplotlib.pyplot as plt
+    from src.gnet9 import flow_visualizer
+
+    model = GNetBaselineBuilder().build()
+    figures = []
+    monkeypatch.setattr(flow_visualizer, "save_figure", lambda fig, *args, **kw: figures.append(fig))
+    forecast = {"target_ids": [target], "detected_time_seconds": 10, "issued_time_seconds": 15} if target else None
+    flow_visualizer.draw_network_map(model, tmp_path / "topology.png", forecast=forecast, title_suffix="Опыт 1")
+    fig, = figures
+    try:
+        labels = [text.get_text() for text in fig.axes[0].texts]
+        assert fig.axes[0].get_title().endswith("Опыт 1")
+        assert labels.count("40 абон.") == 12
+        assert {"RAN1", "OLT6", "C1", "СЕРВЕР MEDIA"} <= set(labels)
+        assert sum(len(c.get_offsets()) for c in fig.axes[0].collections) < 100
+        assert model.graph.number_of_nodes() > 500
+        if mark:
+            assert any(f"Цель · {target}" in label and "Выпуск · 15 с" in label for label in labels)
+            np.testing.assert_allclose(fig.axes[0].collections[-1].get_offsets(), [network_positions(model)[mark]])
+        else:
+            assert all("Первый прогноз" not in label for label in labels)
+    finally:
+        plt.close(fig)
+
+
 def test_scheme_and_hover_describe_recommendations_on_fixed_routes(tmp_path, monkeypatch):
     from src.gnet9 import visualizer
     from src.gnet9.flow_details import _node_hover_text

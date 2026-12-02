@@ -126,13 +126,8 @@ DYNAMICS_STEPS = 10
 DYNAMICS_CHART_FILES = {
     "overview": "incident_overview.png",
     "koopman": "koopman_consequences.png",
-    "lyapunov": "lyapunov_growth.png",
-    "native_traffic": "native_traffic.png",
-    "attack_traffic": "attack_traffic.png",
     "sla": "sla_by_class.png",
-    "target_sla": "attacked_node_sla.png",
     "timeline": "event_timeline.png",
-    "arbitrator": "arbitrator_signals.png",
     "capacity": "capacity_bottlenecks.png",
 }
 
@@ -142,9 +137,22 @@ DETAILED_MAP_FILES = {
     "flows": "service_flow_map.png", "security": "security_dashboard.png",
 }
 DETAILED_CHART_FILES = {
+    "lyapunov": "lyapunov_growth.png", "native_traffic": "native_traffic.png",
+    "attack_traffic": "attack_traffic.png", "target_sla": "attacked_node_sla.png",
+    "arbitrator": "arbitrator_signals.png",
     "service_forecast": "service_sla_forecast.png", "links": "link_utilization.png",
     "resources": "resource_utilization.png",
 }
+
+
+def dynamics_chart_files(dynamics, *, detailed):
+    if detailed:
+        return DYNAMICS_CHART_FILES | DETAILED_CHART_FILES
+    if dynamics.get("config", {}).get("include_packet_simulation") is False:
+        return {}
+    has_forecast = any(s.get("incident_forecast", {}).get("status") == "issued"
+                       for s in dynamics.get("snapshots", ()))
+    return {key: name for key, name in DYNAMICS_CHART_FILES.items() if key != "koopman" or has_forecast}
 
 SLA_COMPLIANCE_METRICS = {
     "gold": "OBS.gold_sla_compliance_ratio",

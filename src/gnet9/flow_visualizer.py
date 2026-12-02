@@ -45,25 +45,18 @@ SUBSCRIBER_STYLES = {
 
 def aggregate_flow_edges(flows: list[dict[str, Any]]) -> dict[frozenset[str], dict[str, Any]]:
     """Суммировать потоки, байты и приложения на каждой пройденной связи."""
-    result: dict[frozenset[str], dict[str, Any]] = {}
+    result = defaultdict(lambda: {"flow_count": 0, "wire_bytes": 0, "applications": Counter()})
     for flow in flows:
         if not _flow_is_visible(flow):
             continue
         route = flow.get("route", [])
         for source, target in zip(route, route[1:]):
             key = frozenset((source, target))
-            item = result.setdefault(
-                key,
-                {
-                    "flow_count": 0,
-                    "wire_bytes": 0,
-                    "applications": Counter(),
-                },
-            )
+            item = result[key]
             item["flow_count"] += 1
             item["wire_bytes"] += int(flow.get("wire_bytes", 0))
             item["applications"][flow.get("application", "unknown")] += 1
-    return result
+    return dict(result)
 
 
 def draw_service_flow_map(
@@ -77,34 +70,64 @@ def draw_service_flow_map(
     draw_network_map(model, path, flows=flows, title_suffix=title_suffix)
 
 
-def draw_network_map(model, path: Path, *, flows=None, title_suffix="") -> None:
-    """Общий способ рисования сети; None означает схему без нагрузки."""
-    topology_only = flows is None
-    flows = flows or []
+def draw_network_map(model, path: Path, *, flows=None, title_suffix="", forecast=None) -> None:
+    """Сохранить обзор оборудования или карту отдельных потоков выбранного шага."""
     pos = _positions(model)
-    loads = None if topology_only else aggregate_flow_edges(flows)
-    max_bytes = max((item["wire_bytes"] for item in (loads or {}).values()), default=1)
+    if flows is None:
+        _draw_network_overview(model, pos, path, forecast, title_suffix)
+        return
+    loads = aggregate_flow_edges(flows)
+    max_bytes = max(1, max((item["wire_bytes"] for item in loads.values()), default=0))
     fig, ax = plt.subplots(figsize=(24, 15))
     fig.subplots_adjust(bottom=0.055, left=0.014, right=0.755, top=0.93)
-    title = "GNet9 · схема сети" if topology_only else "GNet9 · потоки и нагрузка текущего шага"
-    if title_suffix:
-        title = f"{title}\n{title_suffix}"
-    _style_axes(ax, title)
+    title = "GNet9 · потоки и нагрузка текущего шага"
+    _style_axes(ax, f"{title}\n{title_suffix}" if title_suffix else title)
     _draw_access_zones(ax, model, pos)
-    _draw_topology(ax, model, pos, loads=loads, max_bytes=max_bytes)
-    _draw_labels(ax, model, pos)
+    _draw_topology(ax, model.graph, pos, loads=loads, max_bytes=max_bytes)
+    _draw_labels(ax, model.graph, pos)
     _set_topology_view(ax, pos)
-    _draw_legend(ax, static=True, topology_only=topology_only, applications=set(f.get("application") for f in flows))
-    summary = (f"СОСТАВ СЕТИ\n\n{sum(a.get('level') == 'L1' for _, a in model.graph.nodes(data=True))} абонентов\n"
-               f"{sum(a.get('level') == 'L2' for _, a in model.graph.nodes(data=True))} сетевых устройств\n"
-               f"{len(model.servers)} сервера · {len(model.services)} услуг\n\n"
-               "Каждая точка снизу — абонент.\n"
-               "Цвет различает мобильный\nи проводной доступ.\n\n"
-               "Координаты схематичны.\nЛинии взяты из графа сети.") if topology_only else _flow_summary(flows)
-    ax.text(
-        1.018, 0.98, summary, transform=ax.transAxes, va="top", fontsize=9.2, color=TEXT,
-        bbox={"boxstyle": "round,pad=0.5", "fc": PANEL, "ec": BORDER, "alpha": 0.92},
-    )
+    _draw_legend(ax, static=True, applications={f.get("application") for f in flows})
+    ax.text(1.018, .98, _flow_summary(flows), transform=ax.transAxes, va="top", fontsize=9.2, color=TEXT,
+            bbox={"boxstyle": "round,pad=0.5", "fc": PANEL, "ec": BORDER, "alpha": .92})
+    save_figure(fig, path)
+
+
+def _draw_network_overview(model, pos, path, forecast, title_suffix):
+    graph = model.graph
+    visible = graph.subgraph(n for n, a in graph.nodes(data=True) if a.get("level") not in {"L1", "L8"})
+    groups = Counter(a["home_access"] for _, a in graph.nodes(data=True) if a.get("level") == "L1")
+    fig, ax = plt.subplots(figsize=(16, 8))
+    fig.subplots_adjust(left=.035, right=.78, bottom=.08, top=.88)
+    title = "GNet9 · схема сети"
+    _style_axes(ax, f"{title}\n{title_suffix}" if title_suffix else title)
+    _draw_topology(ax, visible, pos)
+    _draw_labels(ax, visible, pos, compact=True)
+    _set_topology_view(ax, {n: pos[n] for n in visible})
+    for access, count in groups.items():
+        x, y = pos[access]
+        ax.annotate(f"{count} абон.", (x, y), xytext=(0, -11), textcoords="offset points",
+                    va="top", ha="center", color=MUTED, fontsize=8)
+    _draw_legend(ax, static=True, topology_only=True, applications=())
+    lines = ["Состав сети", f"{sum(groups.values())} абонентов",
+             f"{sum(a.get('level') == 'L2' for _, a in visible.nodes(data=True))} сетевых устройств",
+             f"{len(model.servers)} сервера · {len(model.services)} услуг"]
+    if forecast:
+        lines += ["", "Первый прогноз последствий",
+                  f"Сигнал · {forecast['detected_time_seconds']:g} с",
+                  f"Выпуск · {forecast['issued_time_seconds']:g} с"]
+        marked = set()
+        for target in forecast.get("target_ids", ()):
+            access = graph.nodes[target].get("home_access") if target in graph else None
+            node = access if access in visible else target
+            lines.append(f"Цель · {target} (через {access})" if node != target else f"Цель · {target}")
+            if node in visible:
+                marked.add(node)
+        if marked:
+            ax.scatter(*zip(*(pos[n] for n in sorted(marked))), s=340, facecolors="none",
+                       edgecolors=PURPLE, linewidths=2, linestyles="--", zorder=8)
+            lines.append("Пунктирный контур на схеме")
+    ax.text(1.018, .99, "\n".join(lines), transform=ax.transAxes, va="top", fontsize=10,
+            linespacing=1.45, color=TEXT)
     save_figure(fig, path)
 
 
@@ -145,17 +168,14 @@ class ServiceFlowWindow:
             panel_ax.set_facecolor("none")
         _style_axes(self.ax, "GNet9 · потоки по шагам")
         _draw_access_zones(self.ax, model, self.pos)
-        _draw_topology(self.ax, model, self.pos)
-        _draw_labels(self.ax, model, self.pos, compact=True)
+        _draw_topology(self.ax, model.graph, self.pos)
+        _draw_labels(self.ax, model.graph, self.pos, compact=True)
         _set_topology_view(self.ax, self.pos)
         _draw_legend(self.legend_ax, compact=True, dashboard=True)
 
-        self.edge_artists: dict[frozenset[str], Any] = {}
-        for source, target in model.graph.edges():
-            x1, y1 = self.pos[source]
-            x2, y2 = self.pos[target]
-            line, = self.ax.plot([x1, x2], [y1, y2], color=MUTED, linewidth=0.1, alpha=0.0, zorder=3)
-            self.edge_artists[frozenset((source, target))] = line
+        self.edge_segments = {frozenset((a, b)): (self.pos[a], self.pos[b]) for a, b in model.graph.edges}
+        self.flow_lines = LineCollection([], alpha=.88, zorder=3)
+        self.ax.add_collection(self.flow_lines)
 
         self.particle_glow = self.ax.scatter([], [], s=[], c=[], alpha=0.18, linewidths=0, zorder=7)
         self.particles = self.ax.scatter([], [], s=[], c=[], edgecolors="white", linewidths=0.45, zorder=8)
@@ -470,16 +490,17 @@ class ServiceFlowWindow:
         if update_edges:
             self.security_panel.update(self.step_index)
             self._render_attack_context()
-            for key, line in self.edge_artists.items():
-                load = loads.get(key)
-                if not load:
-                    line.set_alpha(0.0)
+            segments, colors, widths = [], [], []
+            for key, load in loads.items():
+                if key not in self.edge_segments:
                     continue
                 dominant = load["applications"].most_common(1)[0][0]
-                line.set_color(RED if str(dominant).startswith("ATTACK_") else FLOW_COLORS.get(dominant, AMBER))
-                line.set_linewidth(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.max_wire_bytes))
-                line.set_alpha(0.88)
-                line.set_linestyle("-")
+                segments.append(self.edge_segments[key])
+                colors.append(RED if str(dominant).startswith("ATTACK_") else FLOW_COLORS.get(dominant, AMBER))
+                widths.append(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.max_wire_bytes))
+            self.flow_lines.set_segments(segments)
+            self.flow_lines.set_colors(colors)
+            self.flow_lines.set_linewidths(widths)
 
         selected = _spread_sample(flows, self.particles_per_frame, self.step_index + self.frame_in_step)
         points: list[tuple[float, float]] = []
@@ -536,7 +557,7 @@ class ServiceFlowWindow:
             self.warning_targets,
             self.attack_routes, self.selected_routes, self.attack_sources, self.selected_target,
             *(text for heading, body, _ in self.status_cards for text in (heading, body)),
-            *self.edge_artists.values(),
+            self.flow_lines,
         )
 
 
@@ -683,13 +704,13 @@ def ensure_interactive_backend() -> None:
         ) from exc
 
 
-def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
+def _draw_topology(ax, graph, pos, *, loads=None, max_bytes: int = 1) -> None:
     # Сотни линий последней мили имеют один стиль и рисуются одной коллекцией.
     segments = defaultdict(list)
-    for source, target, edge_attrs in model.graph.edges(data=True):
+    for source, target, edge_attrs in graph.edges(data=True):
         load = None if loads is None else loads.get(frozenset((source, target)))
         standby = bool(edge_attrs.get("standby"))
-        endpoint_attrs = (model.graph.nodes[source], model.graph.nodes[target])
+        endpoint_attrs = (graph.nodes[source], graph.nodes[target])
         subscriber_role = next(
             (
                 str(attrs.get("role"))
@@ -725,7 +746,7 @@ def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
         ))
 
     levels: dict[str, list[str]] = {}
-    for node_id, attrs in model.graph.nodes(data=True):
+    for node_id, attrs in graph.nodes(data=True):
         level = attrs.get("level", "?")
         if level not in {"L1", "L2"} and attrs.get("role") != "service-server":
             levels.setdefault(level, []).append(node_id)
@@ -741,27 +762,27 @@ def _draw_topology(ax, model, pos, *, loads=None, max_bytes: int = 1) -> None:
         ("radio-access-node", "^", 48),
         ("optical-line-terminal", "v", 48),
     ):
-        node_ids = [node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == role]
+        node_ids = [node for node, attrs in graph.nodes(data=True) if attrs.get("role") == role]
         ax.scatter(
             [pos[node][0] for node in node_ids], [pos[node][1] for node in node_ids],
             s=size * 1.34, c=LEVEL_COLORS["L2"], marker=marker, edgecolors=BACKGROUND,
             linewidths=0.55, alpha=0.98, zorder=6,
         )
-    server_nodes = [node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == "service-server"]
+    server_nodes = [node for node, attrs in graph.nodes(data=True) if attrs.get("role") == "service-server"]
     ax.scatter(
         [pos[node][0] for node in server_nodes], [pos[node][1] for node in server_nodes],
         s=150, c=PURPLE, marker="D", edgecolors=BACKGROUND,
         linewidths=0.8, alpha=0.98, zorder=6,
     )
     for role, style in SUBSCRIBER_STYLES.items():
-        node_ids = [node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == role]
+        node_ids = [node for node, attrs in graph.nodes(data=True) if attrs.get("role") == role]
         ax.scatter(
             [pos[node][0] for node in node_ids], [pos[node][1] for node in node_ids],
             s=30, c=style["color"], marker=style["marker"], edgecolors=TEXT,
             linewidths=0.35, alpha=0.95, zorder=6,
         )
     protected_nodes = [
-        node for node, attrs in model.graph.nodes(data=True)
+        node for node, attrs in graph.nodes(data=True)
         if attrs.get("critical_protection", {}).get("is_critical")
         and attrs.get("role") in {
             "core-router",
@@ -808,8 +829,8 @@ def _draw_access_zones(ax, model, pos) -> None:
         )
 
 
-def _draw_labels(ax, model, pos, *, compact=False) -> None:
-    for node_id, attrs in model.graph.nodes(data=True):
+def _draw_labels(ax, graph, pos, *, compact=False) -> None:
+    for node_id, attrs in graph.nodes(data=True):
         level = attrs.get("level")
         if level not in {"L0", "L2", "L7"}:
             continue
@@ -881,8 +902,10 @@ def _draw_legend(ax, *, static=False, compact=False, dashboard=False, applicatio
     ])
     if static:
         # Только обозначения, которые действительно видны на этом рисунке.
-        handles = [*flow_handles, *subscriber_handles, *semantic_handles[:7],
-                   *(semantic_handles[10:] if not topology_only else semantic_handles[-2:]) ]
+        if topology_only:
+            handles = [*semantic_handles[:5], semantic_handles[6], *semantic_handles[-2:]]
+        else:
+            handles = [*flow_handles, *subscriber_handles, *semantic_handles[:7], *semantic_handles[10:]]
         legend_options = {"loc": "lower left", "bbox_to_anchor": (1.018, .015), "ncol": 1}
     elif compact:
         handles = [

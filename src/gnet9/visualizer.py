@@ -15,8 +15,8 @@ class GNetVisualizer:
         self.model = model
         self.graph = model.graph
 
-    def draw_network_logic(self, path: Path) -> None:
-        draw_network_map(self.model, path)
+    def draw_network_logic(self, path: Path, *, forecast=None) -> None:
+        draw_network_map(self.model, path, forecast=forecast)
 
     def draw_layer_scheme(self, path: Path) -> None:
         """Карточки уровней показывают их роль, без условных физических объектов."""

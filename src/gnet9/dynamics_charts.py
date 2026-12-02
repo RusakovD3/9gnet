@@ -16,7 +16,8 @@ from matplotlib.ticker import MaxNLocator
 from matplotlib.transforms import blended_transform_factory
 import numpy as np
 from .run_report import TARGET_LOAD, _observed_metrics, evaluate_consequences
-from .constants import DETAILED_CHART_FILES, DYNAMICS_CHART_FILES, RESPONSE_STAGE_DISPLAY_NAMES
+from .constants import (DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES,
+                        RESPONSE_STAGE_DISPLAY_NAMES, dynamics_chart_files)
 from .flow_details import TRAFFIC_LABELS
 from .chart_style import BACKGROUND, TEXT, MUTED, BLUE, GREEN, AMBER, RED, PURPLE, style_axis
 from .plot_style import save_figure
@@ -72,33 +73,38 @@ def export_dynamics_charts(
 ) -> dict[str, Path]:
     """Сохранить каждый график в отдельном PNG."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    series = extract_dynamics_chart_series(dynamics)
-    snapshots = dynamics.get("snapshots", [])
-    detail = flow_snapshots or snapshots
-    charts = {key: output_dir / name for key, name in DYNAMICS_CHART_FILES.items()}
-    run = RunTimeAxis.from_result(dynamics)
-    line_peaks, peak_series = _link_load_summary(model, detail)
-    _plot_overview(series, snapshots, run, charts["overview"])
-    _plot_koopman(snapshots, run, charts["koopman"])
-    _plot_lyapunov(series, dynamics, run, charts["lyapunov"])
-    _plot_native_traffic(series, detail, run, charts["native_traffic"])
-    _plot_attack_traffic(snapshots, run, charts["attack_traffic"])
-    _plot_sla_by_class(series, run, charts["sla"])
-    _plot_target_sla(detail or snapshots, run, charts["target_sla"])
-    _plot_timeline(dynamics, run, charts["timeline"])
-    _plot_arbitrator(snapshots, run, charts["arbitrator"])
-    _plot_capacity_bottlenecks(line_peaks, charts["capacity"])
-    if detailed:
-        charts.update({key: output_dir / name for key, name in DETAILED_CHART_FILES.items()})
-        _plot_service_forecast(dynamics.get("service_sla_evaluation", {}), charts["service_forecast"], run)
-        _plot_link_utilization(_steps(snapshots), peak_series, run, charts["links"])
-        _plot_resource_utilization(snapshots, run, charts["resources"])
+    names = dynamics_chart_files(dynamics, detailed=detailed)
+    charts = {key: output_dir / name for key, name in names.items()}
+    if charts:
+        series = extract_dynamics_chart_series(dynamics)
+        snapshots = dynamics.get("snapshots", [])
+        detail = flow_snapshots or snapshots
+        run = RunTimeAxis.from_result(dynamics)
+        line_peaks, peak_series = _link_load_summary(model, detail)
+        _plot_overview(series, snapshots, run, charts["overview"])
+        if "koopman" in charts:
+            _plot_koopman(snapshots, run, charts["koopman"])
+        _plot_sla_by_class(series, run, charts["sla"])
+        _plot_timeline(dynamics, run, charts["timeline"])
+        _plot_capacity_bottlenecks(line_peaks, charts["capacity"])
+        if detailed:
+            _plot_lyapunov(series, dynamics, run, charts["lyapunov"])
+            _plot_native_traffic(series, detail, run, charts["native_traffic"])
+            _plot_attack_traffic(snapshots, run, charts["attack_traffic"])
+            _plot_target_sla(detail, run, charts["target_sla"])
+            _plot_arbitrator(snapshots, run, charts["arbitrator"])
+            _plot_service_forecast(dynamics.get("service_sla_evaluation", {}), charts["service_forecast"], run)
+            _plot_link_utilization(_steps(snapshots), peak_series, run, charts["links"])
+            _plot_resource_utilization(snapshots, run, charts["resources"])
 
     # Не оставлять в каталоге старые перегруженные диаграммы: так результат
     # текущего запуска не смешивается с историческими файлами.
-    for legacy_name in (
-        "koopman_risk.png", "service_sla_forecast.png", "link_utilization.png", "resource_utilization.png",
-        "security_dashboard.png", "dynamics_overview.png",
+    obsolete = set(DYNAMICS_CHART_FILES.values()) | set(DETAILED_CHART_FILES.values())
+    if not detailed:
+        obsolete.update(DETAILED_MAP_FILES.values())
+    obsolete.difference_update(names.values())
+    obsolete.update((
+        "koopman_risk.png", "dynamics_overview.png",
         "dynamics_health.png",
         "traffic_composition.png",
         "link_capacity.png",
@@ -109,9 +115,9 @@ def export_dynamics_charts(
         "dynamics_sla.png",
         "dynamics_load_stability.png",
         "dynamics_traffic.png",
-    ):
-        if not detailed or legacy_name not in DETAILED_CHART_FILES.values():
-            (output_dir / legacy_name).unlink(missing_ok=True)
+    ))
+    for name in obsolete:
+        (output_dir / name).unlink(missing_ok=True)
     return charts
 
 

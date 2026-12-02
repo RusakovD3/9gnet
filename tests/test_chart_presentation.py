@@ -149,17 +149,40 @@ def test_arbitrator_plots_recorded_stages_even_when_risk_is_unchanged(tmp_path, 
 
 def test_png_exports_render_for_empty_and_recorded_data(tmp_path):
     for name, dynamics in (("empty", {}), ("recorded", {"snapshots": _snapshots()})):
-        exported = charts.export_dynamics_charts(dynamics, tmp_path / name)
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "attack_traffic.png").write_bytes(b"old chart")
+        (directory / "koopman_consequences.png").write_bytes(b"previous forecast")
+        (directory / "notes.png").write_bytes(b"personal")
+        exported = charts.export_dynamics_charts(dynamics, directory)
         assert {path.name for path in exported.values()} == {
-            "incident_overview.png", "koopman_consequences.png", "lyapunov_growth.png", "native_traffic.png",
-            "attack_traffic.png", "sla_by_class.png", "attacked_node_sla.png",
-            "event_timeline.png", "arbitrator_signals.png", "capacity_bottlenecks.png",
+            "incident_overview.png", "sla_by_class.png", "event_timeline.png", "capacity_bottlenecks.png",
         }
+        assert not (directory / "attack_traffic.png").exists()
+        assert not (directory / "koopman_consequences.png").exists()
+        assert (directory / "notes.png").read_bytes() == b"personal"
         for path in exported.values():
             image = plt.imread(path)
             assert image.shape[0] > 400 and image.shape[1] > 1000
             np.testing.assert_allclose(image[0, 0, :3], [1, 1, 1])
     assert not plt.get_fignums()
+
+
+def test_structure_only_rerun_clears_packet_charts_and_report_links(tmp_path):
+    from src.gnet9.run_report import export_run_summary
+
+    chart_dir = tmp_path / "charts"
+    chart_dir.mkdir()
+    (chart_dir / "sla_by_class.png").write_bytes(b"previous run")
+    (chart_dir / "my_notes.txt").write_text("keep", encoding="utf-8")
+    run = {"config": {"include_packet_simulation": False}, "snapshots": []}
+    assert charts.export_dynamics_charts(run, chart_dir) == {}
+    summary = export_run_summary(run, tmp_path)
+    assert [k for k, v in summary["files"].items() if v.startswith("charts/")] == ["network"]
+    assert list(chart_dir.iterdir()) == [chart_dir / "my_notes.txt"]
+    report = (tmp_path / "run_summary.md").read_text(encoding="utf-8")
+    assert "Пакетный расчёт отключён" in report and "| Золотой |" not in report
+    assert "charts/network_topology.png" in report and "charts/incident_overview.png" not in report
 
 
 def test_koopman_and_lyapunov_read_saved_values_and_use_seconds(tmp_path, monkeypatch):
@@ -372,7 +395,7 @@ def test_export_projects_same_second_to_same_pixel_across_time_charts(tmp_path, 
 
     def check_figure(fig, path, *, tight=True):
         try:
-            if path.name == "capacity_bottlenecks.png":
+            if path.name in {"capacity_bottlenecks.png", "service_sla_forecast.png"}:
                 return
             assert not tight
             for ax in fig.axes:
@@ -391,7 +414,7 @@ def test_export_projects_same_second_to_same_pixel_across_time_charts(tmp_path, 
             plt.close(fig)
 
     monkeypatch.setattr(charts, "save_figure", check_figure)
-    charts.export_dynamics_charts(result, tmp_path)
+    charts.export_dynamics_charts(result, tmp_path, detailed=True)
     assert "attack_traffic.png" in projections and "event_timeline.png" in projections
     assert len(projections["incident_overview.png"]) == 3
     pixels = [x for axes in projections.values() for x in axes]

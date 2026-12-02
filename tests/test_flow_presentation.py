@@ -150,7 +150,7 @@ def test_animation_stops_at_last_snapshot_and_empty_frames_do_not_disappear(mode
         window.slider.set_val(1)
         assert window.step_index == 1 and len(window.snapshots) == 3
         assert window.particles.get_offsets().shape == (0, 2)
-        assert all(line.get_alpha() == 0 for line in window.edge_artists.values())
+        assert len(window.flow_lines.get_segments()) == 0
         assert ("нет подробных потоков" in window.status.get_text()) == missing
         window.slider.set_val(2)
         window.frame_in_step = window.frames_per_step - 1
@@ -161,7 +161,7 @@ def test_animation_stops_at_last_snapshot_and_empty_frames_do_not_disappear(mode
         window._toggle_pause(None)
         assert window.step_index == 0 and not window.paused
         # Возврат к началу должен перерисовать линии, а не сохранить последний шаг.
-        assert any(line.get_alpha() > 0 for line in window.edge_artists.values())
+        assert len(window.flow_lines.get_segments()) == len(aggregate_flow_edges(packet["flows"]))
         window.fig.savefig(tmp_path / "interactive_final_step.png", dpi=70)
     finally:
         plt.close(window.fig)

@@ -133,8 +133,13 @@ def build_arbitrator_view(
     state_hausdorff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return L7 mathematical diagnostics without a network-control decision."""
-    aggregates = level_metric_aggregates(tensor_state, observed_only=True)
     full_aggregates = level_metric_aggregates(tensor_state, observed_only=False)
+    aggregates = {
+        level: {"tensor_count": row["tensor_count"],
+                "metrics": {name: values for name, values in row["metrics"].items()
+                            if name in ARBITRATOR_OBSERVED_METRICS.get(level, ())}}
+        for level, row in full_aggregates.items()
+    }
     l7_tensor = model.graph.nodes["ARB"].get("tensor") if "ARB" in model.graph.nodes else None
     l7_metrics = tensor_metrics(l7_tensor) if isinstance(l7_tensor, StateTensor) else {}
     observation = observation or {}

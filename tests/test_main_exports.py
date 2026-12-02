@@ -162,6 +162,20 @@ def test_compact_dynamics_export_keeps_runtime_flows_without_serializing_them(
     assert not (rules / "gnet9.rules").exists()
 
 
+@pytest.mark.parametrize("detail", ["flows", "sample"])
+def test_detailed_export_preserves_requested_packets_with_compaction_hint(tmp_path, detail):
+    destination = tmp_path / "network_dynamics.json"
+    model = GNetBaselineBuilder().build()
+    export_stationary_dynamics(model, destination, DynamicsConfig(step_count=0, packet_detail=detail),
+                               packet_detail=detail, include_charts=False, compact_traffic_history=True)
+    exported = json.loads(destination.read_bytes())
+    traffic = exported["snapshots"][0]["traffic"]
+    assert exported["export_metadata"]["packet_detail"] == detail
+    assert traffic["flows"]
+    if detail == "sample":
+        assert traffic["packet_sample"]
+
+
 def test_attack_run_exports_local_rules_and_keeps_source_unconfirmed(tmp_path: Path) -> None:
     model = GNetBaselineBuilder().build()
     destination = tmp_path / "network_dynamics.json"
