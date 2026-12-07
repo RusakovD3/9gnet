@@ -116,11 +116,20 @@ BASELINE_LINK_UTILIZATION = {
 # Monitoring length used for L1 synthetic observations.
 L1_MONITORING_SECONDS = 30
 
+# Число обычных измерений для первой оценки дисперсии невязки датчика.
+MINIMUM_COVARIANCE_SAMPLES = 4
+
 # Discrete dynamics defaults. DYNAMICS_STEPS is the number of transitions after
 # t0; with include_t0=True the exported trajectory has DYNAMICS_STEPS + 1
 # snapshots.
-DYNAMICS_STEP_SECONDS = 5
-DYNAMICS_STEPS = 10
+DYNAMICS_STEP_SECONDS = 2
+DYNAMICS_STEPS = 30
+ATTACK_MODE_LABELS = {
+    "none": "без атак",
+    "sequential": "последовательные атаки",
+    "overlap": "атаки с возможным пересечением",
+}
+INTENSITY_LABELS = {"low": "низкая", "medium": "средняя", "high": "высокая"}
 
 
 DYNAMICS_CHART_FILES = {

@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import NAMESPACE_OID, uuid5
 
 from .attacks import AttackKind, MITRE_TENSOR_MAPPINGS
+from .incident_forecast import issued_incident_cases
 
 
 CLASSIFICATION_SOURCE = "incident_sensor_hypothesis"
@@ -23,60 +24,64 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
     syn_ids = {}
     has_user_execution_fixture = False
     cases = []
+    pending = []
     for snapshot in snapshots:
-        incident = snapshot.get("incident_forecast", {})
-        if incident.get("status") != "issued":
-            continue
-        position = {k: incident.get(k) for k in ("detected_step", "detected_time_seconds",
-                                                   "issued_step", "issued_time_seconds")}
-        interpretation = incident.get("interpretation", {})
-        recommendation = snapshot.get("arbitrator", {}).get("recommendation", {})
-        rules = []
-        cases.append({**position, "rules": rules, "target_ids": incident["target_ids"],
-                      "expected_consequences": incident["horizons"],
-                      "forcing_assumption": incident.get("forcing_assumption"),
-                      "target_utilization_ids": incident.get("target_utilization_ids"),
-                      "target_load_assumption": incident.get("target_load_assumption"),
-                      "target_load_ranges_percent": incident.get("target_load_ranges_percent"),
-                      "probability_is_calibrated": interpretation.get("probability_is_calibrated", False),
-                      "recommended_action": recommendation.get("action"),
-                      "classifications": interpretation.get("classifications", []),
-                      "kill_chain": interpretation.get("kill_chain", []),
-                      "game_theory": incident.get("game_theory", {}),
-                      "primary_action_ru": recommendation.get("primary_action_ru"),
-                      "source_confirmation_required": recommendation.get("source_confirmation_required"),
-                      "steps_ru": recommendation.get("steps_ru", []),
-                      "response_stage": recommendation.get("response_stage"),
-                      "source_confirmed": snapshot.get("arbitrator", {}).get("trigger_card", {}).get("source_confirmed", False)})
-        for row in interpretation.get("classifications", []):
-            target = row["target_id"]
-            kind = row.get("kind")
-            technique = row.get("technique_id")
-            observations.append({**position, "classification_source": CLASSIFICATION_SOURCE,
-                                 "target_id": target, "level": row.get("level"), "attack_kind": kind,
-                                 "technique_id": technique, "technique_probabilities": row.get("technique_probabilities", {})})
-            if technique in mappings:
-                selector = ("technique_id", technique)
-            elif kind in known_kinds:
-                selector = ("attack_kind", kind)
-            else:
-                selector = None
-            if selector:
-                sigma_selectors.add(selector)
-                rules.append({"format": "Sigma", "file": "gnet9.yml", "id": _sigma_id(*selector),
-                              "target_id": target})
-            if kind == AttackKind.USER_EXECUTION.value and technique == "T1204":
-                has_user_execution_fixture = True
-                rules.append({"format": "YARA", "file": "gnet9.yar", "id": "gnet9_synthetic_user_execution",
-                              "sample": "user_execution_fixture.txt", "target_id": target})
-            if kind == AttackKind.SYN_FLOOD.value and technique == "T1499.001" and model is not None:
-                address = model.graph.nodes[target].get("ip_address") if target in model.graph else None
-                if address:
-                    destination = str(ip_address(address))
-                    sid = syn_ids.setdefault(destination, 9_000_001 + len(syn_ids))
-                    rules.append({"format": "Suricata", "file": "gnet9.rules", "sid": sid, "target_id": target})
+        pending = snapshot.get("incident_forecast", {}).get("pending_cases", [])
+        for incident in issued_incident_cases(snapshot):
+            position = {k: incident.get(k) for k in ("incident_id", "detected_step", "detected_time_seconds",
+                                                       "issued_step", "issued_time_seconds")}
+            interpretation = incident.get("interpretation", {})
+            recommendation = incident.get("recommendation", {})
+            rules = []
+            cases.append({**position, "rules": rules, "target_ids": incident["target_ids"],
+                          "expected_consequences": incident["horizons"],
+                          "metric_scope": incident.get("metric_scope"),
+                          "ambiguous_observation": incident.get("ambiguous_observation", False),
+                          "forcing_assumption": incident.get("forcing_assumption"),
+                          "target_utilization_ids": incident.get("target_utilization_ids"),
+                          "target_load_assumption": incident.get("target_load_assumption"),
+                          "target_load_ranges_percent": incident.get("target_load_ranges_percent"),
+                          "probability_is_calibrated": interpretation.get("probability_is_calibrated", False),
+                          "recommended_action": recommendation.get("action"),
+                          "classifications": interpretation.get("classifications", []),
+                          "kill_chain": interpretation.get("kill_chain", []),
+                          "game_theory": incident.get("game_theory", {}),
+                          "primary_action_ru": recommendation.get("primary_action_ru"),
+                          "source_confirmation_required": recommendation.get("source_confirmation_required"),
+                          "steps_ru": recommendation.get("steps_ru", []),
+                          "response_stage": recommendation.get("response_stage"),
+                          "source_confirmed": incident.get("source_confirmed", False)})
+            for row in interpretation.get("classifications", []):
+                target = row["target_id"]
+                kind = row.get("kind")
+                technique = row.get("technique_id")
+                observations.append({**position, "classification_source": CLASSIFICATION_SOURCE,
+                                     "ambiguous_observation": incident.get("ambiguous_observation", False),
+                                     "target_id": target, "level": row.get("level"), "attack_kind": kind,
+                                     "technique_id": technique, "technique_probabilities": row.get("technique_probabilities", {})})
+                if technique in mappings:
+                    selector = ("technique_id", technique)
+                elif kind in known_kinds:
+                    selector = ("attack_kind", kind)
+                else:
+                    selector = None
+                if selector:
+                    sigma_selectors.add(selector)
+                    rules.append({"format": "Sigma", "file": "gnet9.yml", "id": _sigma_id(*selector),
+                                  "target_id": target})
+                if kind == AttackKind.USER_EXECUTION.value and technique == "T1204":
+                    has_user_execution_fixture = True
+                    rules.append({"format": "YARA", "file": "gnet9.yar", "id": "gnet9_synthetic_user_execution",
+                                  "sample": "user_execution_fixture.txt", "target_id": target})
+                if kind == AttackKind.SYN_FLOOD.value and technique == "T1499.001" and model is not None:
+                    address = model.graph.nodes[target].get("ip_address") if target in model.graph else None
+                    if address:
+                        destination = str(ip_address(address))
+                        sid = syn_ids.setdefault(destination, 9_000_001 + len(syn_ids))
+                        rules.append({"format": "Suricata", "file": "gnet9.rules", "sid": sid, "target_id": target})
 
-    playbook = {"schema_version": 1, "mode": "human_review", "incidents": cases}
+    playbook = {"schema_version": 2, "mode": "human_review", "incidents": cases,
+                "pending_cases_at_end": pending}
     (directory / "soc_playbook.json").write_text(json.dumps(playbook, ensure_ascii=False, indent=2,
                                                            allow_nan=False) + "\n", encoding="utf-8")
     sigma = "\n---\n".join(

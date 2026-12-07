@@ -6,7 +6,6 @@ import networkx as nx
 import numpy as np
 import pytest
 
-from main import parse_args, _simulation_timing
 from src.gnet9.address_visualizer import subscriber_address_groups
 from src.gnet9.dynamics_charts import _link_load_summary, extract_dynamics_chart_series
 from src.gnet9.network_layout import network_positions
@@ -62,16 +61,6 @@ def test_address_groups_cover_all_subscribers_without_invented_attachments():
     positions = network_positions(model)
     assert len(positions) == len(model.graph)
     assert original == {n: a["pos"] for n, a in model.graph.nodes(data=True) if "pos" in a}
-
-
-def test_default_demo_has_longer_training_and_explicit_clock():
-    args = parse_args(["--attack-scenario", "predictive-demo"])
-    assert _simulation_timing(args) == (160, 2)
-    assert args.attack_start_step == 70
-    # Пользовательское расписание остаётся главным.
-    explicit = parse_args(["--attack-scenario", "predictive-demo", "--dynamics-steps", "100", "--attack-start-step", "50"])
-    assert _simulation_timing(explicit) == (100, 2)
-    assert explicit.attack_start_step == 50
 
 
 def test_active_attack_and_nominal_queues_are_labelled_truthfully():

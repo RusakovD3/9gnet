@@ -3,7 +3,6 @@
 import numpy as np
 import pytest
 
-from main import parse_args
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.kalman import DiagonalKalmanFilter
 from src.gnet9.koopman import KoopmanOnlineAnalyzer
@@ -64,16 +63,13 @@ def test_noise_configuration_reaches_all_filter_channels(model):
         kalman = snapshot["koopman"]["kalman_filter"]
         assert kalman["process_variance"] == kalman["local_observation"]["process_variance"] == .01
         assert kalman["measurement_variance"] == kalman["local_observation"]["measurement_variance"] == .04
-    args = parse_args(["--kalman-process-variance", ".01", "--kalman-measurement-variance", ".04"])
-    assert args.kalman_process_variance == .01 and args.kalman_measurement_variance == .04
 
 
-@pytest.mark.parametrize("option,value", [("--kalman-process-variance", "-1"),
-    ("--kalman-process-variance", "nan"), ("--kalman-measurement-variance", "0"),
-    ("--kalman-measurement-variance", "inf")])
-def test_invalid_noise_rejected_before_start(option, value):
-    with pytest.raises(SystemExit):
-        parse_args([option, value])
+@pytest.mark.parametrize("process,measurement", [(-1., .01), (float("nan"), .01), (.01, 0.), (.01, float("inf"))])
+def test_invalid_noise_rejected_before_start(model, process, measurement):
+    with pytest.raises(ValueError, match="дисперсии"):
+        simulate_stationary_dynamics(model, DynamicsConfig(step_count=0,
+            kalman_process_variance=process, kalman_measurement_variance=measurement))
 
 
 def test_future_attack_schedule_does_not_change_clean_prefix(model):

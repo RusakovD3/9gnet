@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+from math import ceil
 from typing import Any
 
 import numpy as np
@@ -61,7 +62,7 @@ THREAT_METRICS = {
 LYAPUNOV_REMAP_RESPONSE_SCALE_PER_SECOND = 0.025
 
 # При такте 2 с один прогноз последствий содержит десять следующих отсчётов.
-KOOPMAN_MAXIMUM_FORECAST_SECONDS = 20
+KOOPMAN_MINIMUM_FORECAST_SECONDS = 20
 # Доля отклонения, остающаяся за две секунды свободного восстановления.
 THREAT_RETENTION_AT_TWO_SECONDS = 0.85
 INPUT_SINGULAR_VALUE_TOLERANCE = 1e-7
@@ -139,17 +140,10 @@ def _healthy_quality_observation(metric_names, vector, attack_state) -> bool:
 
 
 def forecast_horizon_steps_for_sample_period(step_seconds: int) -> int:
-    """Вернуть целое число шагов без скрытого превышения 20-секундного лимита.
-
-    При периоде дискретизации не более лимита горизонт округляется вниз до
-    полного числа отсчётов. Если один отсчёт уже длиннее лимита, единственная
-    честная дискретная возможность — прогноз ровно на один укрупнённый шаг.
-    """
-
-    sample_period_seconds = max(1, int(step_seconds))
-    if sample_period_seconds > KOOPMAN_MAXIMUM_FORECAST_SECONDS:
-        return 1
-    return max(1, KOOPMAN_MAXIMUM_FORECAST_SECONDS // sample_period_seconds)
+    """Первый полный отсчёт на горизонте не менее 20 с: при шаге 7 с это 3 шага."""
+    if step_seconds <= 0:
+        raise ValueError("Период наблюдений должен быть положительным")
+    return ceil(KOOPMAN_MINIMUM_FORECAST_SECONDS / step_seconds)
 
 
 @dataclass
@@ -249,10 +243,7 @@ class KoopmanOnlineAnalyzer:
             lyapunov_matrix=lyapunov_matrix,
             lyapunov_solver_iterations=lyapunov_iterations,
             lyapunov_solver_residual=lyapunov_residual,
-            maximum_forecast_horizon_steps=max(
-                1,
-                forecast_horizon_steps_for_sample_period(step_seconds),
-            ),
+            maximum_forecast_horizon_steps=forecast_horizon_steps_for_sample_period(step_seconds),
             tensor_koopman=(
                 TensorKroneckerKoopman.from_reference(tensor_matrices, model=model)
                 if tensor_matrices is not None
@@ -371,14 +362,23 @@ class KoopmanOnlineAnalyzer:
             local=local_observation, runtime_state=runtime_state, model=model,
         )
         if due:
-            issue_consequences(
-                incident, due, names=self.metric_names, reference=self.reference_vector,
-                scales=self.scale_vector, current=z_current, previous=z_previous, operator=operator_used,
+            rollout = dict(
+                names=self.metric_names, reference=self.reference_vector, scales=self.scale_vector,
+                current=z_current, previous=z_previous, operator=operator_used,
                 energy_matrix=lyapunov_matrix_used, revision=operator_revision_used,
                 step_seconds=self.step_seconds, horizon_steps=self.maximum_forecast_horizon_steps,
                 target_ranges=target_ranges, previous_target_ranges=self.previous_target_ranges,
                 unavailable_metrics=unavailable, previously_unavailable_metrics=self.previous_unavailable_metrics,
             )
+            for case, observations in zip(incident["cases"], due["cases"]):
+                issue_consequences(case, observations, network_continued=due["continued"], **rollout)
+            if len(incident["cases"]) == 1:
+                # Один эпизод задаёт также общий прогноз сети на этом шаге.
+                case = incident["cases"][0]
+                incident.update({key: value for key, value in case.items() if key not in
+                                 {"incident_id", "ambiguous_observation", "detection"}})
+            else:
+                issue_consequences(incident, due, **rollout)
             if local_observation is not None:
                 self.local_filter.reset_after_forecast(local_observation)
         horizon_forecasts = incident["horizons"]
@@ -526,7 +526,7 @@ class KoopmanOnlineAnalyzer:
             "forecast_horizon_semantics": "consequences_after_observed_incident",
             "maximum_forecast_horizon_steps": len(horizon_forecasts),
             "maximum_forecast_horizon_seconds": self.step_seconds * len(horizon_forecasts),
-            "configured_forecast_horizon_seconds": KOOPMAN_MAXIMUM_FORECAST_SECONDS,
+            "configured_forecast_horizon_seconds": KOOPMAN_MINIMUM_FORECAST_SECONDS,
             "observation_cutoff_seconds": time_seconds,
             "future_schedule_used_by_predictor": False,
             "horizon_forecasts": horizon_forecasts,
@@ -783,17 +783,39 @@ def apply_koopman_to_arbitrator(
     )
     arbitrator["recommendation"] = recommendation
     if model is not None and confirmed:
-        arbitrator["game_theory"] = evaluate_defense_game(
-            model, target_ids=incident["target_ids"],
-            threat_pressure=max(float(koopman["forecast_risk_score"]), new_pressure),
-            matrix_koopman_pressure=matrix_pressure,
-            sla_tiers=attacks.get("sla_restoration", {}).get("tiers"),
-            forecast_horizons=horizons,
-            classifications=incident.get("interpretation", {}).get("classifications"),
-            horizon_seconds=analysis["prediction_horizon_seconds"],
-        )
-        game = incident["game_theory"] = arbitrator["game_theory"]
-        _apply_game_recommendation(recommendation, game)
+        def advise(view, advice, pressure):
+            game = evaluate_defense_game(
+                model, target_ids=view["target_ids"], threat_pressure=pressure,
+                matrix_koopman_pressure=matrix_pressure,
+                sla_tiers=attacks.get("sla_restoration", {}).get("tiers"),
+                forecast_horizons=view["horizons"], classifications=view["interpretation"]["classifications"],
+                horizon_seconds=analysis["prediction_horizon_seconds"],
+            )
+            view["game_theory"] = game
+            _apply_game_recommendation(advice, game)
+
+        advise(incident, recommendation, max(float(koopman["forecast_risk_score"]), new_pressure))
+        arbitrator["game_theory"] = incident["game_theory"]
+        cases = incident.get("cases", [])
+        if len(cases) == 1:
+            cases[0].update(recommendation=recommendation, game_theory=incident["game_theory"])
+            return
+        for case in cases:
+            risk = case["consequence_pressure"]
+            kind = "+".join(sorted({row["kind"] for row in case["interpretation"]["classifications"]}))
+            advice = _recommendation(risk, kind, attack_state=attacks, incident_confirmed=True,
+                                     lyapunov_remap_pressure=stability_pressure)
+            trigger = build_trigger_card(
+                hausdorff=float(analysis.get("state_hausdorff", {}).get("normalized_distance", 0.)),
+                risk=risk, lyapunov_pressure=stability_pressure, decision_pressure=risk,
+                confirmed=True, attack_kind=kind, source_confirmed=False,
+            )
+            advice.update(response_stage=trigger["response_stage"], attack_kind=kind, reason_ru=trigger["reason_ru"],
+                          target_ids=case["target_ids"], risk_score=risk, probability_is_calibrated=False,
+                          forecast_window_start_seconds=case["horizons"][0]["target_time_seconds"],
+                          forecast_window_end_seconds=case["horizons"][-1]["target_time_seconds"])
+            advise(case, advice, risk)
+            case["recommendation"] = advice
 
 
 def _apply_game_recommendation(recommendation: dict, game: dict) -> None:

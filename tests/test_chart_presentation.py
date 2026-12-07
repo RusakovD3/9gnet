@@ -370,6 +370,26 @@ def test_forecast_case_title_and_legend_fit_exported_canvas(tmp_path, monkeypatc
         plt.close(fig)
 
 
+def test_last_step_forecast_is_visible_through_its_unobserved_horizon(tmp_path, monkeypatch):
+    snapshots = _snapshots()
+    snapshots[-1]["incident_forecast"] = {
+        "status": "issued", "issued_time_seconds": 6, "issued_step": 3,
+        "horizons": [{"horizon_seconds": 20, "target_step": 13, "target_time_seconds": 26,
+                      "metrics": {"OBS.gold_sla_compliance_ratio": .75}}],
+    }
+    captured = []
+    monkeypatch.setattr(charts, "save_figure", lambda fig, *args, **kwargs: captured.append(fig))
+    run = charts.RunTimeAxis.from_result({"snapshots": snapshots})
+    charts._plot_koopman(snapshots, run, tmp_path / "forecast.png")
+    fig, = captured
+    try:
+        assert fig.axes[1].get_xlim()[1] >= 26
+        assert fig.axes[1].lines[-1].get_xdata()[-1] == 26
+        assert any("Наблюдения до 6 с" in t.get_text() for t in fig.texts)
+    finally:
+        plt.close(fig)
+
+
 def test_event_guides_use_observed_boundaries_and_saved_recovery():
     event = {"attack_id": "A"}
     states = [[], [event], [event, {"attack_id": "B"}],

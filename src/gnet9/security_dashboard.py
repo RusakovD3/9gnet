@@ -87,6 +87,8 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
             previous = records.get(key)
             alarm["first_seen_seconds"] = previous["first_seen_seconds"] if previous else now
             alarm["last_seen_seconds"] = now
+            if alarm["phase"] == "history" and previous:
+                alarm["last_seen_seconds"] = previous["last_seen_seconds"]
             related = previous or {}
             history = list(related.get("observation_history", []))
             if not history or history[-1]["phase"] != alarm["phase"]:
@@ -118,7 +120,7 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
             alarm["evidence_lines"].append(
                 "Сигнал больше не наблюдается; устранение причины не подтверждено."
             )
-        alarm["phase_label"] = (PHASE_LABELS["history"] if alarm["phase"] == "history"
+        alarm["phase_label"] = (PHASE_LABELS["history"] if key not in current_keys
                                 else alarm.get("phase_label", PHASE_LABELS[alarm["phase"]]))
         alarm["severity_label"] = LEVEL_LABELS[alarm["severity"]]
         alarm["severity_color"] = LEVEL_COLORS[alarm["severity"]]
@@ -179,38 +181,36 @@ def _incident_alarms(snapshot, previous):
     if status == "monitoring":
         return []
     severity = _severity(snapshot)
-    interpretation = incident.get("interpretation", {})
     result = []
+    if "cases" in incident:
+        active = set(incident.get("active_case_ids", ()))
+        for case in incident["cases"]:
+            for target in case["target_ids"]:
+                alarm = _issued_alarm(case, target, severity)
+                if case["incident_id"] not in active:
+                    alarm.update(phase="history", phase_label="Прогноз после сигнала")
+                result.append(alarm)
+        for case in incident.get("pending_cases", ()):
+            for target in case["target_ids"]:
+                alarm = _pending_alarm(f"{case['incident_id']}:{target}", target, severity)
+                alarm["incident_id"] = case["incident_id"]
+                alarm["recommendation"] = {}
+                result.append(alarm)
+        keys = {alarm["key"] for alarm in result}
+        result.extend({**alarm, "severity": severity, "phase_label": "Наблюдение продолжается"}
+                      for alarm in previous if alarm.get("incident_id") in active and alarm["key"] not in keys)
+        return result
+
+    # Старые снимки связывали выпуски только по шагу и цели.
     counts = {}
-    for row in interpretation.get("classifications", []):
+    for row in incident.get("interpretation", {}).get("classifications", []):
         target = row["target_id"]
         index = counts.get(target, 0)
         counts[target] = index + 1
         key = f"incident:{incident.get('detected_step')}:{target}:{index}"
-        level = row.get("level") or "уровень неизвестен"
-        evidence = [f"Датчик {target} · {level}"]
-        queue = row.get("queue_evidence", {})
-        if "mean_queue_packets" in queue:
-            evidence.append(f"Средняя очередь Геленбе {queue['mean_queue_packets']:.3g} пак.")
-        technique = row.get("technique_id")
-        if technique:
-            probability = row["technique_probabilities"][technique]
-            evidence.append(f"Гипотеза {technique}, модельная вероятность {probability:.0%}.")
-        alarm = _base_alarm(key, target, row["kind"], "active", severity, [], [], evidence, [])
-        alarm.update(phase_label="Прогноз последствий", mitre_technique_candidates=row["mitre_technique_candidates"])
-        alarm["classic_chain"] = [
-            {"key": stage["stage"], "label": stage["label_ru"], "status": stage["status"],
-             "level": stage.get("level")}
-            for stage in interpretation.get("kill_chain", []) if stage.get("target_id", target) == target
-            and (stage["status"] == "unknown" or stage.get("technique_id") == technique)
-        ]
-        result.append(alarm)
+        result.append(_issued_alarm(incident, target, severity, key=key, readings=[row]))
     for target in incident.get("pending_target_ids", []):
-        key = f"incident:{snapshot['step_index']}:{target}:0"
-        alarm = _base_alarm(key, target, "unknown_degradation_or_attack", "active", severity,
-                            [], [], ["Датчик зарегистрировал отклонение."], [])
-        alarm["phase_label"] = "Сигнал обнаружен"
-        result.append(alarm)
+        result.append(_pending_alarm(f"incident:{snapshot['step_index']}:{target}:0", target, severity))
     current_targets = {str(item["sensor_node_id"]) for item in snapshot.get("attacks", {}).get("signature_observations", [])
                        if item.get("sensor_node_id") and item.get("signals")}
     if status == "active":
@@ -220,6 +220,49 @@ def _incident_alarms(snapshot, previous):
         if alarm["target_id"] in current_targets and alarm["key"] not in keys:
             result.append({**alarm, "severity": severity, "phase_label": "Наблюдение продолжается"})
     return result
+
+
+def _pending_alarm(key, target, severity):
+    alarm = _base_alarm(key, target, "unknown_degradation_or_attack", "active", severity,
+                        [], [], ["Датчик зарегистрировал отклонение."], [])
+    alarm["phase_label"] = "Сигнал обнаружен"
+    return alarm
+
+
+def _issued_alarm(case, target, severity, *, key=None, readings=None):
+    interpretation = case.get("interpretation", {})
+    if readings is None:
+        readings = [row for row in interpretation.get("classifications", []) if row["target_id"] == target]
+    alarm = _pending_alarm(key or f"{case['incident_id']}:{target}", target, severity)
+    kinds = {row["kind"] for row in readings}
+    if len(kinds) == 1:
+        kind, = kinds
+        alarm.update(kind=kind, kind_label=KIND_LABELS.get(kind, ATTACK_KIND_DISPLAY_NAMES.get(kind, kind)),
+                     color=ATTACK_COLORS.get(kind, MUTED))
+    alarm["phase_label"] = "Прогноз последствий"
+    if "incident_id" in case:
+        alarm.update(incident_id=case["incident_id"], recommendation=case.get("recommendation", {}),
+                     issued_step=case.get("issued_step"))
+    evidence = []
+    if case.get("ambiguous_observation"):
+        evidence.append("Несколько показаний одного канала. Связь с отдельным воздействием неоднозначна.")
+    for row in readings:
+        evidence.append(f"Датчик {target} · {row.get('level') or 'уровень неизвестен'}")
+        queue = row.get("queue_evidence", {})
+        if "mean_queue_packets" in queue:
+            evidence.append(f"Средняя очередь Геленбе {queue['mean_queue_packets']:.3g} пак.")
+        technique = row.get("technique_id")
+        if technique:
+            evidence.append(f"Гипотеза {technique}, модельная вероятность {row['technique_probabilities'][technique]:.0%}.")
+    alarm["evidence_lines"] = list(dict.fromkeys(evidence)) or alarm["evidence_lines"]
+    alarm["mitre_technique_candidates"] = sorted({t for row in readings for t in row["mitre_technique_candidates"]})
+    techniques = {row.get("technique_id") for row in readings}
+    alarm["classic_chain"] = [
+        {"key": stage["stage"], "label": stage["label_ru"], "status": stage["status"], "level": stage.get("level")}
+        for stage in interpretation.get("kill_chain", ()) if stage.get("target_id", target) == target
+        and (stage["status"] == "unknown" or stage.get("technique_id") in techniques)
+    ]
+    return alarm
 
 
 def _snapshot_alarms(snapshot):

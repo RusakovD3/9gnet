@@ -13,7 +13,7 @@ from collections import defaultdict
 from math import isfinite
 from statistics import mean, median
 
-from .koopman import KOOPMAN_MAXIMUM_FORECAST_SECONDS
+from .koopman import forecast_horizon_steps_for_sample_period
 
 
 METHODS = ("koopman", "persistence", "trend")
@@ -121,7 +121,7 @@ class ServiceSLAForecaster:
         if step_seconds <= 0:
             raise ValueError("Период наблюдений должен быть положительным")
         self.step_seconds = step_seconds
-        self.steps = int(KOOPMAN_MAXIMUM_FORECAST_SECONDS // step_seconds)
+        self.steps = forecast_horizon_steps_for_sample_period(step_seconds)
         self.previous = {}
         self.last_time = None
         self.previous_nominal = False
@@ -335,8 +335,8 @@ class ServiceSLAForecaster:
             case["measurements"] = [
                 {"time_seconds": t, "value": v, "budget": b}
                 for t, v, b in zip(samples, samples, samples)
-                if center - KOOPMAN_MAXIMUM_FORECAST_SECONDS <= t
-                <= center + KOOPMAN_MAXIMUM_FORECAST_SECONDS + self.step_seconds
+                if center - self.steps * self.step_seconds <= t
+                <= center + self.steps * self.step_seconds + self.step_seconds
             ]
 
 
@@ -423,7 +423,7 @@ def _score_window(views, method, horizon, *, on_outcome=None):
 def evaluate_service_forecasts(views):
     """Сверить прогнозы с началом нарушения того же условия того же потока."""
     period = views[0]["step_seconds"] if views else None
-    max_horizon = (int(KOOPMAN_MAXIMUM_FORECAST_SECONDS // period) * period if period else 0)
+    max_horizon = (forecast_horizon_steps_for_sample_period(period) * period if period else 0)
     horizons = sorted({h for h in (period, 2, 10, max_horizon)
                        if h and period and h <= max_horizon and h % period == 0})
     by_horizon = {}

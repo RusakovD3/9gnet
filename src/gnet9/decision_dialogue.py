@@ -8,6 +8,26 @@ from typing import Any
 
 from .constants import ACTION_DISPLAY_NAMES
 from .arbitrator import TRIGGER_BANDS
+from .incident_forecast import issued_incident_cases
+
+
+def describe_incident_case(case):
+    """Короткая запись выпуска для пошаговых журналов со ссылкой на эпизод в плане SOC."""
+    interpretation = case.get("interpretation", {})
+    recommendation = case.get("recommendation", {})
+    end = max(case.get("horizons", []), key=lambda point: point["horizon_seconds"], default={})
+    return {
+        "incident_id": case.get("incident_id"), "target_ids": case.get("target_ids", []),
+        "detected_time_seconds": case.get("detected_time_seconds"),
+        "issued_time_seconds": case.get("issued_time_seconds"),
+        "ambiguous_observation": case.get("ambiguous_observation", False),
+        "classifications": [{key: row.get(key) for key in ("target_id", "kind", "technique_id")}
+                            for row in interpretation.get("classifications", [])],
+        "kill_chain": [{key: stage.get(key) for key in ("stage", "status", "technique_id")}
+                       for stage in interpretation.get("kill_chain", [])],
+        "horizon_seconds": end.get("horizon_seconds"), "final_metrics": end.get("metrics", {}),
+        "primary_action_ru": recommendation.get("primary_action_ru") or next(iter(recommendation.get("steps_ru", [])), None),
+    }
 
 
 def describe_defense_choice(game: dict[str, Any], action: str) -> str:
@@ -46,6 +66,11 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
                                 f"до {horizons[-1]['target_time_seconds']:g} с времени модели.")
         elif incident.get("status") == "active":
             forecast_message = "Датчики продолжают наблюдать инцидент. Прогноз по этому сигналу уже выдан."
+        cases = [describe_incident_case(case) for case in issued_incident_cases(snapshot)]
+        if cases and "cases" in incident:
+            forecast_message = " ".join(
+                f"{case['incident_id']} ({', '.join(case['target_ids'])}), горизонт {case['horizon_seconds']} с. "
+                f"{case['primary_action_ru'] or ''}".strip() for case in cases)
         lyapunov_derivative = float(koopman.get("lyapunov_derivative_per_second", 0.0) or 0.0)
         selected = game.get("selected", {})
         action = game.get("recommended_action") or recommendation.get("action", "OBSERVE")
@@ -88,6 +113,8 @@ def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:
                     "issued_step": incident.get("issued_step"),
                     "targets": incident.get("target_ids", []),
                     "horizons": horizons,
+                    "cases": cases,
+                    "pending_cases": incident.get("pending_cases", []),
                     "tensor_matrix_residual": koopman.get("tensor_matrix_koopman", {}).get("one_step_residual"),
                     "nominal_training": koopman.get("nominal_training"),
                 },

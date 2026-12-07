@@ -3,7 +3,6 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from main import _simulation_timing, parse_args
 from src.gnet9.arbitrator import build_trigger_card, trigger_state
 from src.gnet9.attacks import attack_catalog
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
@@ -104,10 +103,10 @@ def test_tcp_recovery_and_udp_do_not_double_count_loss(model):
     assert udp["observed_retransmissions"] == 0
 
 
-def test_cli_schedule_and_training_before_step_50(model):
-    args = parse_args(["--attack-scenario", "predictive-demo", "--dynamics-steps", "100", "--attack-start-step", "50", "--attack-interval-steps", "10"])
-    count, period = _simulation_timing(args)
-    config = DynamicsConfig(step_count=count, step_seconds=period, attack_scenario=args.attack_scenario, attack_start_step=args.attack_start_step, attack_interval_steps=args.attack_interval_steps, snapshot_detail="summary", packet_detail="summary")
+def test_custom_schedule_and_training_before_step_50(model):
+    config = DynamicsConfig(step_count=100, step_seconds=2, attack_scenario="predictive-demo",
+                            attack_start_step=50, attack_interval_steps=10,
+                            snapshot_detail="summary", packet_detail="summary")
     catalog = attack_catalog(model, "predictive-demo", config=config)
     starts = [item["temporal"]["start_step"] for item in catalog]
     assert starts == list(range(50, 50 + 10 * len(starts), 10))

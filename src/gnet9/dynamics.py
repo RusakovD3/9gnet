@@ -16,9 +16,12 @@ from typing import Any, Literal
 import networkx as nx
 
 from .attacks import (
+    ATTACK_INTENSITIES,
+    WEIBULL_MODES,
     active_attack_events,
     advance_power_runtime_state,
     attack_catalog,
+    weibull_parameters,
 )
 from .arbitrator import build_arbitrator_view, tensor_metrics
 from .constants import (
@@ -55,7 +58,7 @@ from .tensor_matrix import (
 TENSOR_LEVELS = ("L0", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "EDGE")
 SnapshotDetail = Literal["full", "tensor", "summary"]
 PacketDetail = Literal["summary", "flows", "sample"]
-AttackScenario = Literal["none", "mitre-demo", "predictive-demo"]
+AttackScenario = Literal["none", "sequential", "overlap", "mitre-demo", "predictive-demo"]
 
 
 @dataclass(frozen=True)
@@ -80,10 +83,13 @@ class DynamicsConfig:
     attack_interval_steps: int | None = None
     kalman_process_variance: float = DEFAULT_PROCESS_VARIANCE
     kalman_measurement_variance: float = DEFAULT_MEASUREMENT_VARIANCE
+    attack_intensity: Literal["low", "medium", "high"] = "medium"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["duration_seconds"] = self.step_seconds * self.step_count
+        if self.attack_scenario in WEIBULL_MODES:
+            data["arrival_schedule"] = weibull_parameters(self.attack_scenario, self.attack_intensity)
         return data
 
 
@@ -259,13 +265,13 @@ def simulate_stationary_dynamics(
             case["flow_impact_starts_seconds"] = sorted(
                 t for t in times if measured[0]["time_seconds"] <= t <= measured[-1]["time_seconds"])
     return {
-        "mode": (
-            "predictive_weighted_attack_demonstration"
-            if config.attack_scenario == "predictive-demo"
-            else "mitre_attack_demonstration"
-            if config.attack_scenario == "mitre-demo"
-            else "stationary_healthy_baseline"
-        ),
+        "mode": {
+            "none": "stationary_healthy_baseline",
+            "sequential": "sequential_attacks",
+            "overlap": "overlapping_attacks",
+            "predictive-demo": "predictive_weighted_attack_demonstration",
+            "mitre-demo": "mitre_attack_demonstration",
+        }[config.attack_scenario],
         "config": config.to_dict(),
         "operation_mode": "forecast_and_human_recommendations_only",
         "attack_catalog": catalog,
@@ -1347,8 +1353,13 @@ def _validate_config(config: DynamicsConfig) -> None:
         raise ValueError("DynamicsConfig.snapshot_detail must be one of: full, tensor, summary")
     if config.packet_detail not in {"summary", "flows", "sample"}:
         raise ValueError("DynamicsConfig.packet_detail must be one of: summary, flows, sample")
-    if config.attack_scenario not in {"none", "mitre-demo", "predictive-demo"}:
-        raise ValueError("DynamicsConfig.attack_scenario must be one of: none, mitre-demo, predictive-demo")
+    if config.attack_intensity not in ATTACK_INTENSITIES:
+        raise ValueError("Неизвестный уровень интенсивности атак")
+    if config.attack_scenario not in WEIBULL_MODES | {"none", "mitre-demo", "predictive-demo"}:
+        raise ValueError("Неизвестный сценарий атак")
+    if config.attack_scenario in WEIBULL_MODES and (config.attack_start_step is not None
+                                                    or config.attack_interval_steps is not None):
+        raise ValueError("Начало и интервалы атак в этом режиме определяет распределение Вейбулла")
     if config.attack_scenario != "none" and not config.include_packet_simulation:
         raise ValueError("Сценарий атак требует включённой пакетной симуляции")
 

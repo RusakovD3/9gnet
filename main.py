@@ -1,10 +1,8 @@
-"""Entry point for generating the G-Net baseline artifacts."""
+"""Запуск модели сети GNet9 и сохранение результатов эксперимента."""
 
 import argparse
 import csv
 import json
-import math
-import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -13,25 +11,16 @@ from tempfile import NamedTemporaryFile
 from typing import Any, TextIO
 
 from src.gnet9.attack_signatures import signature_catalog
-from src.gnet9.attacks import (
-    MITRE_DEMO_STEP_COUNT,
-    PREDICTIVE_DEMO_DEFAULT_SEED,
-    PREDICTIVE_DEMO_STEP_COUNT,
-    PREDICTIVE_DEMO_FIRST_ATTACK_STEP,
-    PREDICTIVE_DEMO_STEP_SECONDS,
-    attack_catalog,
-    mitre_tensor_mapping_catalog,
-)
-from src.gnet9.decision_dialogue import export_algorithm_dialogue
+from src.gnet9.attacks import attack_catalog, mitre_tensor_mapping_catalog
+from src.gnet9.decision_dialogue import describe_incident_case, export_algorithm_dialogue
+from src.gnet9.incident_forecast import issued_incident_cases
 from src.gnet9.detection_rules import export_detection_rules
-from src.gnet9.constants import (ATTACK_KIND_DISPLAY_NAMES, DETAILED_MAP_FILES, NETWORK_MAP_FILE,
-                                 RESPONSE_STAGE_DISPLAY_NAMES)
+from src.gnet9.constants import (ATTACK_KIND_DISPLAY_NAMES, ATTACK_MODE_LABELS, DETAILED_MAP_FILES,
+                                 INTENSITY_LABELS, NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES)
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.service_catalog import CODEC_CATALOG
 from src.gnet9.runtime_metrics import compact_runtime_state
-from src.gnet9.kalman import DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE
 from src.gnet9.run_report import build_run_summary, write_run_summary
-from src.gnet9.standards_audit import build_standards_and_equipment_audit
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
 
@@ -155,46 +144,14 @@ def export_attack_catalog(
         for node_id, attrs in model.graph.nodes(data=True)
         if attrs.get("critical_protection", {}).get("is_critical")
     ]
-    selected_config = predictive_config
-    mitre_catalog = attack_catalog(
-        model, "mitre-demo",
-        config=selected_config if selected_config and selected_config.attack_scenario == "mitre-demo" else None,
-    )
-    predictive_config = (
-        selected_config
-        if selected_config and selected_config.attack_scenario == "predictive-demo"
-        else DynamicsConfig(
-            step_seconds=PREDICTIVE_DEMO_STEP_SECONDS,
-            step_count=PREDICTIVE_DEMO_STEP_COUNT,
-            attack_scenario="predictive-demo",
-            attack_seed=PREDICTIVE_DEMO_DEFAULT_SEED,
-        )
-    )
+    config = predictive_config or DynamicsConfig()
+    catalog = attack_catalog(model, config.attack_scenario, config=config)
     payload = {
-        # `attacks` оставлен совместимым alias для прежнего mitre-demo.
-        "attacks": mitre_catalog,
+        "attacks": catalog,
+        "scenarios": {config.attack_scenario: catalog},
         "tensor_mappings": mitre_tensor_mapping_catalog(),
-        "observation_signature_matrix": signature_catalog(
-            step_seconds=(selected_config or DynamicsConfig()).step_seconds,
-        ),
-        "scenarios": {
-            "mitre-demo": mitre_catalog,
-            "predictive-demo": attack_catalog(
-                model,
-                "predictive-demo",
-                seed=predictive_config.attack_seed,
-                step_seconds=predictive_config.step_seconds,
-                step_count=predictive_config.step_count,
-                config=predictive_config,
-            ),
-        },
-        "predictive_scenario_configuration": {
-            "seed": predictive_config.attack_seed,
-            "step_seconds": predictive_config.step_seconds,
-            "step_count": predictive_config.step_count,
-            "attack_start_step": predictive_config.attack_start_step,
-            "attack_interval_steps": predictive_config.attack_interval_steps,
-        },
+        "observation_signature_matrix": signature_catalog(step_seconds=config.step_seconds),
+        "config": config.to_dict(),
         "critical_nodes": critical_nodes,
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -360,7 +317,8 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
         "фильтр_применён", "переход_принят_в_обучение", "шаг_сигнала", "шаг_выпуска", "новые_цели_сигнала",
         "горизонт_последствий_с", "ожидаемые_потери_в_конце_горизонта_доля",
         "SLA_gold", "SLA_silver", "SLA_bronze", "события_сценария", "цели_сценария",
-        "рекомендации_человеку", "семейство_и_механизм_событий", "доля_доставленных_обычных_пакетов"]
+        "рекомендации_человеку", "семейство_и_механизм_событий", "доля_доставленных_обычных_пакетов",
+        "выпуски_по_инцидентам", "новые_инциденты"]
     sla_by_step = {point["step_index"]: point["score"]
                    for point in dynamics.get("sla_resilience", {}).get("points", [])}
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
@@ -408,6 +366,8 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
                 "; ".join(snapshot["arbitrator"]["recommendation"]["steps_ru"]),
                 "; ".join(e["attack_label_ru"] for e in attacks.get("events", []) if e.get("attack_label_ru")),
                 attacks.get("legitimate_delivery_ratio", ""),
+                json.dumps([describe_incident_case(case) for case in issued_incident_cases(snapshot)], ensure_ascii=False),
+                json.dumps(incident.get("pending_cases", []), ensure_ascii=False),
             ])
 
 
@@ -429,225 +389,51 @@ def _l1_export_base(node_id: str, attrs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _positive_int(value: str) -> int:
-    """Argparse converter that rejects zero and negative simulation sizes."""
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("значение должно быть положительным целым числом")
-    return parsed
-
-
-def _non_negative_int(value: str) -> int:
-    """Argparse converter for counts where zero is a meaningful empty run."""
-    parsed = int(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("значение не может быть отрицательным")
-    return parsed
-
-
-def _simulation_timing(args: argparse.Namespace) -> tuple[int, int]:
-    """Выбрать число шагов и их длительность, сохранив явно заданный ноль."""
-    if args.attack_scenario == "predictive-demo":
-        step_count = PREDICTIVE_DEMO_STEP_COUNT
-        step_seconds = PREDICTIVE_DEMO_STEP_SECONDS
-    else:
-        defaults = DynamicsConfig()
-        step_count = MITRE_DEMO_STEP_COUNT if args.attack_scenario == "mitre-demo" else defaults.step_count
-        step_seconds = defaults.step_seconds
-    if args.dynamics_steps is not None:
-        step_count = args.dynamics_steps
-    if args.step_seconds is not None:
-        step_seconds = args.step_seconds
-    return step_count, step_seconds
-
-
-def _non_negative_float(value: str) -> float:
-    parsed = float(value)
-    if not math.isfinite(parsed) or parsed < 0:
-        raise argparse.ArgumentTypeError("нужно конечное число ≥ 0")
-    return parsed
-
-
-def _positive_float(value: str) -> float:
-    parsed = _non_negative_float(value)
-    if parsed == 0:
-        raise argparse.ArgumentTypeError("нужно конечное число > 0")
-    return parsed
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Построить модель сети GNet9 и сохранить результаты.")
-    parser.add_argument("--kalman-process-variance", type=_non_negative_float,
-        default=DEFAULT_PROCESS_VARIANCE,
-        help="Q: дисперсия изменения нормированного состояния за шаг (по умолчанию 0.0001).")
-    parser.add_argument("--kalman-measurement-variance", type=_positive_float,
-        default=DEFAULT_MEASUREMENT_VARIANCE,
-        help="R: дисперсия шума нормированного измерения (по умолчанию 0.0025).")
-    parser.add_argument(
-        "--dynamics-steps",
-        type=_non_negative_int,
-        default=None,
-        help=(
-            "Число переходов после t0. По умолчанию "
-            f"{PREDICTIVE_DEMO_STEP_COUNT} для predictive-demo и "
-            f"{MITRE_DEMO_STEP_COUNT} для mitre-demo и {DynamicsConfig().step_count} без атак."
-        ),
+    defaults = DynamicsConfig()
+    parser = argparse.ArgumentParser(
+        description="Смоделировать сеть GNet9 и сохранить карты, графики и журналы в output/.",
+        allow_abbrev=False,
     )
-    parser.add_argument(
-        "--step-seconds",
-        type=_positive_int,
-        default=None,
-        help=(
-            "Длительность шага динамики в секундах. По умолчанию "
-            f"{PREDICTIVE_DEMO_STEP_SECONDS} с для predictive-demo и "
-            f"{DynamicsConfig().step_seconds} с для остальных режимов."
-        ),
-    )
-    parser.add_argument(
-        "--attack-start-step", type=_positive_int, default=None,
-        help="Шаг первой атаки после t0. Для стандартного predictive-demo без явной длины — 70.",
-    )
-    parser.add_argument(
-        "--attack-interval-steps", type=_positive_int, default=None,
-        help="Интервал в шагах между началами эпизодов выбранного сценария. По умолчанию действует его расписание.",
-    )
-    parser.add_argument(
-        "--attack-seed",
-        type=int,
-        default=PREDICTIVE_DEMO_DEFAULT_SEED,
-        help="Начальное число для расписания predictive-demo и округления потерь от атак (по умолчанию 42).",
-    )
-    parser.add_argument(
-        "--packet-sample-limit",
-        type=_non_negative_int,
-        default=48,
-        help="Максимум примеров пакетов на снимок при --packet-detail sample (по умолчанию 48).",
-    )
-    parser.add_argument(
-        "--snapshot-detail",
-        choices=("full", "tensor", "summary"),
-        default="summary",
-        help=(
-            "Детализация снимка: полный граф, только тензоры или краткая сводка. "
-            "Значения tensor и full включают подробный экспорт."
-        ),
-    )
-    parser.add_argument(
-        "--packet-detail",
-        choices=("summary", "flows", "sample"),
-        default="summary",
-        help=(
-            "Детализация трафика в network_dynamics.json. По умолчанию summary; "
-            "потоки для карт и окна рассчитываются один раз и остаются только в памяти."
-        ),
-    )
-    parser.add_argument(
-        "--no-packet-simulation",
-        action="store_true",
-        help="Сохранить состояния сети без расчёта передачи пакетов данных.",
-    )
-    parser.add_argument(
-        "--show-window",
-        action="store_true",
-        help="После экспорта открыть интерактивное окно с анимацией сервисных потоков.",
-    )
-    parser.add_argument(
-        "--debug-diagram",
-        action="store_true",
-        help="Записать блок-схему, граф вызовов и трассу в debug/ внутри каталога результатов.",
-    )
-    parser.add_argument(
-        "--show-debug",
-        action="store_true",
-        help="Сохранить те же файлы, что --debug-diagram, и открыть окно диагностики.",
-    )
-    parser.add_argument(
-        "--attack-scenario",
-        choices=("none", "mitre-demo", "predictive-demo"),
-        default="none",
-        help=(
-            "none — исправная сеть, mitre-demo — фиксированные эпизоды, predictive-demo — вероятностная серия. "
-            "В обоих сценариях с атаками прогноз выдаётся после обнаружения."
-        ),
-    )
-    parser.add_argument("--detailed-output", action="store_true",
-                        help="Записать снимки и пояснения в details/. При выводе графиков добавить карты и справочники.")
-    parser.add_argument("--reports-only", action="store_true",
-                        help="Записать отчёт, журнал и план SOC в output/reports/ без графиков и окон.")
+    parser.add_argument("--steps", type=int, default=defaults.step_count, metavar="N",
+                        help=f"Число шагов после исходного состояния t0, от 2 (по умолчанию {defaults.step_count}).")
+    parser.add_argument("--step-seconds", type=int, default=defaults.step_seconds, metavar="S",
+                        help=f"Длительность шага от 1 до 10 целых секунд (по умолчанию {defaults.step_seconds}).")
+    parser.add_argument("--attacks", choices=ATTACK_MODE_LABELS, default=defaults.attack_scenario,
+                        help="none — без атак (по умолчанию), sequential — по очереди, overlap — могут пересекаться.")
+    parser.add_argument("--intensity", choices=INTENSITY_LABELS, default=defaults.attack_intensity,
+                        help="Частота и сила атак: low — низкая, medium — средняя (по умолчанию), high — высокая.")
     args = parser.parse_args(argv)
-    if args.reports_only and (args.show_window or args.show_debug or args.debug_diagram):
-        parser.error("--reports-only предназначен для расчёта модели без графики")
-    if args.attack_scenario == "predictive-demo" and args.attack_start_step is None:
-        if args.dynamics_steps is None:
-            args.attack_start_step = PREDICTIVE_DEMO_FIRST_ATTACK_STEP
-    if args.attack_start_step is not None or args.attack_interval_steps is not None:
-        count, _ = _simulation_timing(args)
-        if args.attack_scenario == "none":
-            parser.error("для расписания атак выберите --attack-scenario")
-        if args.attack_start_step is not None and args.attack_start_step > count:
-            parser.error(f"начало атаки должно быть от 1 до {count}")
-    if args.no_packet_simulation and args.show_window:
-        parser.error("интерактивная карта потоков требует пакетную модель; уберите --no-packet-simulation")
-    if args.no_packet_simulation and args.attack_scenario != "none":
-        parser.error("сценарий атак требует пакетную модель; уберите --no-packet-simulation")
+    if args.steps < 2:
+        parser.error("--steps должно быть целым числом не меньше 2")
+    if not 1 <= args.step_seconds <= 10:
+        parser.error("--step-seconds должно быть целым числом от 1 до 10")
     return args
 
 
-def _export_baseline(model, output_dir: Path, d0sl_policy_path: Path, dynamics_config: DynamicsConfig) -> None:
-    from src.gnet9.address_visualizer import export_ip_address_plan
-
-    model.export_json(output_dir / "baseline_topology.json")
-    model.export_graphml(output_dir / "baseline_topology.graphml")
-    model.export_summary(output_dir / "baseline_summary.txt")
-    export_l1_profiles(model, output_dir / "l1_d0sl_profiles.json")
-    export_l1_monitoring(model, output_dir / "l1_monitoring.csv")
-    export_l2_equipment_profiles(model, output_dir / "l2_equipment_profiles.json")
-    export_l0_server_service_catalog(model, output_dir / "l0_server_service_catalog.json")
-    (output_dir / "standards_and_equipment_audit.json").write_text(
-        json.dumps(build_standards_and_equipment_audit(model), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    export_ip_address_plan(model, output_dir / "ip_address_plan.json")
-    export_attack_catalog(
-        model,
-        output_dir / "mitre_attack_catalog.json",
-        dynamics_config,
-    )
-    export_parsed_d0sl_catalog(model, output_dir / "l1_d0sl_parsed.json")
-    shutil.copyfile(d0sl_policy_path, output_dir / "l1_policies.d0sl")
-
-
-def _export_charts(model, dynamics, flow_snapshots, output_dir: Path, *, detailed: bool) -> dict[str, Path]:
+def _export_charts(model, dynamics, output_dir: Path) -> dict[str, Path]:
+    from src.gnet9.address_visualizer import draw_ip_address_map
     from src.gnet9.dynamics_charts import export_dynamics_charts
+    from src.gnet9.flow_visualizer import draw_security_dashboard, draw_service_flow_map
+    from src.gnet9.security_dashboard import peak_security_step
     from src.gnet9.visualizer import GNetVisualizer
 
-    charts = export_dynamics_charts(
-        dynamics,
-        output_dir / "charts",
-        model=model,
-        flow_snapshots=flow_snapshots,
-        detailed=detailed,
-    )
     directory = output_dir / "charts"
+    charts = export_dynamics_charts(dynamics, directory, model=model, detailed=True)
     diagrams = GNetVisualizer(model)
     charts["network"] = directory / NETWORK_MAP_FILE
     first_forecast = next((s["incident_forecast"] for s in dynamics["snapshots"]
                            if s.get("incident_forecast", {}).get("status") == "issued"), None)
     diagrams.draw_network_logic(charts["network"], forecast=first_forecast)
-    if detailed:
-        from src.gnet9.address_visualizer import draw_ip_address_map
-        from src.gnet9.flow_visualizer import draw_security_dashboard, draw_service_flow_map
-        from src.gnet9.security_dashboard import peak_security_step
-
-        charts.update({key: directory / name for key, name in DETAILED_MAP_FILES.items()})
-        diagrams.draw_layer_scheme(charts["levels"])
-        draw_ip_address_map(model, charts["addresses"])
-        snapshots = dynamics["snapshots"]
-        snapshot = snapshots[peak_security_step(snapshots)]
-        flows = snapshot.get("traffic", {}).get("flows", ())
-        suffix = f"шаг {snapshot['step_index']}, {snapshot['time_seconds']} с" if flows else "нет измерений потоков"
-        draw_service_flow_map(model, flows, charts["flows"], title_suffix=suffix)
-        draw_security_dashboard(model, snapshots, charts["security"])
+    charts.update({key: directory / name for key, name in DETAILED_MAP_FILES.items()})
+    diagrams.draw_layer_scheme(charts["levels"])
+    draw_ip_address_map(model, charts["addresses"])
+    snapshots = dynamics["snapshots"]
+    snapshot = snapshots[peak_security_step(snapshots)]
+    flows = snapshot.get("traffic", {}).get("flows", ())
+    suffix = f"шаг {snapshot['step_index']}, {snapshot['time_seconds']} с" if flows else "нет измерений потоков"
+    draw_service_flow_map(model, flows, charts["flows"], title_suffix=suffix)
+    draw_security_dashboard(model, snapshots, charts["security"])
     return charts
 
 
@@ -655,96 +441,27 @@ def main() -> None:
     args = parse_args()
     project_root = Path(__file__).resolve().parent
     output_dir = project_root / "output"
-    if args.reports_only:
-        output_dir = output_dir / "reports"
-    detailed_output = args.detailed_output or args.snapshot_detail != "summary" or args.packet_detail != "summary"
-    if detailed_output:
-        output_dir = output_dir / "details"
     output_dir.mkdir(parents=True, exist_ok=True)
-    debug_enabled = args.debug_diagram or args.show_debug
-    if debug_enabled:
-        from src.gnet9.debug_visualizer import DebugFlowWindow, RuntimeCallTracer, export_debug_artifacts
-
-        runtime_tracer = RuntimeCallTracer(project_root)
-        runtime_tracer.start()
-
-    step_count, step_seconds = _simulation_timing(args)
-    print(f"Расчёт сети · сценарий {args.attack_scenario} · шагов — {step_count}, интервал — {step_seconds} с.", flush=True)
-    d0sl_policy_path = project_root / "policies" / "l1_policies.d0sl"
-    model = GNetBaselineBuilder(d0sl_policy_path=d0sl_policy_path).build()
-    export_packet_detail = args.packet_detail
-    runtime_packet_detail = (
-        "flows"
-        if not args.no_packet_simulation and export_packet_detail == "summary"
-        else export_packet_detail
+    mode = ATTACK_MODE_LABELS[args.attacks]
+    if args.attacks != "none":
+        mode += f", интенсивность — {INTENSITY_LABELS[args.intensity]}"
+    print(f"Расчёт сети · {mode} · число шагов — {args.steps}, длительность шага — {args.step_seconds} с.", flush=True)
+    config = DynamicsConfig(
+        step_count=args.steps, step_seconds=args.step_seconds,
+        attack_scenario=args.attacks, attack_intensity=args.intensity,
+        snapshot_detail="summary", packet_detail="flows",
     )
-    dynamics_config = DynamicsConfig(
-        step_count=step_count,
-        step_seconds=step_seconds,
-        packet_sample_limit=args.packet_sample_limit,
-        include_packet_simulation=not args.no_packet_simulation,
-        snapshot_detail=args.snapshot_detail,
-        packet_detail=runtime_packet_detail,
-        attack_scenario=args.attack_scenario,
-        attack_seed=args.attack_seed,
-        attack_start_step=args.attack_start_step,
-        attack_interval_steps=args.attack_interval_steps,
-        kalman_process_variance=args.kalman_process_variance,
-        kalman_measurement_variance=args.kalman_measurement_variance,
-    )
-    if detailed_output and not args.reports_only:
-        _export_baseline(model, output_dir, d0sl_policy_path, dynamics_config)
+    model = GNetBaselineBuilder(d0sl_policy_path=project_root / "policies" / "l1_policies.d0sl").build()
     dynamics = export_stationary_dynamics(
-        model,
-        output_dir / "network_dynamics.json",
-        dynamics_config,
-        packet_detail=export_packet_detail,
-        include_charts=not args.reports_only,
-        detailed_output=detailed_output,
-        compact_traffic_history=not detailed_output and not args.show_window,
+        model, output_dir / "network_dynamics.json", config, packet_detail="summary",
     )
-    flow_snapshots = dynamics["snapshots"] if dynamics_config.include_packet_simulation else []
-    chart_paths = {}
-    if not args.reports_only:
-        print("Сохраняю графики и карту сети…", flush=True)
-        chart_paths = _export_charts(model, dynamics, flow_snapshots, output_dir, detailed=detailed_output)
-    debug_paths: dict[str, Path] = {}
-    if debug_enabled:
-        runtime_tracer.stop()
-        debug_paths = export_debug_artifacts(runtime_tracer, output_dir / "debug")
-
-    print("Готово.")
-    issued_forecasts = [s["incident_forecast"] for s in dynamics["snapshots"]
-                        if s.get("incident_forecast", {}).get("status") == "issued"]
-    training = dynamics["training_summary"]
-    print(f"Обучение: принято исправных переходов — {training['nominal_transitions']}.")
+    print("Сохраняю графики и карту сети…", flush=True)
+    charts = _export_charts(model, dynamics, output_dir)
+    print(f"Обучение: принято исправных переходов — {dynamics['training_summary']['nominal_transitions']}.")
     print(f"Отчёт — {output_dir / 'run_summary.md'}")
     print(f"Журнал — {output_dir / 'step_log.csv'}")
-    horizon = max((p["horizon_seconds"] for f in issued_forecasts for p in f["horizons"]), default=0)
-    if issued_forecasts:
-        print(f"Купман выпустил прогнозов последствий — {len(issued_forecasts)}. Горизонт до {horizon:g} с.")
-    else:
-        print("За этот прогон прогнозов последствий не выпущено.")
-    if chart_paths:
-        print(f"Графики ({len(chart_paths)}): {output_dir / 'charts'}")
-    if debug_paths:
-        print("Графическая диагностика:")
-        for path in debug_paths.values():
-            print(f"  - {path}")
-
-    windows = []
-    if args.show_window or args.show_debug:
-        from src.gnet9.flow_visualizer import create_service_flow_window, ensure_interactive_backend, show_visualization_windows
-
-        # Backend выбирается до создания первой GUI-фигуры. Это важно и для
-        # одиночного --show-debug: FigureCanvasAgg не умеет показывать окно.
-        ensure_interactive_backend()
-    if args.show_window:
-        windows.append(create_service_flow_window(model, flow_snapshots))
-    if args.show_debug:
-        windows.append(DebugFlowWindow(runtime_tracer))
-    if windows:
-        show_visualization_windows(*windows)
+    print(f"План реагирования — {output_dir / 'detection_rules' / 'soc_playbook.json'}")
+    print(f"Графики и карты ({len(charts)}) — {output_dir / 'charts'}")
 
 
 if __name__ == "__main__":

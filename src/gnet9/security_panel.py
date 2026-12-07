@@ -175,14 +175,17 @@ class SecurityPanel:
         return [line for fact in evidence for line in textwrap.wrap(fact, width=self._wrap_width("chain", 10))] or ["Нет отдельных измерений последствий этой атаки."]
 
     def _recommendation_lines(self):
-        rec = self.data["recommendation"]
+        rec = self._recommendation()
         lines = []
         for number, step in enumerate(rec.get("steps_ru", []), 1):
             lines.extend(textwrap.wrap(f"{number}. {step}", width=self._wrap_width("recommendations", 9.7), subsequent_indent="   "))
-        return lines or ["Продолжайте наблюдение; сохранённой рекомендации для этого шага нет."]
+        return lines or ["Продолжайте наблюдение. План для выбранного сигнала ещё не выпущен."]
+
+    def _recommendation(self):
+        return (self.selected or {}).get("recommendation", self.data["recommendation"])
 
     def _draw_recommendations(self):
-        rec = self.data["recommendation"]
+        rec = self._recommendation()
         requires = rec.get("requires_human_action")
         title = "НУЖНО РЕШЕНИЕ ЧЕЛОВЕКА" if requires else "ДЕЙСТВИЯ · НАБЛЮДЕНИЕ"
         ax = self._base("recommendations", title, AMBER if requires else GREEN)
@@ -206,6 +209,7 @@ class SecurityPanel:
                 self.selected_key = self.visible_alarms[index]["key"]
                 self.manual_selection = True
                 self.evidence_offset = 0
+                self.recommendation_offset = 0
                 self.draw()
                 self.on_selection()
         elif event.inaxes is self.axes["chain"] and event.ydata < .10:

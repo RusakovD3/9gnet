@@ -152,7 +152,7 @@ def test_observation_then_single_forecast_then_reset_with_new_episode():
     issued = observe(3, .3, event)
     assert (issued["detected_step"], issued["issued_step"]) == (2, 3)
     assert issued["status"] == "issued" and issued["target_ids"] == ["C1"]
-    assert [row["target_time_seconds"] for row in issued["horizons"]] == [12, 15, 18, 21, 24, 27]
+    assert [row["target_time_seconds"] for row in issued["horizons"]] == [12, 15, 18, 21, 24, 27, 30]
     # За 3 с K = 0,85^(3/2). Последний импульс u = 0,3 − 0,2K.
     first, second = issued["horizons"][:2]
     assert first["metrics"][metric] == pytest.approx(.378366128)

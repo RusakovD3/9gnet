@@ -328,13 +328,14 @@ def test_healthy_baseline_validation_passes() -> None:
     assert health["violation_count"] == 0
 
 
-def test_stationary_dynamics_snapshots_every_five_seconds() -> None:
+def test_default_dynamics_preserves_topology_over_thirty_two_second_steps() -> None:
     dynamics = simulate_stationary_dynamics(MODEL)
     snapshots = dynamics["snapshots"]
 
     assert dynamics["mode"] == "stationary_healthy_baseline"
-    assert dynamics["config"]["step_count"] == 10
-    assert dynamics["config"]["duration_seconds"] == 50
+    assert dynamics["config"]["step_count"] == 30
+    assert dynamics["config"]["step_seconds"] == 2
+    assert dynamics["config"]["duration_seconds"] == 60
     assert dynamics["health"]["ok"]
     assert dynamics["ideal_t0"]["ok"]
     assert dynamics["ideal_t0"]["status"] == "IDEAL_REALISTIC_BASELINE"
@@ -358,7 +359,7 @@ def test_stationary_dynamics_snapshots_every_five_seconds() -> None:
     assert dynamics["ideal_t0"]["metrics"]["local_power_fault_domain_count"] == L2_NODE_COUNT + 4
     assert dynamics["ideal_t0"]["metrics"]["minimum_link_stability_margin"] >= 0.88
     assert dynamics["ideal_t0"]["metrics"]["l7_decision"] == "OBSERVE"
-    assert [snapshot["time_seconds"] for snapshot in snapshots] == list(range(0, 51, 5))
+    assert [snapshot["time_seconds"] for snapshot in snapshots] == list(range(0, 61, 2))
     assert len(snapshots[0]["nodes"]) == MODEL.graph.number_of_nodes()
     assert len(snapshots[0]["edges"]) == MODEL.graph.number_of_edges()
     assert "tensor" in snapshots[0]["nodes"][0]["tensors"]

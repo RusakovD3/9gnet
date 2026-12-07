@@ -279,6 +279,68 @@ def test_empty_sla_class_and_missing_observations_are_unavailable():
     assert build_run_summary({})["training"]["accepted_transitions_before_first_detection"] is None
 
 
+def test_parallel_cases_have_independent_plans_and_share_only_network_measurements(tmp_path):
+    from src.gnet9.detection_rules import export_detection_rules
+
+    load = "OBS.maximum_target_utilization_percent"
+    loss = "OBS.legitimate_loss_ratio"
+    issued, later = (_snapshot(step, False) for step in (2, 12))
+    for snapshot, loads in ((issued, (90., 40.)), (later, (80., 30.))):
+        snapshot["state_vector"] = {"metric_names": [loss], "vector": [.1]}
+        snapshot["attacks"]["target_observations"] = [
+            {"target_id": target, "estimated_resource_utilization_percent": level}
+            for target, level in zip(("A", "B"), loads)]
+    cases = []
+    for target, technique, predicted in (("A", "T1204", 82.), ("B", None, 25.)):
+        cases.append({
+            "incident_id": f"case-{target}", "target_ids": [target], "target_utilization_ids": [target],
+            "detected_step": 1, "detected_time_seconds": 2, "issued_step": 2, "issued_time_seconds": 4,
+            "ambiguous_observation": technique is None,
+            "metric_scope": {"network": [loss], "target": [load]},
+            "horizons": [{"horizon_seconds": 20, "target_step": 12, "target_time_seconds": 24,
+                          "metrics": {load: predicted, loss: .15}}],
+            "recommendation": {"action": f"inspect-{target}", "steps_ru": [f"Проверить датчик {target}."]},
+            "interpretation": {"classifications": [{"target_id": target, "technique_id": technique}],
+                               "kill_chain": [{"stage": "execution", "label_ru": "Исполнение", "target_id": target,
+                                               "technique_id": technique,
+                                               "status": "hypothesis" if technique else "unknown"}]},
+        })
+    issued["incident_forecast"] = {"status": "issued", "cases": cases, "pending_cases": []}
+    issued["arbitrator"] = {"recommendation": {"steps_ru": ["Общая рекомендация."]},
+                            "trigger_card": {"signals": {"hausdorff": {"value": 0.}}, "attack_kind": "none",
+                                             "response_stage": "observe", "reason_ru": "наблюдать"}}
+    issued["koopman"]["lyapunov_derivative_per_second"] = 0.
+    pending = [{"incident_id": "case-C", "status": "pending", "target_ids": ["C"],
+                "detected_step": 12, "detected_time_seconds": 24}]
+    later["incident_forecast"] = {"status": "pending", "cases": [], "pending_cases": pending, "pending_target_ids": ["C"]}
+    dynamics = {"snapshots": [issued, later]}
+    report = export_run_summary(dynamics, tmp_path)["consequence_forecast"]
+    export_detection_rules(None, iter(dynamics["snapshots"]), tmp_path)
+    playbook = json.loads((tmp_path / "soc_playbook.json").read_text(encoding="utf-8"))
+    assert playbook["pending_cases_at_end"] == report["pending_cases_at_end"] == pending
+    records = report["records"]
+    assert [r["incident_id"] for r in records] == ["case-A", "case-B"]
+    assert [r["horizons"][0]["observed_metrics"][load] for r in records] == [80., 30.]
+    metrics = report["by_horizon_seconds"]["20"]["metrics"]
+    assert metrics[loss]["count"] == 1 and metrics[loss]["mae"] == pytest.approx(.05)
+    assert metrics[load]["count"] == 2 and metrics[load]["mae"] == pytest.approx(3.5)
+    assert [r["recommended_action"] for r in playbook["incidents"]] == ["inspect-A", "inspect-B"]
+    for plan, case in zip(playbook["incidents"], cases):
+        assert plan["incident_id"] == case["incident_id"]
+        assert plan["kill_chain"] == case["interpretation"]["kill_chain"]
+        assert plan["expected_consequences"] == case["horizons"]
+        assert plan["ambiguous_observation"] == case["ambiguous_observation"]
+
+    export_step_log({"snapshots": [issued]}, tmp_path / "step_log.csv")
+    with (tmp_path / "step_log.csv").open(encoding="utf-8-sig", newline="") as stream:
+        row, = csv.DictReader(stream)
+    episodes = json.loads(row["выпуски_по_инцидентам"])
+    assert [ep["primary_action_ru"] for ep in episodes] == ["Проверить датчик A.", "Проверить датчик B."]
+    assert [ep["final_metrics"][load] for ep in episodes] == [82., 25.]
+    markdown = (tmp_path / "run_summary.md").read_text(encoding="utf-8")
+    assert all(ep["incident_id"] in markdown and ep["primary_action_ru"] in markdown for ep in episodes)
+
+
 def test_export_metadata_keeps_existing_keys_and_input_immutable():
     dynamics = {"config": {"packet_detail": "flows"}, "snapshots": [
         {"traffic": {"flows": [{"payload_bytes": 1}], "summary": {"packet_count": 1}}}]}

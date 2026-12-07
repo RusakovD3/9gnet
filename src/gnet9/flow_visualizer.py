@@ -600,13 +600,14 @@ def draw_security_dashboard(model, snapshots: list[dict[str, Any]], path: Path) 
     ax.hlines(103, 24, 768, colors=chart_style.BORDER)
 
     attacks = snapshot.get("attacks", {})
-    current = [alarm for alarm in dashboard["alarms"] if alarm["phase"] != "history"]
+    current = [alarm for alarm in dashboard["alarms"]
+               if alarm["phase"] != "history" or alarm.get("issued_step") == step]
     current.sort(key=lambda alarm: alarm["phase"] != "active")
     observations_end = _draw_security_observations(ax, current, attacks)
     quality_end = _draw_security_quality(ax, attacks.get("sla_restoration", {}).get("tiers", []))
     divider = max(observations_end, quality_end) + 10
     ax.hlines(divider, 24, 768, colors=chart_style.BORDER)
-    y = _dashboard_text(ax, 24, divider + 21, "Первое действие оператора", 17, bold=True)
+    y = _dashboard_text(ax, 24, divider + 21, "Первое действие оператора по сети", 17, bold=True)
     recommendation = dashboard["recommendation"]
     steps = recommendation.get("steps_ru", [])
     action = recommendation.get("primary_action_ru") or (steps[0] if steps else "Рекомендация не сохранена")

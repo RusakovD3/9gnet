@@ -28,8 +28,15 @@ QUICK_TESTS = (
 SMOKE_FILES = (
     "charts/incident_overview.png", "charts/sla_by_class.png",
     "charts/event_timeline.png", "charts/capacity_bottlenecks.png",
-    "charts/network_topology.png",
+    "charts/network_topology.png", "charts/koopman_consequences.png",
+    "charts/arbitrator_signals.png", "charts/attack_traffic.png",
+    "charts/attacked_node_sla.png", "charts/ip_address_map.png",
+    "charts/link_utilization.png", "charts/lyapunov_growth.png",
+    "charts/native_traffic.png", "charts/network_levels.png",
+    "charts/resource_utilization.png", "charts/security_dashboard.png",
+    "charts/service_flow_map.png", "charts/service_sla_forecast.png",
     "step_log.csv", "detection_rules/manifest.json", "detection_rules/soc_playbook.json",
+    "network_dynamics.json", "algorithm_dialogue.md", "algorithm_dialogue.json",
     "run_summary.json", "run_summary.md",
 )
 
@@ -108,8 +115,10 @@ def verify_smoke_exports(output: Path) -> dict[str, str]:
     for name in [*summary["files"].values(), *re.findall(r"\]\(([^)]+)\)", report)]:
         if name not in actual:
             raise ValueError(f"Broken report link: {name}")
-    if summary["observation"]["snapshot_count"] != 2 or not summary["observation"]["ideal_t0_ok"]:
-        raise ValueError("Expected healthy t0 and one subsequent snapshot")
+    if summary["observation"]["snapshot_count"] != 3 or not summary["observation"]["ideal_t0_ok"]:
+        raise ValueError("Ожидались исправный эталон t0 и два шага")
+    if summary["observation"]["last_time_seconds"] != 4:
+        raise ValueError("Два стандартных шага должны занять четыре модельные секунды")
     if summary["consequence_forecast"]["issued_count"] or summary["consequence_forecast"]["scored_points"]:
         raise ValueError("Исправный smoke неожиданно выпустил или оценил прогноз последствий")
     playbook = json.loads((output / summary["files"]["soc_playbook"]).read_bytes())
@@ -120,10 +129,10 @@ def verify_smoke_exports(output: Path) -> dict[str, str]:
             raise ValueError(f"Smoke не подтвердил SLA класса {grade}")
     with (output / "step_log.csv").open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    if [row["шаг"] for row in rows] != ["0", "1"]:
+    if [row["шаг"] for row in rows] != ["0", "1", "2"]:
         raise ValueError("Журнал шагов не соответствует состояниям модели")
-    if rows[1]["модель_обновлена"] != "да" or summary["training"]["accepted_transitions_total"] != 1:
-        raise ValueError("Первый исправный переход не подтверждён")
+    if any(row["модель_обновлена"] != "да" for row in rows[1:]) or summary["training"]["accepted_transitions_total"] != 2:
+        raise ValueError("Два исправных перехода должны войти в обучение")
     return digests
 
 
@@ -177,9 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.profile == "smoke":
             workspace = report_dir / "workspace"
             prepare_smoke_workspace(ROOT, workspace)
-            command("smoke", [sys.executable, "main.py", "--attack-scenario", "none",
-                              "--dynamics-steps", "1", "--snapshot-detail", "summary",
-                              "--packet-detail", "summary"], cwd=workspace)
+            command("smoke", [sys.executable, "main.py", "--steps", "2"], cwd=workspace)
             report["artifacts_sha256"] = verify_smoke_exports(workspace / "output")
             report["checks"].append({"name": "export_contract", "exit_code": 0})
         report["passed"] = True

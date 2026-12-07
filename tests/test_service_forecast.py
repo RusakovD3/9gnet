@@ -39,6 +39,22 @@ def test_linear_headroom_uses_prior_healthy_pairs_and_measured_flow_identity():
     assert result["worst_service"]["time_seconds"] == 10
 
 
+def test_seven_second_period_includes_violation_at_twenty_one_seconds():
+    from src.gnet9.route_stress import RouteStressMonitor
+
+    forecaster = ServiceSLAForecaster(7)
+    # При выдаче запас равен 2 мс и уменьшается на 1 мс за шаг.
+    views = [forecaster.observe([_flow(value, budget=8.)], time_seconds=i * 7)
+             for i, value in enumerate((3., 4., 5., 6., 7., 8., 9.))]
+    predicted = next(w for w in views[3]["warnings"] if w["method"] == "koopman")
+    assert predicted["horizon_seconds"] == 21
+    result = evaluate_service_forecasts(views)
+    assert result["maximum_horizon_seconds"] == 21
+    assert result["by_horizon_seconds"]["21"]["koopman"]["hits"] == 1
+    monitor = RouteStressMonitor(7)
+    assert monitor.observe([], [], time_seconds=0)["horizon_seconds"] == 21
+
+
 def test_gap_is_censored_and_first_failed_measurement_has_unknown_onset():
     model = ServiceSLAForecaster(2)
     views = []

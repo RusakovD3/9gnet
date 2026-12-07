@@ -265,22 +265,26 @@ def test_koopman_exports_energy_metric_with_matching_operator_revision() -> None
         ]
 
 
-def test_koopman_horizon_discretization_never_rounds_above_twenty_seconds() -> None:
+def test_koopman_horizon_reaches_twenty_seconds_at_the_first_available_sample() -> None:
     expected = {
         1: (20, 20),
         2: (10, 20),
-        3: (6, 18),
-        6: (3, 18),
-        7: (2, 14),
+        3: (7, 21),
+        4: (5, 20),
+        5: (4, 20),
+        6: (4, 24),
+        7: (3, 21),
+        8: (3, 24),
+        9: (3, 27),
+        10: (2, 20),
         20: (1, 20),
     }
     for step_seconds, (step_count, horizon_seconds) in expected.items():
         actual_steps = forecast_horizon_steps_for_sample_period(step_seconds)
         assert actual_steps == step_count
-        assert actual_steps * step_seconds == horizon_seconds <= 20
+        assert actual_steps * step_seconds == horizon_seconds
+        assert 20 <= horizon_seconds < 20 + step_seconds
 
-    # При более редкой телеметрии подшага <=20 с не существует: явно остаётся
-    # один coarse-step, а экспорт помечает превышение конфигурационного лимита.
     assert forecast_horizon_steps_for_sample_period(21) == 1
     assert forecast_horizon_steps_for_sample_period(24) == 1
 

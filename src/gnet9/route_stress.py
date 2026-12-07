@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from math import isfinite
 from statistics import median
 
-from .koopman import KOOPMAN_MAXIMUM_FORECAST_SECONDS
+from .koopman import forecast_horizon_steps_for_sample_period
 from .sla_flow_projection import flow_projection_inputs, project_bitrate, project_dns_timeout
 
 
@@ -42,7 +42,7 @@ class RouteStressMonitor:
         if operator_version not in (2, 3, OPERATOR_VERSION):
             raise ValueError("Неизвестная версия рабочего прогноза SLA")
         self.operator_version = operator_version
-        self.horizon = KOOPMAN_MAXIMUM_FORECAST_SECONDS // step_seconds * step_seconds
+        self.horizon = forecast_horizon_steps_for_sample_period(step_seconds) * step_seconds
         self.previous = {}
         self.previous_delay = {}
         self.previous_loss = {}

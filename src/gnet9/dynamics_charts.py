@@ -191,6 +191,7 @@ class RunTimeAxis:
     starts: tuple[float, ...]
     ends: tuple[float, ...]
     recoveries: tuple[float, ...]
+    end_seconds: float
 
     @classmethod
     def from_result(cls, dynamics):
@@ -205,10 +206,14 @@ class RunTimeAxis:
         recovered = {by_step[e["recovered_step"]]
                      for e in dynamics.get("resilience_evaluation", {}).get("episodes", [])
                      if e.get("recovered_step") in by_step}
+        observation_end = max(by_step.values(), default=0) + period
+        forecast_end = max((point["target_time_seconds"] for snapshot in snapshots
+                            for point in snapshot.get("incident_forecast", {}).get("horizons", ())),
+                           default=observation_end)
         return cls(by_step, period, windows,
                    tuple(sorted({w["start"] for w in active})),
                    tuple(sorted({w["end"] for w in active if w["end"] in observed})),
-                   tuple(sorted(recovered)))
+                   tuple(sorted(recovered)), max(observation_end, forecast_end))
 
     def seconds(self, steps):
         return [self.by_step.get(step, np.nan) for step in steps]
@@ -218,7 +223,7 @@ def _save_time(fig, axes, run, path, *, bottom=.28, top=.83, hspace=None, show_r
     """Одинаковый прямоугольник проекции по X во всех PNG, включая карты."""
     fig.set_figwidth(14)
     fig.subplots_adjust(left=.24, right=.92, bottom=bottom, top=top, hspace=hspace)
-    limits = (min(run.by_step.values()), max(run.by_step.values()) + run.period) if run.by_step else (0, run.period)
+    limits = min(run.by_step.values(), default=0), run.end_seconds
     guides = [(run.starts, RED, "-", "Начало атаки"),
               (run.ends, AMBER, "--", "Конец атаки")]
     if show_recovery:
@@ -324,10 +329,17 @@ def _plot_koopman(snapshots, run, path):
     fig, axes = plt.subplots(2, 1, figsize=(14, 6.5), sharex=True)
     _plot_target_load(axes[0], snapshots)
     _plot_projected_metric(axes[1], snapshots, "OBS.gold_sla_compliance_ratio", scale=100)
-    _style_axes(axes[0], "Максимальная загрузка целей выпуска", "% ресурса")
-    _style_axes(axes[1], "Выполнение SLA золотого класса", "% потоков")
-    fig.text(.24, .032, "Пунктир начинается на шаге выпуска прогноза. "
-             "Разрыв линии факта означает, что для части целей нет измерений.", color=MUTED, fontsize=8)
+    issued = any(s.get("incident_forecast", {}).get("status") == "issued" for s in snapshots)
+    _style_axes(axes[0], "Загрузка узлов, для которых выдан прогноз", "% ресурса", (0, 100), legend=issued)
+    if not issued:
+        axes[0].set_yticks([])
+        axes[0].text(.5, .5, "За время наблюдения прогноз последствий не выпускался",
+                     transform=axes[0].transAxes, color=MUTED, ha="center", va="center")
+    _style_axes(axes[1], "Выполнение SLA золотого класса", "% потоков", (0, 100))
+    if issued:
+        last_time = max(run.by_step.values())
+        fig.text(.24, .032, f"Наблюдения до {last_time:g} с. Пунктир показывает прогноз. "
+                 "Разрыв линии измерений означает пропуск данных.", color=MUTED, fontsize=8)
     _save_time(fig, axes, run, path, bottom=.15, top=.88, hspace=.52)
 
 

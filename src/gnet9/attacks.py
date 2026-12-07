@@ -9,6 +9,7 @@ MITRE ATT&CK задаёт таксономию и поведение атак, �
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
@@ -24,7 +25,7 @@ from .attack_signatures import (
     MITRE_T1110_001_ATTEMPTS_PER_SECOND, SIGNATURE_LIMITS, flood_fields,
 )
 from .models import NetworkModel
-from .constants import SLA_PRIORITY_ORDER
+from .constants import MINIMUM_COVARIANCE_SAMPLES, SLA_PRIORITY_ORDER
 from .routing import has_data_path, shortest_data_path
 from .service_catalog import LL_HLS_PIPELINE_DELAY_MS
 from .transport_queue import apply_transport_queues
@@ -541,6 +542,13 @@ FLOOD_VARIANTS = (
 
 MITRE_DEMO_ATTACKS += SERVICE_REQUEST_ATTACKS + EXTENDED_DEMO_ATTACKS + FLOOD_VARIANTS
 MITRE_DEMO_STEP_COUNT = max(p.temporal.start_step + p.temporal.duration_steps - 1 for p in MITRE_DEMO_ATTACKS)
+
+# В исходном каталоге длительность и время нарастания записаны в отсчётах по 5 с.
+CATALOG_STEP_SECONDS = 5
+MAX_PULSE_SECONDS = CATALOG_STEP_SECONDS * max(p.temporal.duration_steps for p in MITRE_DEMO_ATTACKS)
+WEIBULL_MODES = {"sequential", "overlap"}
+# Среднее время ожидания (с) и доля пиковой нагрузки профиля.
+ATTACK_INTENSITIES = {"low": (24.0, 0.65), "medium": (12.0, 0.82), "high": (6.0, 1.0)}
 
 # Новый демонстрационный профиль рассчитан на 160 переходов по 2 секунды.
 # Девять — это верхняя граница числа атак в одном прогоне, а не гарантия:
@@ -1112,6 +1120,54 @@ def _scenario_options(
     )
 
 
+def weibull_parameters(mode: str, intensity: str) -> dict[str, Any]:
+    """Время ожидания в секундах. При среднем 12 с и k=1,5 масштаб ≈13,29 с."""
+    mean_wait, peak_fraction = ATTACK_INTENSITIES[intensity]
+    shape = PREDICTIVE_DEMO_WEIBULL_SHAPE
+    return {
+        "distribution": "weibull",
+        "shape": shape,
+        "scale_seconds": mean_wait / math.gamma(1.0 + 1.0 / shape),
+        "mean_wait_seconds": mean_wait,
+        "wait_from": "previous_pulse_end" if mode == "sequential" else "previous_onset",
+        "peak_intensity_fraction": peak_fraction,
+        "warmup_transitions": MINIMUM_COVARIANCE_SAMPLES,
+        "value_origin": "simulation_assumption",
+    }
+
+
+@lru_cache(maxsize=8)
+def _weibull_profiles(mode: str, intensity: str, seed: int,
+                      step_seconds: int, step_count: int) -> tuple[AttackProfile, ...]:
+    """Первые четыре перехода исправны. Продление окна не меняет его начало."""
+    if step_seconds <= 0 or step_count < 0:
+        raise ValueError("Для расписания нужны положительный шаг и неотрицательное число шагов")
+    parameters = weibull_parameters(mode, intensity)
+    waits = random.Random(seed)
+    order = random.Random(f"profiles:{seed}")
+    templates: list[AttackProfile] = []
+    profiles: list[AttackProfile] = []
+    clock = MINIMUM_COVARIANCE_SAMPLES * step_seconds
+    while True:
+        clock += waits.weibullvariate(parameters["scale_seconds"], parameters["shape"])
+        start = max(MINIMUM_COVARIANCE_SAMPLES + 1, math.ceil(clock / step_seconds))
+        if start > step_count:
+            return tuple(profiles)
+        if not templates:
+            templates = list(MITRE_DEMO_ATTACKS)
+            order.shuffle(templates)
+        template = templates.pop()
+        temporal = template.temporal
+        duration = math.ceil(temporal.duration_steps * CATALOG_STEP_SECONDS / step_seconds)
+        rise = math.ceil(temporal.rise_steps * CATALOG_STEP_SECONDS / step_seconds)
+        profiles.append(replace(
+            template, attack_id=f"{template.attack_id}-{len(profiles) + 1}",
+            temporal=replace(temporal, start_step=start, duration_steps=duration, rise_steps=rise),
+        ))
+        if mode == "sequential":
+            clock += duration * step_seconds
+
+
 def _profiles_for_scenario(
     model: NetworkModel | None,
     scenario: str,
@@ -1121,6 +1177,9 @@ def _profiles_for_scenario(
     step_count: int,
     config: Any | None = None,
 ) -> tuple[AttackProfile, ...]:
+    if scenario in WEIBULL_MODES:
+        return _weibull_profiles(scenario, getattr(config, "attack_intensity", "medium"),
+                                 seed, step_seconds, step_count)
     if scenario == "mitre-demo":
         profiles = MITRE_DEMO_ATTACKS
     elif scenario == "predictive-demo":
@@ -1758,12 +1817,22 @@ def active_attack_events(
     )
 
     events: list[dict[str, Any]] = []
-    for realization_index, profile in enumerate(profiles):
+    peak_fraction = 1.0
+    first = 0
+    if scenario in WEIBULL_MODES:
+        _, peak_fraction = ATTACK_INTENSITIES[getattr(config, "attack_intensity", "medium")]
+        # Расписание отсортировано. Пропускаем уже закончившиеся и будущие импульсы.
+        max_steps = math.ceil(MAX_PULSE_SECONDS / resolved_step_seconds)
+        start_key = lambda profile: profile.temporal.start_step
+        first = bisect_right(profiles, step_index - max_steps, key=start_key)
+        stop = bisect_right(profiles, step_index, lo=first, key=start_key)
+        profiles = profiles[first:stop]
+    for realization_index, profile in enumerate(profiles, start=first):
         relative_step = step_index - profile.temporal.start_step
         if relative_step < 0 or relative_step >= profile.temporal.duration_steps:
             continue
         intensity = min(1.0, (relative_step + 1) / max(profile.temporal.rise_steps + 1, 1) + 0.25)
-        intensity = round(intensity, 4)
+        intensity = round(intensity * peak_fraction, 4)
         if profile.kind == AttackKind.DDOS:
             route_context = _reflection_route_context(model, profile)
             routes = route_context["response_routes"]

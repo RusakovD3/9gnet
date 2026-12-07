@@ -8,12 +8,13 @@ import platform
 from importlib import metadata
 from pathlib import Path
 
-from .constants import (ATTACK_KIND_DISPLAY_NAMES, CONSEQUENCE_METRICS,
-                        DETAILED_MAP_FILES, NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES,
+from .constants import (ATTACK_KIND_DISPLAY_NAMES, ATTACK_MODE_LABELS, CONSEQUENCE_METRICS,
+                        DETAILED_MAP_FILES, INTENSITY_LABELS, NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES,
                         SLA_COMPLIANCE_METRICS, dynamics_chart_files)
 from .decision_dialogue import describe_defense_choice
 from .flow_details import TRAFFIC_LABELS
 from .incident_analysis import observed_target_loads
+from .incident_forecast import issued_incident_cases
 from .l1_d0sl import measured_sla_ratios, measured_tier_compliance
 from .security_dashboard import peak_security_step
 
@@ -74,6 +75,77 @@ def _observed_metrics(snapshot):
     return values
 
 
+def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon, counts, compared):
+    issue_metrics, issue_loads = observed.get(issue_key, ({}, {}))
+    baseline = dict(issue_metrics)
+    scope = forecast.get("target_utilization_ids", issue_loads.keys())
+    issue_targets = set(scope or ())
+    if issue_targets and issue_targets <= issue_loads.keys():
+        baseline[TARGET_LOAD] = max(issue_loads[node] for node in issue_targets)
+    else:
+        baseline.pop(TARGET_LOAD, None)
+    issue_matches = (issue_key in observed and _number(issue_key[0]) is not None
+                     and forecast.get("issued_step", issue_key[0]) == issue_key[0]
+                     and forecast.get("issued_time_seconds", issue_key[1]) == issue_key[1])
+    record = {key: forecast.get(key) for key in ("incident_id", "metric_scope", "ambiguous_observation",
+              "detected_step", "detected_time_seconds",
+              "issued_step", "issued_time_seconds", "target_ids", "detection", "spectrum", "lyapunov_stability_factor",
+              "forcing_assumption", "interpretation", "game_theory")}
+    record["recommendation"] = forecast.get("recommendation", {})
+    if "target_load_assumption" in forecast:
+        record["target_load_assumption"] = forecast["target_load_assumption"]
+    if "target_load_ranges_percent" in forecast:
+        record["target_load_ranges_percent"] = forecast["target_load_ranges_percent"]
+    record["target_utilization_ids"] = sorted(issue_targets)
+    record["issue_observed_metrics"] = baseline if issue_matches else {}
+    record["horizons"] = []
+    for point in forecast.get("horizons", ()):
+        horizon = point["horizon_seconds"]
+        summary = by_horizon.setdefault(f"{horizon:g}", {k: 0 for k in counts} | {"metrics": {}})
+        target = point["target_time_seconds"]
+        future_point = (issue_matches and horizon > 0 and point["target_step"] > issue_key[0]
+                        and point["target_time_seconds"] > issue_key[1]
+                        and math.isclose(target - issue_key[1], horizon, rel_tol=0, abs_tol=1e-9))
+        actual, target_loads = observed.get((point["target_step"], target), ({}, {})) if future_point else ({}, {})
+        censored = (future_point and last_time is not None and last_step is not None
+                    and target > last_time and point["target_step"] > last_step)
+        measured = {}
+        predictions = {k: v for k, v in point["metrics"].items() if k in CONSEQUENCE_METRICS}
+        paired = 0
+        for name, predicted in predictions.items():
+            metric = summary["metrics"].setdefault(name, {"count": 0, "missing_count": 0, "right_censored_count": 0,
+                                                         "mae": 0.0, "persistence_mae": 0.0,
+                                                         "unit": CONSEQUENCE_METRICS[name][1]})
+            value = actual.get(name)
+            if name == TARGET_LOAD:
+                value = (max(target_loads[node] for node in issue_targets)
+                         if name in baseline and issue_targets <= target_loads.keys() else None)
+            if value is not None:
+                measured[name] = value
+            comparable = value is not None and name in baseline and _number(predicted) is not None
+            paired += int(comparable)
+            # Одна и та же проекция общей сети может присутствовать в нескольких планах.
+            population = tuple(record["target_utilization_ids"]) if name == TARGET_LOAD else ()
+            comparison = (horizon, point["target_step"], target, name, population, predicted)
+            if comparison in compared:
+                continue
+            compared.add(comparison)
+            if not comparable:
+                metric["right_censored_count" if censored else "missing_count"] += 1
+                continue
+            metric["count"] += 1
+            metric["mae"] += abs(predicted - value)
+            metric["persistence_mae"] += abs(baseline[name] - value)
+        status = "scored" if paired else "right_censored" if censored else "missing"
+        if 0 < paired < len(predictions):
+            summary["partially_scored_points"] += 1
+            counts["partially_scored_points"] += 1
+        summary[f"{status}_points"] += 1
+        counts[f"{status}_points"] += 1
+        record["horizons"].append({**point, "observed_metrics": measured, "evaluation_status": status})
+    return record
+
+
 def evaluate_consequences(snapshots):
     """Сравнить выпущенные точки с измерением ровно в указанном шаге и времени."""
     observed = {(s.get("step_index"), s["time_seconds"]): (_observed_metrics(s), observed_target_loads(s.get("attacks", {})) or {})
@@ -84,75 +156,17 @@ def evaluate_consequences(snapshots):
     by_horizon = {}
     counts = {"scored_points": 0, "right_censored_points": 0, "missing_points": 0, "partially_scored_points": 0}
     for snapshot in snapshots:
-        forecast = snapshot.get("incident_forecast", {})
-        if forecast.get("status") != "issued":
-            continue
-        issue_key = (snapshot.get("step_index"), snapshot.get("time_seconds"))
-        baseline = _observed_metrics(snapshot)
-        issue_loads = observed_target_loads(snapshot.get("attacks", {})) or {}
-        scope = forecast.get("target_utilization_ids", issue_loads.keys())
-        issue_targets = set(scope or ())
-        if issue_targets and issue_targets <= issue_loads.keys():
-            baseline[TARGET_LOAD] = max(issue_loads[node] for node in issue_targets)
-        else:
-            baseline.pop(TARGET_LOAD, None)
-        issue_matches = (forecast.get("issued_step", issue_key[0]) == issue_key[0]
-                         and forecast.get("issued_time_seconds", issue_key[1]) == issue_key[1])
-        record = {key: forecast.get(key) for key in ("detected_step", "detected_time_seconds",
-                  "issued_step", "issued_time_seconds", "target_ids", "detection", "spectrum", "lyapunov_stability_factor",
-                  "forcing_assumption", "interpretation", "game_theory")}
-        record["recommendation"] = snapshot.get("arbitrator", {}).get("recommendation", {})
-        if "target_load_assumption" in forecast:
-            record["target_load_assumption"] = forecast["target_load_assumption"]
-        if "target_load_ranges_percent" in forecast:
-            record["target_load_ranges_percent"] = forecast["target_load_ranges_percent"]
-        record["target_utilization_ids"] = sorted(issue_targets)
-        record["issue_observed_metrics"] = baseline if issue_matches else {}
-        record["horizons"] = []
-        for point in forecast.get("horizons", ()):
-            horizon = point["horizon_seconds"]
-            summary = by_horizon.setdefault(f"{horizon:g}", {k: 0 for k in counts} | {"metrics": {}})
-            target = point["target_time_seconds"]
-            future_point = (issue_matches and horizon > 0 and point["target_step"] > snapshot["step_index"]
-                            and point["target_time_seconds"] > snapshot["time_seconds"]
-                            and math.isclose(target - snapshot["time_seconds"], horizon, rel_tol=0, abs_tol=1e-9))
-            actual, target_loads = observed.get((point["target_step"], target), ({}, {})) if future_point else ({}, {})
-            censored = (future_point and last_time is not None and last_step is not None
-                        and target > last_time and point["target_step"] > last_step)
-            measured = {}
-            predictions = {k: v for k, v in point["metrics"].items() if k in CONSEQUENCE_METRICS}
-            paired = 0
-            for name, predicted in predictions.items():
-                metric = summary["metrics"].setdefault(name, {"count": 0, "missing_count": 0, "right_censored_count": 0,
-                                                             "mae": 0.0, "persistence_mae": 0.0,
-                                                             "unit": CONSEQUENCE_METRICS[name][1]})
-                value = actual.get(name)
-                if name == TARGET_LOAD:
-                    value = (max(target_loads[node] for node in issue_targets)
-                             if name in baseline and issue_targets <= target_loads.keys() else None)
-                if value is not None:
-                    measured[name] = value
-                if value is None or name not in baseline or _number(predicted) is None:
-                    metric["right_censored_count" if censored else "missing_count"] += 1
-                    continue
-                paired += 1
-                metric["count"] += 1
-                metric["mae"] += abs(predicted - value)
-                metric["persistence_mae"] += abs(baseline[name] - value)
-            status = "scored" if paired else "right_censored" if censored else "missing"
-            if 0 < paired < len(predictions):
-                summary["partially_scored_points"] += 1
-                counts["partially_scored_points"] += 1
-            summary[f"{status}_points"] += 1
-            counts[f"{status}_points"] += 1
-            record["horizons"].append({**point, "observed_metrics": measured, "evaluation_status": status})
-        records.append(record)
+        compared = set()
+        for forecast in issued_incident_cases(snapshot):
+            records.append(_score_case(forecast, (snapshot.get("step_index"), snapshot.get("time_seconds")),
+                                       observed, last_time, last_step, by_horizon, counts, compared))
     for summary in by_horizon.values():
         for metric in summary["metrics"].values():
             for key in ("mae", "persistence_mae"):
                 metric[key] = metric[key] / metric["count"] if metric["count"] else None
     final_observation = snapshots[-1].get("incident_forecast", {}) if snapshots else {}
     return {"issued_count": len(records), "pending_target_ids_at_end": final_observation.get("pending_target_ids", []),
+            "pending_cases_at_end": final_observation.get("pending_cases", []),
             **counts, "by_horizon_seconds": by_horizon, "records": records}
 
 
@@ -164,7 +178,8 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
                 if snapshot.get("koopman", {}).get("nominal_training", {}).get("transition_accepted") is True]
     acceptance_available = any("nominal_training" in snapshot.get("koopman", {}) for snapshot in snapshots)
     first_detection = next((s["step_index"] for s in snapshots
-                            if s.get("incident_forecast", {}).get("status") == "pending"), None)
+                            if s.get("incident_forecast", {}).get("status") == "pending"
+                            or s.get("incident_forecast", {}).get("pending_cases")), None)
     finite_times = [time for snapshot in snapshots
                     if (time := _number(snapshot.get("time_seconds"))) is not None]
     observed_attacks = [snapshot for snapshot in snapshots if snapshot.get("attacks", {}).get("events")]
@@ -177,7 +192,7 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
     forecast = evaluate_consequences(snapshots)
     charts = dynamics_chart_files(dynamics, detailed=detailed_output)
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "scope": "offline_simulation_not_independent_external_validation",
         "runtime": {"python": platform.python_version(),
                     "packages": {name: metadata.version(name) for name in ("numpy", "networkx", "matplotlib")}},
@@ -222,7 +237,7 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
         "operation_mode": "forecast_and_human_recommendations_only",
         "events": [{key: record.get(key) for key in (
             "attack_id", "kind", "attack_family", "attack_mechanism", "attack_label_ru",
-            "target_id", "first_step", "last_step", "actions", "response_stages")}
+            "target_id", "first_step", "last_step", "actions", "response_stages", "scope")}
             for record in dynamics.get("attack_response_evaluation", [])],
         "interpretation_ru": [
             "На шаге после сигнала Купман учитывает измеренный импульс на ближайшем интервале и рассчитывает дальнейшее свободное развитие. В JSON приведены также продолжительное воздействие и свободное восстановление.",
@@ -390,8 +405,13 @@ def write_run_summary(summary, directory: Path):
     json_path, text_path = directory / "run_summary.json", directory / "run_summary.md"
     json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     prediction, training = summary["consequence_forecast"], summary["training"]
+    config = summary["config"]
+    mode = config.get("attack_scenario", "не указан")
+    description = ATTACK_MODE_LABELS.get(mode, mode)
+    if mode in {"sequential", "overlap"} and config.get("attack_intensity") in INTENSITY_LABELS:
+        description += f", интенсивность — {INTENSITY_LABELS[config['attack_intensity']]}"
     lines = ["# Итог прогона GNet9", "",
-        f"Сценарий: `{summary['config'].get('attack_scenario', 'не указан')}`. "
+        f"Режим — {description}. "
         f"Период наблюдений: {_display(summary['observation']['first_time_seconds'])}–"
         f"{_display(summary['observation']['last_time_seconds'])} с.", ""]
     t0 = {True: "исправен", False: "проверка выявила нарушения"}.get(summary["observation"]["ideal_t0_ok"], "нет данных")
@@ -412,18 +432,29 @@ def write_run_summary(summary, directory: Path):
                   f"из них с частью показателей — {_display(prediction.get('partially_scored_points'))}. "
                   f"За концом прогона — {prediction['right_censored_points']}, "
                   f"без сравнимых данных внутри записи — {prediction['missing_points']}.", "",
-                  "| Сигнал, шаг / с | Выпуск, шаг / с | Цель | Техника MITRE | Горизонт, с | Потери к концу горизонта, прогноз / факт |",
-                  "|---|---|---|---|---:|---|"]
+                  "| Эпизод | Сигнал, шаг / с | Выпуск, шаг / с | Цель | Гипотеза MITRE | Горизонт, с | Загрузка цели в конце, % (прогноз / факт) | Потери в сети в конце, прогноз / факт |",
+                  "|---|---|---|---|---|---:|---|---|"]
         for record in prediction["records"]:
             points = record["horizons"]
             last = max(points, key=lambda p: p["horizon_seconds"]) if points else {}
             loss = "OBS.legitimate_loss_ratio"
-            techniques = sorted({c["technique_id"] for c in (record.get("interpretation") or {}).get("classifications", [])
-                                 if c.get("technique_id")})
-            lines.append(f"| {record['detected_step']} / {_display(record['detected_time_seconds'])} "
+            hypotheses = set()
+            for classification in (record.get("interpretation") or {}).get("classifications", []):
+                label = ATTACK_KIND_DISPLAY_NAMES.get(classification.get("kind"), "")
+                technique = classification.get("technique_id")
+                if label or technique:
+                    hypotheses.add(" · ".join(filter(None, (label, technique))))
+            load_prediction = last.get("metrics", {}).get(TARGET_LOAD)
+            load_observed = last.get("observed_metrics", {}).get(TARGET_LOAD)
+            hypothesis = ", ".join(sorted(hypotheses)) or "не определена"
+            if record.get("ambiguous_observation"):
+                hypothesis += " (сигналы неоднозначны)"
+            lines.append(f"| {record.get('incident_id') or '—'} "
+                         f"| {record['detected_step']} / {_display(record['detected_time_seconds'])} "
                          f"| {record['issued_step']} / {_display(record['issued_time_seconds'])} "
                          f"| {', '.join(record['target_ids'] or []) or 'нет данных'} "
-                         f"| {', '.join(techniques) or 'не определена'} | {_display(last.get('horizon_seconds'))} "
+                         f"| {hypothesis} | {_display(last.get('horizon_seconds'))} "
+                         f"| {_display(load_prediction)} / {_display(load_observed)} "
                          f"| {_display(last.get('metrics', {}).get(loss), percent=True)} / "
                          f"{_display(last.get('observed_metrics', {}).get(loss), percent=True)} |")
         lines += ["", "<details>", "<summary>Признаки, устойчивость и решение арбитра по инцидентам</summary>", ""]
@@ -432,7 +463,8 @@ def write_run_summary(summary, directory: Path):
             chain = (record.get("interpretation") or {}).get("kill_chain", [])
             stages = [f"{s.get('level', '?')} · {s['label_ru']} ({s['technique_id']})"
                       for s in chain if s.get("status") == "hypothesis"]
-            lines += [f"**Шаг {record['issued_step']}.** Спектральный радиус — {_display(spectrum.get('spectral_radius'))}. "
+            label = " · ".join(filter(None, (record.get("incident_id"), ", ".join(record.get("target_ids") or []))))
+            lines += [f"**Шаг {record['issued_step']} · {label or 'сигнал датчика'}.** Спектральный радиус — {_display(spectrum.get('spectral_radius'))}. "
                       f"Коэффициент Ляпунова V(Kz)/V(z) — {_display(record.get('lyapunov_stability_factor'))}.",
                       "Гипотезы об этапах по наблюдениям — " + (", ".join(stages) if stages else "нет данных") + "."]
             game = record.get("game_theory") or {}
@@ -443,14 +475,17 @@ def write_run_summary(summary, directory: Path):
                              f"Чистых равновесий Нэша — {len(game.get('pure_nash_equilibria', []))}. "
                              f"Разовые затраты (CAPEX) — {_display(costs.get('capex_points'))}, "
                              f"текущие за горизонт (OPEX) — {_display(costs.get('opex_points'))} условных единиц.")
-            if "complete_result" in summary["files"]:
-                lines += [f"- {step}" for step in record["recommendation"].get("steps_ru", [])]
+            steps = record["recommendation"].get("steps_ru", [])
+            if steps:
+                lines += ["", *(f"- {step}" for step in steps)]
             lines.append("")
         lines += ["</details>", "", "<details>", "<summary>Ошибки по каждому горизонту и показателю</summary>", "",
                   "Средняя абсолютная ошибка (MAE) приведена в единицах показателя. "
                   "Базовый прогноз сохраняет значение на момент выпуска. Для обеих ошибок использованы одни и те же пары. "
                   "Для загрузки цели в процентах абсолютная ошибка выражена в процентных пунктах. "
-                  "Максимум сравнивается на том же наборе узлов, что и в момент выдачи.", "",
+                  "Максимум сравнивается на том же наборе узлов, что и в момент выдачи. "
+                  "Одинаковый прогноз одного показателя для одной и той же цели или сети "
+                  "на одном выпуске учитывается в ошибке один раз.", "",
                   "| Горизонт, с | Показатель | Единица показателя | Пар | Пропусков | За концом записи | MAE Купмана | MAE базового прогноза |",
                   "|---:|---|---|---:|---:|---:|---:|---:|"]
         for h, row in sorted(prediction["by_horizon_seconds"].items(), key=lambda item: float(item[0])):

@@ -212,3 +212,34 @@ def test_incident_panel_shows_detection_then_only_issued_hypotheses_and_their_le
 def test_invalid_snapshot_index_is_rejected(index):
     with pytest.raises(ValueError):
         build_security_dashboard([snapshot(0)], index)
+
+
+def test_parallel_cases_on_one_target_keep_their_own_history_chain_and_advice():
+    cases = [{"incident_id": f"OBS-1-{i}", "target_ids": ["C1"]} for i in (1, 2)]
+    first, second = [case["incident_id"] for case in cases]
+    samples = [snapshot(t) for t in (2, 4, 6)]
+    for step, sample in enumerate(samples, 1):
+        sample["step_index"] = step
+        sample["incident_forecast"] = {
+            "status": ("pending", "issued", "active")[step - 1],
+            "active_case_ids": [first, second] if step == 1 else [second],
+            "pending_cases": cases if step == 1 else [], "cases": [],
+        }
+    for case, kind, technique in zip(cases, ("brute_force", "syn_flood"), ("T1110", "T1499.001")):
+        reading = {"target_id": "C1", "kind": kind, "technique_id": technique,
+                   "technique_probabilities": {technique: .7}, "mitre_technique_candidates": [technique]}
+        samples[1]["incident_forecast"]["cases"].append({
+            **case, "issued_step": 2, "recommendation": {"steps_ru": [kind]},
+            "interpretation": {"classifications": [reading],
+                "kill_chain": [{"stage": "delivery", "status": "hypothesis", "technique_id": technique,
+                                "label_ru": kind, "target_id": "C1"}]},
+        })
+    for index in (1, 2):
+        result = {a["incident_id"]: a for a in build_security_dashboard(samples, index)["alarms"]}
+        assert set(result) == {first, second}
+        assert result[first]["phase"] == "history" and result[first]["last_seen_seconds"] == 2
+        assert result[second]["phase"] == "active" and result[second]["last_seen_seconds"] == samples[index]["time_seconds"]
+        for alarm in result.values():
+            assert alarm["first_seen_seconds"] == 2
+            assert alarm["recommendation"]["steps_ru"] == [alarm["kind"]]
+            assert [stage["label"] for stage in alarm["classic_chain"]] == [alarm["kind"]]

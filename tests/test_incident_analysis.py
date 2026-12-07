@@ -65,15 +65,20 @@ def test_overlapping_readings_with_the_same_fields_survive_two_releases_and_rese
     assert first["detected_step"] == 1 and first["issued_step"] == 2
     assert first["pending_target_ids"] == ["C1", "C2"]
     previous, = first["interpretation"]["classifications"]
-    assert (previous["target_id"], previous["step_index"], previous["technique_id"]) == ("C1", 1, "T1499.001")
+    assert (previous["target_id"], previous["step_index"], previous["technique_id"]) == ("C1", 2, "T1499.001")
 
     second = observe(3, [scan, dhcp, syn])
     assert second["detected_step"] == 2 and second["issued_step"] == 3 and second["pending_target_ids"] == []
     classes = second["interpretation"]["classifications"]
     assert [(row["target_id"], row["step_index"], row["kind"]) for row in classes] == [
-        ("C1", 2, "syn_flood"), ("C1", 2, "dhcp_flood"), ("C2", 3, "network_discovery"),
+        ("C1", 3, "dhcp_flood"), ("C2", 3, "network_discovery"),
     ]
-    assert all("previous_signals" not in row for row in classes if row["target_id"] == "C1")
+    # Неизменившийся отсчёт SYN уже имеет собственный выпуск на шаге 2.
+    # На шаге 3 выдаются только два дополнительно обнаруженных эпизода.
+    pending_ids = {row["incident_id"] for row in first["pending_cases"]}
+    assert pending_ids == {case["incident_id"] for case in second["cases"]}
+    assert all(len(case["interpretation"]["classifications"]) == 1 for case in second["cases"])
+    assert all("previous_signals" in row for row in classes)
     assert observe(4, [dhcp])["status"] == "active"
 
 
@@ -313,3 +318,85 @@ def test_wald_tied_guarantees_use_stable_scenario_cost_then_action_also_without_
                 assert (game["recommended_action"], game["selected"]["attacker_action"]) == (expected, "X")
                 assert game["minimax_loss"]["action"] == expected
                 assert game["wald_maximin"]["worst_outcome_by_action"][expected] == game["selected"]
+
+
+def test_distinct_sensors_have_separate_forecasts_games_and_response_steps():
+    from src.gnet9.koopman import KoopmanOnlineAnalyzer, apply_koopman_to_arbitrator
+
+    load = "OBS.maximum_target_utilization_percent"
+    metrics = [load, "OBS.legitimate_loss_ratio"]
+    state = {"metric_names": metrics, "vector": [0., 0.]}
+    readings = [
+        {"sensor_node_id": "C1", "signals": {"syn_backlog_growth_ratio": .9}},
+        {"sensor_node_id": "C2", "signals": {"distinct_probed_services_count": 12}},
+    ]
+    attacks = {"signature_observations": readings, "target_observations": [
+        {"target_id": "C1", "estimated_resource_utilization_percent": 80.},
+        {"target_id": "C2", "estimated_resource_utilization_percent": 40.},
+    ]}
+    def observe(annotation):
+        analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, state, step_seconds=7)
+        for i in range(3):
+            current = {**attacks, **annotation} if i else {}
+            view = analyzer.analyze_step(MODEL, state, attack_state=current,
+                                         step_index=i, time_seconds=7*i)
+        snapshot = {"arbitrator": {}, "attacks": current}
+        apply_koopman_to_arbitrator(snapshot, view, model=MODEL)
+        return view["incident_forecast"]["cases"]
+
+    syn, scan = observe({})
+    assert observe({"events": [{"attack_id": "OTHER", "start_step": 99}],
+                    "next_attack_start": 3}) == [syn, scan]
+    assert syn["incident_id"] != scan["incident_id"]
+    for case, target, level, kind, technique, term in (
+            (syn, "C1", 80., "syn_flood", "T1499.001", "SYN"),
+            (scan, "C2", 40., "network_discovery", "T1046", "разным службам")):
+        assert case["target_ids"] == case["recommendation"]["target_ids"] == [target]
+        assert case["recommendation"]["attack_kind"] == kind
+        assert any(term in row for row in case["recommendation"]["steps_ru"])
+        assert case["game_theory"]["recognized_technique_ids"] == [technique]
+        assert {stage["target_id"] for stage in case["interpretation"]["kill_chain"]
+                if stage["status"] == "hypothesis"} == {target}
+        assert case["metric_scope"] == {"target": [load], "network": ["OBS.legitimate_loss_ratio"]}
+        assert [p["horizon_seconds"] for p in case["horizons"]] == [7, 14, 21]
+        assert all(p["metrics"][load] == level for p in case["horizons"])
+        assert case["detected_step"] == 1 and case["issued_step"] == 2
+
+
+def test_indistinguishable_new_reading_keeps_alternative_evidence_without_false_history():
+    from src.gnet9.incident_forecast import IncidentMonitor
+
+    monitor = IncidentMonitor()
+    def observe(step, counts):
+        return monitor.observe(step=step, time=step*2, signatures=[
+            {"sensor_node_id": "C1", "signals": {"distinct_probed_services_count": count}}
+            for count in counts], geometric_targets=[], local=None, runtime_state={}, model=MODEL)
+
+    observe(1, [4])
+    second, first_inputs = observe(2, [5, 6])
+    assert second["cases"][0]["ambiguous_observation"]
+    assert not first_inputs["continued"] and "previous_signals" not in first_inputs["evidence"][0]
+    pending, = second["pending_cases"]
+    third, inputs = observe(3, [5, 6])
+    issued, = third["cases"]
+    assert issued["incident_id"] == pending["incident_id"]
+    assert issued["ambiguous_observation"] and not third["pending_cases"]
+    assert [r["signals"]["distinct_probed_services_count"] for r in inputs["evidence"]] == [5, 6]
+    assert all("previous_signals" not in row for row in inputs["evidence"])
+
+
+def test_ended_and_continuing_cases_share_one_network_loss_trajectory():
+    from src.gnet9.koopman import KoopmanOnlineAnalyzer
+
+    loss = "OBS.legitimate_loss_ratio"
+    baseline = {"metric_names": [loss], "vector": [0.]}
+    analyzer = KoopmanOnlineAnalyzer.from_t0(MODEL, baseline, step_seconds=2)
+    for step, nodes in enumerate(([], ["C1", "C2"], ["C2"])):
+        signals = [{"sensor_node_id": node, "signals": {"distinct_probed_services_count": 8}} for node in nodes]
+        result = analyzer.analyze_step(MODEL, dict(baseline, vector=[.1 * step]),
+                                       attack_state={"signature_observations": signals},
+                                       step_index=step, time_seconds=2*step)["incident_forecast"]
+    ended, continuing = result["cases"]
+    assert ended["forcing_assumption"] == "unforced_recovery"
+    assert continuing["forcing_assumption"] == ended["network_forcing_assumption"] == result["forcing_assumption"]
+    assert ended["horizons"] == continuing["horizons"] == result["horizons"]

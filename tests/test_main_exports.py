@@ -8,14 +8,13 @@ import pytest
 
 from main import _write_dynamics_json, export_attack_catalog, export_l1_monitoring, export_stationary_dynamics, parse_args
 from src.gnet9.attacks import attack_catalog
-from src.gnet9.constants import SUBSCRIBER_COUNT
+from src.gnet9.constants import DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES, NETWORK_MAP_FILE, SUBSCRIBER_COUNT
 from src.gnet9.detection_rules import export_detection_rules
 from src.gnet9.dynamics import DynamicsConfig
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
 
-@pytest.mark.parametrize("detailed", [False, True])
-def test_reports_only_writes_linked_results_in_separate_directory(tmp_path, monkeypatch, detailed):
+def test_minimal_run_writes_all_linked_results(tmp_path, monkeypatch):
     import main
 
     root = Path(main.__file__).parent
@@ -23,24 +22,24 @@ def test_reports_only_writes_linked_results_in_separate_directory(tmp_path, monk
     policy.parent.mkdir()
     policy.write_bytes((root / "policies" / policy.name).read_bytes())
     monkeypatch.setattr(main, "__file__", str(tmp_path / "main.py"))
-    monkeypatch.setattr(sys, "argv", ["main.py", "--reports-only", "--dynamics-steps", "1"] + (["--detailed-output"] if detailed else []))
+    monkeypatch.setattr(sys, "argv", ["main.py", "--steps", "2"])
     main.main()
 
-    directory = tmp_path / "output" / "reports"
-    assert set(directory.parent.iterdir()) == {directory}
-    if detailed:
-        directory = directory / "details"
-    assert not list(directory.rglob("*.png"))
-    assert not (directory / "baseline_topology.json").exists()
+    directory = tmp_path / "output"
+    charts = {*DYNAMICS_CHART_FILES.values(), *DETAILED_CHART_FILES.values(), *DETAILED_MAP_FILES.values(), NETWORK_MAP_FILE}
+    assert {p.name for p in (directory / "charts").glob("*.png")} == charts
+    assert {p.name for p in directory.iterdir()} == {
+        "charts", "detection_rules", "run_summary.json", "run_summary.md", "step_log.csv",
+        "algorithm_dialogue.json", "algorithm_dialogue.md", "network_dynamics.json",
+    }
     report = json.loads((directory / "run_summary.json").read_bytes())
-    if detailed:
-        assert report == json.loads((directory / "network_dynamics.json").read_bytes())["result_summary"]
-    else:
-        assert {p.name for p in directory.iterdir()} == {"run_summary.md", "run_summary.json", "step_log.csv",
-                                                         "detection_rules"}
+    exported = json.loads((directory / "network_dynamics.json").read_bytes())
+    assert report == exported["result_summary"]
+    assert exported["config"]["packet_detail"] == "summary"
+    assert all("flows" not in snapshot["traffic"] for snapshot in exported["snapshots"])
     assert report["files"]["detection_rules"] == "detection_rules/manifest.json"
     assert json.loads((directory / report["files"]["soc_playbook"]).read_bytes())["incidents"] == []
-    assert report["observation"]["snapshot_count"] == 2
+    assert report["observation"]["snapshot_count"] == 3
     links = re.findall(r"\]\(([^)]+)\)", (directory / "run_summary.md").read_text(encoding="utf-8"))
     for name in [*report["files"].values(), *links]:
         assert (directory / name).is_file(), name
@@ -289,32 +288,23 @@ def test_yara_rule_matches_only_the_benign_fixture_and_clears_on_rerun(tmp_path:
     assert not (tmp_path / yara["sample"]).exists()
 
 
-@pytest.mark.parametrize(
-    "option",
-    ("--dynamics-steps", "--step-seconds", "--packet-sample-limit"),
-)
-def test_cli_rejects_negative_simulation_sizes(option: str) -> None:
+@pytest.mark.parametrize("option,value", [
+    ("--steps", "-1"), ("--steps", "0"), ("--steps", "1"), ("--steps", "1.5"),
+    ("--step-seconds", "-1"), ("--step-seconds", "0"), ("--step-seconds", "11"),
+    ("--step-seconds", "1.5"), ("--attacks", "mitre-demo"), ("--intensity", "extreme"),
+    ("--reports-only", ""), ("--no-packet-simulation", ""),
+])
+def test_cli_rejects_invalid_run(option, value):
     with pytest.raises(SystemExit):
-        parse_args([option, "-1"])
+        parse_args([option, value] if value else [option])
 
 
-def test_cli_allows_t0_only_and_empty_packet_sample() -> None:
-    args = parse_args(["--dynamics-steps", "0", "--packet-sample-limit", "0"])
-    assert args.dynamics_steps == 0
-    assert args.packet_sample_limit == 0
+@pytest.mark.parametrize("seconds", [1, 10])
+@pytest.mark.parametrize("mode", ["none", "sequential", "overlap"])
+def test_cli_accepts_short_runs_and_step_duration_boundaries(seconds, mode):
+    args = parse_args(["--steps", "2", "--step-seconds", str(seconds), "--attacks", mode, "--intensity", "low"])
+    assert vars(args) == {"steps": 2, "step_seconds": seconds, "attacks": mode, "intensity": "low"}
 
 
-def test_cli_rejects_zero_step_duration() -> None:
-    with pytest.raises(SystemExit):
-        parse_args(["--step-seconds", "0"])
-
-
-def test_cli_rejects_attack_scenario_without_packet_model() -> None:
-    with pytest.raises(SystemExit):
-        parse_args(["--no-packet-simulation", "--attack-scenario", "predictive-demo"])
-
-
-def test_cli_accepts_signal_on_first_step_after_t0():
-    args = parse_args(["--attack-scenario", "predictive-demo", "--attack-start-step", "1",
-                       "--dynamics-steps", "4"])
-    assert args.attack_start_step == 1 and args.dynamics_steps == 4
+def test_cli_defaults():
+    assert vars(parse_args([])) == {"steps": 30, "step_seconds": 2, "attacks": "none", "intensity": "medium"}

@@ -5,7 +5,6 @@ from dataclasses import replace
 
 import pytest
 
-from main import _simulation_timing, parse_args
 from src.gnet9.attacks import (
     SERVICE_REQUEST_ATTACKS, _attack_capacity_context, active_attack_events, attack_catalog,
 )
@@ -96,7 +95,9 @@ def test_service_attack_packets_and_scope_preserve_reference(model, kind, step, 
     assert model.to_serializable() == reference
 
 
-def test_default_mitre_demo_includes_all_events():
-    assert _simulation_timing(parse_args(["--attack-scenario", "mitre-demo"])) == (45, 5)
-    assert _simulation_timing(parse_args([])) == (10, 5)
-    assert _simulation_timing(parse_args(["--attack-scenario", "mitre-demo", "--dynamics-steps", "0"])) == (0, 5)
+def test_reference_mitre_catalog_fits_its_demonstration(model):
+    from src.gnet9.attacks import MITRE_DEMO_STEP_COUNT
+
+    catalog = attack_catalog(model, "mitre-demo")
+    assert len(catalog) == 18
+    assert max(event["temporal"]["start_step"] for event in catalog) <= MITRE_DEMO_STEP_COUNT

@@ -7,6 +7,7 @@ import numpy as np
 from .kalman import (cholesky_sigma_points, validate_noise_variances,
                      DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE)
 from .runtime_metrics import VERTEX_METRICS, EDGE_METRICS
+from .constants import MINIMUM_COVARIANCE_SAMPLES
 
 
 # Маски — инженерные гипотезы стенда, а не сигнатуры, заданные MITRE.
@@ -24,7 +25,6 @@ TRAFFIC_MASKS = {
 PRESERVED = {"attack_profile", "negative_arrival_rate_pps", "destroyed_packet_fraction",
              "loss_probability", "file_drop_fraction", "syn_ack_fraction", "reliability_ratio"}
 INNOVATION_CHI_SQUARE_THRESHOLD = 24.7
-MINIMUM_COVARIANCE_SAMPLES = 4
 INNOVATION_COVARIANCE_RATIO_LIMIT = 9.0
 FILTER_STATUS_CODES = {
     "updated": 0, "innovation_rejected": 1, "non_nominal_passthrough": 2, "covariance_warning": 3,
