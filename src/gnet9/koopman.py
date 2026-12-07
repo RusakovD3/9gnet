@@ -12,8 +12,8 @@ import numpy as np
 
 from .kalman import DiagonalKalmanFilter, DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE
 from .local_observation import LocalObservationFilter, is_smoothable_metric
-from .incident_analysis import observed_target_load_ranges
-from .incident_forecast import IncidentMonitor, geometric_alarm, issue_consequences, measured_signatures
+from .incident_analysis import observed_node_metrics, observed_target_load_ranges
+from .incident_forecast import IncidentMonitor, ServerPeakHistory, geometric_alarm, issue_consequences, measured_signatures
 from .arbitrator import build_trigger_card, evaluate_defense_game
 from .l1_d0sl import measured_tier_compliance, sla_flow_count
 from .constants import SLA_PRIORITY_ORDER
@@ -171,6 +171,8 @@ class KoopmanOnlineAnalyzer:
     previous_unavailable_metrics: frozenset = frozenset()
     previous_time_seconds: int | None = None
     previous_target_ranges: dict[str, tuple[float, float]] | None = None
+    server_reference_cpu: dict[str, float] = field(default_factory=dict)
+    server_peak_histories: dict[str, ServerPeakHistory] = field(default_factory=dict)
     previous_analysis_operator_revision: int | None = None
     analysis_revision: int = 0
     operator_revision: int = 0
@@ -211,8 +213,16 @@ class KoopmanOnlineAnalyzer:
         operator = _stabilize_threat_dimensions(operator, metric_names, step_seconds)
         residual = _training_residual(operator, normalized_training)
         lyapunov_matrix, lyapunov_iterations, lyapunov_residual = _discrete_lyapunov_matrix(operator)
+        servers = {node for node, attrs in model.graph.nodes(data=True) if attrs.get("role") == "service-server"}
+        server_reference_cpu = {}
+        for node, metrics in observed_node_metrics(runtime_state, servers).items():
+            cpu = metrics.get("cpu_load_percent")
+            if isinstance(cpu, (int, float)) and not isinstance(cpu, bool) and 0 <= cpu <= 100:
+                server_reference_cpu[node] = float(cpu)
         return cls(
             metric_names=metric_names,
+            server_reference_cpu=server_reference_cpu,
+            server_peak_histories={node: ServerPeakHistory() for node in server_reference_cpu},
             kalman_filter=DiagonalKalmanFilter(len(metric_names),
                 process_variance=kalman_process_variance,
                 measurement_variance=kalman_measurement_variance),
@@ -361,6 +371,13 @@ class KoopmanOnlineAnalyzer:
             step=step_index, time=time_seconds, signatures=signatures, geometric_targets=anonymous_targets,
             local=local_observation, runtime_state=runtime_state, model=model,
         )
+        load_metric = "OBS.maximum_target_utilization_percent"
+        current_loads = {} if load_metric in unavailable else (target_ranges or {})
+        previous_loads = self.previous_target_ranges or {}
+        if not adjacent or load_metric in self.previous_unavailable_metrics:
+            previous_loads = {}
+        for node, history in self.server_peak_histories.items():
+            history.observe(current_loads.get(node), previous_loads.get(node))
         if due:
             rollout = dict(
                 names=self.metric_names, reference=self.reference_vector, scales=self.scale_vector,
@@ -368,6 +385,8 @@ class KoopmanOnlineAnalyzer:
                 energy_matrix=lyapunov_matrix_used, revision=operator_revision_used,
                 step_seconds=self.step_seconds, horizon_steps=self.maximum_forecast_horizon_steps,
                 target_ranges=target_ranges, previous_target_ranges=self.previous_target_ranges,
+                server_reference_cpu=self.server_reference_cpu,
+                server_peak_histories=self.server_peak_histories,
                 unavailable_metrics=unavailable, previously_unavailable_metrics=self.previous_unavailable_metrics,
             )
             for case, observations in zip(incident["cases"], due["cases"]):

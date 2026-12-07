@@ -109,6 +109,47 @@ def test_target_forecast_preserves_measured_level_and_handles_missing_telemetry(
                 assert metric not in point["metrics"] and metric not in point["unforced_metrics"]
 
 
+@pytest.mark.parametrize("detail", ["full", "summary"])
+def test_server_load_uses_its_own_observed_trend_and_healthy_reference(detail):
+    from src.gnet9.runtime_metrics import compact_runtime_state, network_runtime_metrics
+
+    model = GNetBaselineBuilder().build()
+    metric = "OBS.maximum_target_utilization_percent"
+    state = {"metric_names": [metric], "vector": [0.]}
+    runtime = network_runtime_metrics(model, [], detail="full")
+    next(n for n in runtime["nodes"] if n["id"] == "SRV_DATA")["metrics"]["cpu_load_percent"] = 20.
+    if detail == "summary":
+        runtime = compact_runtime_state(runtime)
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=2, runtime_state=runtime)
+    signals = [{"sensor_node_id": "SRV_DATA", "signals": {"dns_query_pressure_ratio": .5}}]
+
+    def observe(step, current, *, active=True, future=400):
+        readings = [{"target_id": node, "estimated_resource_utilization_percent": load}
+                    for node, load in (("SRV_DATA", current), ("SRV_MEDIA", 99.))]
+        return analyzer.analyze_step(model, {**state, "vector": [99.]}, step_index=step, time_seconds=2*step,
+                                     attack_state={"target_observations": readings,
+                                                   "signature_observations": signals if active else [],
+                                                   "future_attack_step": future})["incident_forecast"]
+
+    observe(1, 60.)
+    issued = observe(2, 90.)
+    assert issued["server_load_inputs"]["SRV_DATA"] == {
+        "reference_cpu_percent": 20., "previous_load_percent": 60., "current_load_percent": 90.}
+    projected = [p["metrics"][metric] for p in issued["horizons"]]
+    # 90 + 0,85 × 30 превышает 100%. Следующий шаг от насыщения к 20% даёт 88%.
+    assert projected[:2] == pytest.approx([100., 88.])
+    assert projected[-1] == pytest.approx(20. + 80. * .85**9)
+    observe(3, 0., active=False)
+    assert [p["metrics"][metric] for p in issued["horizons"]] == projected
+    observe(4, 0.)
+    flat = observe(5, 0.)
+    assert flat["target_load_assumption"] == "last_measured_level"
+    assert all(p["metrics"][metric] == 0. for p in flat["horizons"])
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=2, runtime_state=runtime)
+    observe(1, 60., future=3)
+    assert observe(2, 90., future=3)["horizons"] == issued["horizons"]
+
+
 def test_concurrent_loads_decay_per_node_before_taking_the_group_maximum():
     model = GNetBaselineBuilder().build()
     metric = "OBS.maximum_target_utilization_percent"
@@ -126,6 +167,69 @@ def test_concurrent_loads_decay_per_node_before_taking_the_group_maximum():
     assert incident["target_load_assumption"] == "decaying_excess_above_concurrent_minimum"
     assert incident["horizons"][0]["metrics"][metric] == pytest.approx(85.)
     assert incident["horizons"][-1]["metrics"][metric] == pytest.approx(70.)
+
+
+def test_saturation_history_distinguishes_a_missing_end_and_a_measured_drop():
+    from src.gnet9.incident_forecast import ServerPeakHistory
+
+    history = ServerPeakHistory()
+    previous = None
+    for current in (70., 100., 100., None, 100., 40., 100., 100., 100., 90.):
+        bounds = None if current is None else (current, current)
+        history.observe(bounds, previous)
+        previous = bounds
+    # Возобновление измерений сразу на 100% не доказывает начало второго пика.
+    assert history.lengths == [2, 3]
+    assert history.censored_count == 1
+    median = history.estimate(90., 100.)
+    # Одна длина ≥2 и одна ровно 3: нижняя из двух лежит между 2 и 3.
+    assert (median["median_samples"], median["median_upper_samples"]) == (2, 3)
+    history.observe((100., 100.), previous)
+    history.observe((100., 100.), None)  # Пропущен шаг, новый участок начался на пределе.
+    assert history.lengths == [2, 3, 1] and history.censored_count == 2
+    assert history.current_samples == 0
+    history.observe((100., 100.), (60., 80.))
+    history.observe((60., 80.), (100., 100.))
+    assert history.completed_lengths == [3, 1]
+
+
+def test_media_peak_uses_only_earlier_samples_of_the_same_server():
+    from src.gnet9.runtime_metrics import network_runtime_metrics
+
+    model = GNetBaselineBuilder().build()
+    metric = "OBS.maximum_target_utilization_percent"
+    state = {"metric_names": [metric], "vector": [0.]}
+    runtime = network_runtime_metrics(model, [], detail="summary")
+    analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=2, runtime_state=runtime)
+
+    def observe(step, load, targets=(), future=999):
+        readings = [{"target_id": node, "estimated_resource_utilization_percent": value}
+                    for node, value in (("SRV_MEDIA", load), ("SRV_DATA", load if targets else 14.))
+                    if value is not None]
+        signals = [{"sensor_node_id": node, "signals": {"application_work_pressure_ratio": .7}} for node in targets]
+        return analyzer.analyze_step(model, state, step_index=step, time_seconds=2*step, attack_state={
+            "target_observations": readings, "signature_observations": signals, "future_attack_step": future,
+        })["incident_forecast"]
+
+    for step, load in enumerate((62., 84., 100., 100., 100., None)):
+        observe(step, load)
+    targets = ("SRV_MEDIA", "SRV_DATA")
+    observe(6, 62., targets)
+    forecast = observe(7, 84., targets)
+    cases = {c["target_ids"][0]: c for c in forecast["cases"]}
+    media = cases["SRV_MEDIA"]
+    history = media["server_load_inputs"]["SRV_MEDIA"]["peak_history"]
+    assert history == {"past_peaks": 1, "censored_peaks": 1, "median_samples": 3, "median_upper_samples": None,
+                       "already_observed_samples": 0, "forecast_peak_samples": 3}
+    loads = [p["metrics"][metric] for p in media["horizons"]]
+    assert loads[:4] == pytest.approx([100., 100., 100., 18. + .85 * 82.])
+    assert cases["SRV_DATA"]["horizons"][1]["metrics"][metric] < 100.
+    observe(8, 100.)
+    observe(9, 100., ("SRV_MEDIA",))
+    during = observe(10, 100., ("SRV_MEDIA",))
+    assert during["server_load_inputs"]["SRV_MEDIA"]["peak_history"]["already_observed_samples"] == 3
+    assert during["horizons"][0]["metrics"][metric] == pytest.approx(18. + .85 * 82.)
+    assert [p["metrics"][metric] for p in media["horizons"]] == loads
 
 
 def test_observation_then_single_forecast_then_reset_with_new_episode():

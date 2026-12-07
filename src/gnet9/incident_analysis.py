@@ -58,21 +58,22 @@ def observation_channel(target, signals):
     return str(target), tuple(sorted(key for key, value in signals.items() if value > 0))
 
 
+def observed_node_metrics(runtime_state, targets):
+    """Именованные показания выбранных узлов в полном или компактном снимке."""
+    runtime = runtime_state or {}
+    if "nodes" in runtime:
+        return {str(node["id"]): node["metrics"] for node in runtime["nodes"] if str(node["id"]) in targets}
+    return {str(target): dict(zip(runtime["vertex_metric_names"], vector))
+            for target, vector in zip(runtime.get("node_ids", ()), runtime.get("vertex_vectors", ()))
+            if str(target) in targets}
+
+
 def capture_incident_evidence(observations, runtime_state, model, *, target_ids=(), step_index=None):
     """Скопировать доступные на шаге обнаружения значения для конкретных датчиков."""
     samples = distinct_sensor_readings(observations)
     measured = {str(item["sensor_node_id"]) for item in samples}
     samples.extend({"sensor_node_id": target} for target in sorted(set(target_ids) - measured))
-    targets = {str(item["sensor_node_id"]) for item in samples}
-    runtime = runtime_state or {}
-    if "nodes" in runtime:
-        queues = {str(node["id"]): node["metrics"] for node in runtime["nodes"] if str(node["id"]) in targets}
-    else:
-        queues = {
-            str(target): dict(zip(runtime["vertex_metric_names"], vector))
-            for target, vector in zip(runtime.get("node_ids", ()), runtime.get("vertex_vectors", ()))
-            if str(target) in targets
-        }
+    queues = observed_node_metrics(runtime_state, {str(item["sensor_node_id"]) for item in samples})
     evidence = []
     for item in samples:
         target = str(item["sensor_node_id"])
@@ -210,3 +211,13 @@ def observed_target_loads(attack_state: dict) -> dict[str, float] | None:
     """Максимум по узлу. У старого снимка без поля область измерений неизвестна."""
     ranges = observed_target_load_ranges(attack_state)
     return {node: high for node, (_, high) in ranges.items()} if ranges is not None else None
+
+
+def target_saturation(bounds):
+    """Согласие показаний узла о достижении 100%: True, False или нет уверенного ответа."""
+    if bounds is None:
+        return None
+    low, high = bounds
+    if high < 100.:
+        return False
+    return True if low == 100. else None

@@ -167,6 +167,51 @@ def test_target_loads_preserve_absence_and_validate_percentages():
                                                            {**valid, "target_id": "B"}]}) == {"A": 100., "B": 0.}
 
 
+@pytest.mark.parametrize("loads, bounds, errors", [
+    ([[100], [100], [100], [75]], [3, 3], [1, 1]),
+    ([[100], [100], [100], []], [3, 4], [1, 2]),
+    ([[100], [80, 100], [100], [75]], [1, 3], [1, 1]),
+    ([[100], [60, 80], [], []], [1, 1], [1, 1]),
+    ([[100], [100], [100], [100]], [4, 4], [2, 2]),
+    ([[75], [], [], []], [0, 0], [2, 2]),
+    ([[], [], [], []], None, None),
+])
+def test_server_peak_scored_only_within_the_issued_horizon(tmp_path, loads, bounds, errors):
+    metric = "OBS.maximum_target_utilization_percent"
+    snapshots = [{"step_index": i, "time_seconds": 2*i, "attacks": {"target_observations": [
+        {"target_id": "A", "estimated_resource_utilization_percent": v} for v in values]}}
+        for i, values in enumerate([[80], *loads])]
+    snapshots[0]["incident_forecast"] = {
+        "status": "issued", "issued_step": 0, "issued_time_seconds": 0, "target_ids": ["A"],
+        "target_utilization_ids": ["A"], "server_load_inputs": {"A": {"current_load_percent": 80.}},
+        "horizons": [{"horizon_seconds": 2*i, "target_step": i, "target_time_seconds": 2*i, "metrics": {metric: v}}
+                     for i, v in enumerate([100, 100, 90, 85], start=1)]}
+    report = export_run_summary({"snapshots": snapshots}, tmp_path)
+    record, = report["consequence_forecast"]["records"]
+    markdown = (tmp_path / "run_summary.md").read_text(encoding="utf-8")
+    if bounds is None:
+        assert "peak_duration_check" not in record
+    else:
+        assert record["peak_duration_check"] == {"horizon_samples": 4, "forecast_samples": 2,
+                                                 "observed_samples_range": bounds, "absolute_error_range": errors}
+        assert "Длительность пика" in markdown
+
+
+@pytest.mark.parametrize("missing_step", [0, 1])
+def test_unavailable_target_metric_cannot_score_a_stale_node_reading(missing_step):
+    metric = "OBS.maximum_target_utilization_percent"
+    snapshots = [{"step_index": i, "time_seconds": i, "state_vector": {
+        "unavailable_metric_names": [metric] if i == missing_step else []},
+        "attacks": {"target_observations": [{"target_id": "A", "estimated_resource_utilization_percent": 90.}]}}
+        for i in (0, 1)]
+    snapshots[0]["incident_forecast"] = {"status": "issued", "issued_step": 0, "issued_time_seconds": 0,
+        "target_utilization_ids": ["A"], "horizons": [
+            {"horizon_seconds": 1, "target_step": 1, "target_time_seconds": 1, "metrics": {metric: 100.}}]}
+    results = evaluate_consequences(snapshots)
+    assert results["by_horizon_seconds"]["1"]["metrics"][metric]["count"] == 0
+    assert metric not in results["records"][0]["horizons"][0]["observed_metrics"]
+
+
 def test_unrelated_invalid_sensor_does_not_remove_a_scoped_target_from_forecast_scoring():
     metric = "OBS.maximum_target_utilization_percent"
     snapshots = [{"step_index": t, "time_seconds": t,

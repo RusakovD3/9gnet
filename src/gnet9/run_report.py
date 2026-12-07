@@ -13,7 +13,7 @@ from .constants import (ATTACK_KIND_DISPLAY_NAMES, ATTACK_MODE_LABELS, CONSEQUEN
                         SLA_COMPLIANCE_METRICS, dynamics_chart_files)
 from .decision_dialogue import describe_defense_choice
 from .flow_details import TRAFFIC_LABELS
-from .incident_analysis import observed_target_loads
+from .incident_analysis import observed_target_load_ranges, target_saturation
 from .incident_forecast import issued_incident_cases
 from .l1_d0sl import measured_sla_ratios, measured_tier_compliance
 from .security_dashboard import peak_security_step
@@ -75,13 +75,52 @@ def _observed_metrics(snapshot):
     return values
 
 
+def _check_server_peak(record, observed, issue_key):
+    """Границы длины начальной серии на 100% и её ошибки только внутри горизонта."""
+    points = record["horizons"]
+    targets = record["target_utilization_ids"]
+    if (len(targets) != 1 or targets[0] not in record.get("server_load_inputs", {})
+            or not points or points[0]["metrics"].get(TARGET_LOAD) != 100.):
+        return None
+    period = points[0]["horizon_seconds"]
+    predicted, measured = [], []
+    for h, point in enumerate(points, start=1):
+        step, time = point["target_step"], point["target_time_seconds"]
+        load = _number(point["metrics"].get(TARGET_LOAD))
+        if (load is None or not 0 <= load <= 100 or period <= 0 or step != issue_key[0] + h
+                or not math.isclose(point["horizon_seconds"], h * period, rel_tol=0, abs_tol=1e-9)
+                or not math.isclose(time - issue_key[1], h * period, rel_tol=0, abs_tol=1e-9)):
+            return None
+        predicted.append(load)
+        bounds = observed.get((step, time), ({}, {}))[1].get(targets[0])
+        measured.append(target_saturation(bounds))
+    if all(saturated is None for saturated in measured):
+        return None
+    count = len(points)
+    forecast = next((i for i, load in enumerate(predicted) if load < 100.), count)
+    # Первый отсчёт ниже 100% мог быть пропущен. Увиденные 100% сами
+    # не могут завершить серию. После первого измеренного спада серия закончена.
+    possible_lengths = []
+    for i, saturated in enumerate(measured):
+        if saturated is not True:
+            possible_lengths.append(i)
+            if saturated is False:
+                break
+    else:
+        possible_lengths.append(count)
+    errors = [abs(length - forecast) for length in possible_lengths]
+    return {"horizon_samples": count, "forecast_samples": forecast,
+            "observed_samples_range": [possible_lengths[0], possible_lengths[-1]],
+            "absolute_error_range": [min(errors), max(errors)]}
+
+
 def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon, counts, compared):
-    issue_metrics, issue_loads = observed.get(issue_key, ({}, {}))
+    issue_metrics, issue_ranges = observed.get(issue_key, ({}, {}))
     baseline = dict(issue_metrics)
-    scope = forecast.get("target_utilization_ids", issue_loads.keys())
+    scope = forecast.get("target_utilization_ids", issue_ranges.keys())
     issue_targets = set(scope or ())
-    if issue_targets and issue_targets <= issue_loads.keys():
-        baseline[TARGET_LOAD] = max(issue_loads[node] for node in issue_targets)
+    if issue_targets and issue_targets <= issue_ranges.keys():
+        baseline[TARGET_LOAD] = max(issue_ranges[node][1] for node in issue_targets)
     else:
         baseline.pop(TARGET_LOAD, None)
     issue_matches = (issue_key in observed and _number(issue_key[0]) is not None
@@ -96,6 +135,8 @@ def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon,
         record["target_load_assumption"] = forecast["target_load_assumption"]
     if "target_load_ranges_percent" in forecast:
         record["target_load_ranges_percent"] = forecast["target_load_ranges_percent"]
+    if "server_load_inputs" in forecast:
+        record["server_load_inputs"] = forecast["server_load_inputs"]
     record["target_utilization_ids"] = sorted(issue_targets)
     record["issue_observed_metrics"] = baseline if issue_matches else {}
     record["horizons"] = []
@@ -106,7 +147,7 @@ def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon,
         future_point = (issue_matches and horizon > 0 and point["target_step"] > issue_key[0]
                         and point["target_time_seconds"] > issue_key[1]
                         and math.isclose(target - issue_key[1], horizon, rel_tol=0, abs_tol=1e-9))
-        actual, target_loads = observed.get((point["target_step"], target), ({}, {})) if future_point else ({}, {})
+        actual, target_ranges = observed.get((point["target_step"], target), ({}, {})) if future_point else ({}, {})
         censored = (future_point and last_time is not None and last_step is not None
                     and target > last_time and point["target_step"] > last_step)
         measured = {}
@@ -118,8 +159,8 @@ def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon,
                                                          "unit": CONSEQUENCE_METRICS[name][1]})
             value = actual.get(name)
             if name == TARGET_LOAD:
-                value = (max(target_loads[node] for node in issue_targets)
-                         if name in baseline and issue_targets <= target_loads.keys() else None)
+                value = (max(target_ranges[node][1] for node in issue_targets)
+                         if name in baseline and issue_targets <= target_ranges.keys() else None)
             if value is not None:
                 measured[name] = value
             comparable = value is not None and name in baseline and _number(predicted) is not None
@@ -143,13 +184,22 @@ def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon,
         summary[f"{status}_points"] += 1
         counts[f"{status}_points"] += 1
         record["horizons"].append({**point, "observed_metrics": measured, "evaluation_status": status})
+    if issue_matches and TARGET_LOAD in baseline:
+        peak = _check_server_peak(record, observed, issue_key)
+        if peak is not None:
+            record["peak_duration_check"] = peak
     return record
 
 
 def evaluate_consequences(snapshots):
     """Сравнить выпущенные точки с измерением ровно в указанном шаге и времени."""
-    observed = {(s.get("step_index"), s["time_seconds"]): (_observed_metrics(s), observed_target_loads(s.get("attacks", {})) or {})
-                for s in snapshots if _number(s.get("time_seconds")) is not None}
+    observed = {}
+    for snapshot in snapshots:
+        time = _number(snapshot.get("time_seconds"))
+        if time is not None:
+            unavailable = snapshot.get("state_vector", {}).get("unavailable_metric_names", ())
+            ranges = {} if TARGET_LOAD in unavailable else observed_target_load_ranges(snapshot.get("attacks", {}))
+            observed[snapshot.get("step_index"), time] = _observed_metrics(snapshot), ranges or {}
     last_time = max((t for _, t in observed), default=None)
     last_step = max((s for s, _ in observed if _number(s) is not None), default=None)
     records = []
@@ -493,6 +543,12 @@ def write_run_summary(summary, directory: Path):
                       f"Коэффициент Ляпунова V(Kz)/V(z) — {_display(record.get('lyapunov_stability_factor'))}.",
                       "Гипотезы об этапах по наблюдениям — " + (", ".join(stages) if stages else "нет данных") + "."]
             game = record.get("game_theory") or {}
+            peak = record.get("peak_duration_check")
+            if peak:
+                lower, upper = peak["observed_samples_range"]
+                observed_length = str(lower) if lower == upper else f"{lower}–{upper}"
+                lines.append(f"Длительность пика в пределах горизонта из {peak['horizon_samples']} отсчётов. "
+                             f"Прогноз — {peak['forecast_samples']}, по измерениям — {observed_length}.")
             action = game.get("recommended_action")
             if action:
                 costs = game.get("economics", {}).get("costs_by_action", {}).get(action, {})

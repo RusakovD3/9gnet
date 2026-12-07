@@ -2,11 +2,12 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from statistics import median_low
 
 import numpy as np
 from .constants import CONSEQUENCE_METRICS
 from .incident_analysis import (capture_incident_evidence, distinct_sensor_readings, interpret_incident,
-                                observation_channel)
+                                observation_channel, target_saturation)
 
 def measured_signatures(attack_state):
     """На входе текущие показания датчиков. Сценарная разметка не задаёт детектирование."""
@@ -150,15 +151,98 @@ class IncidentMonitor:
                         "continued": any(entry["continued"] for entry in due.values()), "cases": list(due.values())}
 
 
+def _single_load(bounds):
+    return bounds[0] if bounds is not None and bounds[0] == bounds[1] else None
+
+
+@dataclass
+class ServerPeakHistory:
+    """Длины наблюдавшихся серий на физическом пределе 100%, в отсчётах одного узла."""
+    lengths: list[int] = field(default_factory=list)
+    completed_lengths: list[int] = field(default_factory=list)
+    current_samples: int = 0
+
+    @property
+    def censored_count(self):
+        return len(self.lengths) - len(self.completed_lengths)
+
+    def observe(self, bounds, previous_bounds):
+        saturated, previous = target_saturation(bounds), target_saturation(previous_bounds)
+        if self.current_samples and (previous is not True or saturated is not True):
+            self.lengths.append(self.current_samples)
+            if previous is True and saturated is False:
+                self.completed_lengths.append(self.current_samples)
+            self.current_samples = 0
+        # Начало серии требует соседнего замера ниже предела. После разрыва
+        # повторное появление на 100% может относиться к тому же пику.
+        if saturated is True and (self.current_samples or previous is False):
+            self.current_samples += 1
+
+    def estimate(self, current_load, projected_load):
+        if not self.lengths or projected_load < 100. or (current_load == 100. and not self.current_samples):
+            return None
+        duration = median_low(self.lengths)
+        # У оборванной серии длина ограничена только снизу. Для верхней
+        # границы медианы такие серии стоят после всех измеренных окончаний.
+        rank = (len(self.lengths) - 1) // 2
+        upper = sorted(self.completed_lengths)[rank] if rank < len(self.completed_lengths) else None
+        return {"past_peaks": len(self.lengths), "censored_peaks": self.censored_count,
+                "median_samples": duration, "median_upper_samples": upper, "already_observed_samples": self.current_samples,
+                "forecast_peak_samples": max(0, duration - self.current_samples)}
+
+
+def _target_load_projection(report, scope, ranges, previous, reference_cpu, retention, peak_histories):
+    """Уровень восстановления (%), начальная оценка (%) и срок её удержания (отсчёты)."""
+    floor, first, hold = [], [], []
+    server_inputs = {}
+    for node in scope:
+        low, high = ranges[node]
+        prior = _single_load(previous.get(node))
+        baseline = low
+        first_load = low + retention * (high - low)
+        hold_samples = 1
+        if node in reference_cpu and low == high and prior is not None:
+            estimate = float(np.clip(high + retention * (high - prior), 0., 100.))
+            history = peak_histories.get(node)
+            peak = history.estimate(high, estimate) if history is not None else None
+            if prior != high or peak is not None:
+                baseline, first_load = reference_cpu[node], estimate
+                server_inputs[node] = {"reference_cpu_percent": baseline, "previous_load_percent": prior,
+                                       "current_load_percent": high}
+                if peak is not None:
+                    hold_samples = peak["forecast_peak_samples"]
+                    server_inputs[node]["peak_history"] = peak
+        floor.append(baseline)
+        first.append(first_load)
+        hold.append(hold_samples)
+    if server_inputs:
+        report["server_load_inputs"] = server_inputs
+        peak_count = sum("peak_history" in inputs for inputs in server_inputs.values())
+        if peak_count == len(scope):
+            assumption = "observed_peak_duration_then_t0_recovery"
+        elif not peak_count and len(server_inputs) == len(scope):
+            assumption = "server_trend_then_t0_recovery"
+        else:
+            assumption = "mixed_node_projections"
+    elif any(ranges[node][0] != ranges[node][1] for node in scope):
+        assumption = "decaying_excess_above_concurrent_minimum"
+    else:
+        assumption = "last_measured_level"
+    report["target_load_assumption"] = assumption
+    return np.array(floor), np.array(first), np.array(hold)
+
+
 def issue_consequences(report, due, *, names, reference, scales, current, previous, operator,
                        energy_matrix, revision, step_seconds, horizon_steps,
-                       target_ranges=None, previous_target_ranges=None, network_continued=None,
-                       unavailable_metrics=(), previously_unavailable_metrics=()):
+                       target_ranges=None, previous_target_ranges=None, server_reference_cpu=None, network_continued=None,
+                       unavailable_metrics=(), previously_unavailable_metrics=(), server_peak_histories=None):
     """На нормированных координатах z[h+1] = K z[h] + u.
 
     При продолжающемся сигнале последний наблюдённый импульс u = z[n+1] − K z[n]
     действует на первом интервале. Далее сетевые показатели затухают свободно.
-    Для нагрузки цели отдельно затухает превышение над нижней из её одновременных оценок.
+    Сервер с эталонной загрузкой и двумя разными однозначными замерами переносит тенденцию
+    на один шаг. При достижении 100% история узла задаёт время до начала
+    затухания к t0. При росте без истории пиков затухание начинается со второго шага.
     Например, K=0,85, z[n]=0,2 и z[n+1]=0,3 дают 0,385, затем 0,32725.
     Сценарии показывают постоянное воздействие и свободное затухание. Доли
     и проценты ограничиваются физической областью в исходных единицах.
@@ -182,15 +266,15 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
     target_index = None
     if scope:
         target_index = metrics.index(target_metric)
-        low, high = np.asarray([target_ranges[t] for t in scope], dtype=float).T
-        excess = high - low
-        report["target_load_assumption"] = ("decaying_excess_above_concurrent_minimum"
-                                            if np.any(excess) else "last_measured_level")
+        retention = block[target_index, target_index]
+        previous_loads = {} if target_metric in previously_unavailable_metrics else (previous_target_ranges or {})
+        floor, first_load, hold = _target_load_projection(
+            report, scope, target_ranges, previous_loads, server_reference_cpu or {}, retention,
+            server_peak_histories or {})
         report["target_load_ranges_percent"] = {t: list(target_ranges[t]) for t in scope}
-        observed = float(high.max())
+        observed = max(target_ranges[t][1] for t in scope)
         z[target_index] = (observed - base[target_index]) / scale[target_index]
-        earlier = (max(previous_target_ranges[t][1] for t in scope)
-                   if previous_target_ranges and all(t in previous_target_ranges for t in scope) else observed)
+        earlier = max(previous_loads[t][1] for t in scope) if set(scope) <= previous_loads.keys() else observed
         z_previous[target_index] = (earlier - base[target_index]) / scale[target_index]
     continuation = due["continued"]
     # Потери, доставка и классы SLA относятся ко всей сети. При нескольких
@@ -227,9 +311,7 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
         if h == 1:
             projected += forcing
         if target_index is not None:
-            # Перекрывающиеся воздействия дают несколько оценок одного узла.
-            # Нижний уровень сохраняем, превышение затухает по той же временной шкале K.
-            load = np.max(low + excess * block[target_index, target_index] ** h)
+            load = np.max(floor + (first_load - floor) * retention ** np.maximum(0, h - hold))
             projected[target_index] = (load - base[target_index]) / scale[target_index]
         sustained = block @ sustained + forcing
         free = block @ free
