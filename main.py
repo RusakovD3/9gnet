@@ -15,7 +15,7 @@ from src.gnet9.attacks import attack_catalog, mitre_tensor_mapping_catalog
 from src.gnet9.decision_dialogue import describe_incident_case, export_algorithm_dialogue
 from src.gnet9.incident_forecast import issued_incident_cases
 from src.gnet9.detection_rules import export_detection_rules
-from src.gnet9.constants import (ATTACK_KIND_DISPLAY_NAMES, ATTACK_MODE_LABELS, DETAILED_MAP_FILES,
+from src.gnet9.constants import (ATTACK_KIND_DISPLAY_NAMES, ATTACK_MODE_LABELS,
                                  INTENSITY_LABELS, NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES)
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
 from src.gnet9.service_catalog import CODEC_CATALOG
@@ -305,10 +305,14 @@ def export_stationary_dynamics(
                                   path.with_name("algorithm_dialogue.md"))
     else:
         summary = build_run_summary(dynamics, include_charts=include_charts)
-    export_detection_rules(model, dynamics["snapshots"], path.parent / "detection_rules")
-    export_step_log(dynamics, path.with_name("step_log.csv"))
-    write_run_summary(summary, path.parent)
+    _write_reports(model, dynamics, summary, path.parent)
     return dynamics
+
+
+def _write_reports(model, dynamics, summary, directory):
+    export_detection_rules(model, dynamics["snapshots"], directory / "detection_rules")
+    export_step_log(dynamics, directory / "step_log.csv")
+    write_run_summary(summary, directory)
 
 
 def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
@@ -411,29 +415,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _export_charts(model, dynamics, output_dir: Path) -> dict[str, Path]:
-    from src.gnet9.address_visualizer import draw_ip_address_map
+def _export_charts(model, dynamics, output_dir: Path, records: list[dict]) -> dict[str, Path]:
     from src.gnet9.dynamics_charts import export_dynamics_charts
-    from src.gnet9.flow_visualizer import draw_security_dashboard, draw_service_flow_map
-    from src.gnet9.security_dashboard import peak_security_step
     from src.gnet9.visualizer import GNetVisualizer
 
     directory = output_dir / "charts"
-    charts = export_dynamics_charts(dynamics, directory, model=model, detailed=True)
+    charts = export_dynamics_charts(dynamics, directory, forecast_records=records)
     diagrams = GNetVisualizer(model)
     charts["network"] = directory / NETWORK_MAP_FILE
     first_forecast = next((s["incident_forecast"] for s in dynamics["snapshots"]
                            if s.get("incident_forecast", {}).get("status") == "issued"), None)
     diagrams.draw_network_logic(charts["network"], forecast=first_forecast)
-    charts.update({key: directory / name for key, name in DETAILED_MAP_FILES.items()})
-    diagrams.draw_layer_scheme(charts["levels"])
-    draw_ip_address_map(model, charts["addresses"])
-    snapshots = dynamics["snapshots"]
-    snapshot = snapshots[peak_security_step(snapshots)]
-    flows = snapshot.get("traffic", {}).get("flows", ())
-    suffix = f"шаг {snapshot['step_index']}, {snapshot['time_seconds']} с" if flows else "нет измерений потоков"
-    draw_service_flow_map(model, flows, charts["flows"], title_suffix=suffix)
-    draw_security_dashboard(model, snapshots, charts["security"])
     return charts
 
 
@@ -449,14 +441,16 @@ def main() -> None:
     config = DynamicsConfig(
         step_count=args.steps, step_seconds=args.step_seconds,
         attack_scenario=args.attacks, attack_intensity=args.intensity,
-        snapshot_detail="summary", packet_detail="flows",
+        snapshot_detail="summary", packet_detail="summary",
     )
     model = GNetBaselineBuilder(d0sl_policy_path=project_root / "policies" / "l1_policies.d0sl").build()
-    dynamics = export_stationary_dynamics(
-        model, output_dir / "network_dynamics.json", config, packet_detail="summary",
-    )
+    dynamics = simulate_stationary_dynamics(model, config, compact_traffic_history=True, detailed_flow_analysis=False)
+    summary = build_run_summary(dynamics)
+    _write_reports(model, dynamics, summary, output_dir)
     print("Сохраняю графики и карту сети…", flush=True)
-    charts = _export_charts(model, dynamics, output_dir)
+    charts = _export_charts(model, dynamics, output_dir, summary["consequence_forecast"]["records"])
+    for name in ("network_dynamics.json", "algorithm_dialogue.json", "algorithm_dialogue.md"):
+        (output_dir / name).unlink(missing_ok=True)
     print(f"Обучение: принято исправных переходов — {dynamics['training_summary']['nominal_transitions']}.")
     print(f"Отчёт — {output_dir / 'run_summary.md'}")
     print(f"Журнал — {output_dir / 'step_log.csv'}")

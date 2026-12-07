@@ -95,6 +95,7 @@ class DynamicsConfig:
 
 def simulate_stationary_dynamics(
     model: NetworkModel, config: DynamicsConfig | None = None, *, compact_traffic_history: bool = False,
+    detailed_flow_analysis: bool = True,
 ) -> dict[str, Any]:
     """Return baseline or attacked snapshots using the compatibility API name."""
     config = config or DynamicsConfig()
@@ -104,7 +105,7 @@ def simulate_stationary_dynamics(
         raise ValueError(f"Cannot simulate dynamics from unhealthy baseline: {health['violation_count']} violations")
 
     snapshots: list[dict[str, Any]] = []
-    sla_forecaster = ServiceSLAForecaster(config.step_seconds, retain_trace=True)
+    sla_forecaster = ServiceSLAForecaster(config.step_seconds, retain_trace=detailed_flow_analysis)
     route_monitor = RouteStressMonitor(config.step_seconds)
     route_views = []
     impacts_by_flow = {}
@@ -211,16 +212,17 @@ def simulate_stationary_dynamics(
                                            time_seconds=snapshot["time_seconds"], issue_forecast=issue_forecast)
         view["operator_warnings"] = route_view["operator_warnings"]
         snapshot["service_sla_forecast"]["route_stress_warnings"] = route_view["warnings"]
-        if step_index or config.include_t0:
+        if detailed_flow_analysis and (step_index or config.include_t0):
             route_views.append(route_view)
         sla_compute_ms.append((perf_counter() - sla_started) * 1000)
-        # Только разметка для ретроспективного графика, после выпуска прогнозов.
-        impacts = {(f["traffic_kind"], f["client_node"], event)
-                   for f in traffic.get("flows", ()) if f.get("attack_impacted")
-                   for event in f.get("attack_ids", ())}
-        for service, client, _ in impacts - previous_impacts:
-            impacts_by_flow.setdefault((service, client), set()).add(snapshot["time_seconds"])
-        previous_impacts = impacts
+        if detailed_flow_analysis:
+            # Разметка для ретроспективного графика, после выпуска прогнозов.
+            impacts = {(f["traffic_kind"], f["client_node"], event)
+                       for f in traffic.get("flows", ()) if f.get("attack_impacted")
+                       for event in f.get("attack_ids", ())}
+            for service, client, _ in impacts - previous_impacts:
+                impacts_by_flow.setdefault((service, client), set()).add(snapshot["time_seconds"])
+            previous_impacts = impacts
         if config.packet_detail == "summary":
             traffic.pop("flows", None)
         if step_index == 0:
@@ -250,20 +252,21 @@ def simulate_stationary_dynamics(
             snapshots.append(snapshot)
 
     service_views = [s["service_sla_forecast"] for s in snapshots]
-    service_evaluation = evaluate_service_forecasts(service_views)
+    service_evaluation = evaluate_service_forecasts(service_views, all_horizons=detailed_flow_analysis)
     if config.step_seconds == 2:
         issued = [{**v, "warnings": v["operator_warnings"]} for v in service_views]
         service_evaluation["operator_alert_evaluation"] = {
-            str(h): _score_window(issued, "operator", h)[0] for h in (2, 10, 20)}
+            str(h): _score_window(issued, "operator", h)[0] for h in ((2, 10, 20) if detailed_flow_analysis else (2,))}
         service_evaluation["operator_rule_version"] = route_monitor.operator_version
-    service_evaluation["route_stress"] = evaluate_route_stress(route_views, service_views)
-    sla_forecaster.case_traces(service_evaluation)
-    for case in service_evaluation["cases"].values():
-        if case and case.get("measurements"):
-            measured = case["measurements"]
-            times = impacts_by_flow.get((case["service"], case["flow_id"]), ())
-            case["flow_impact_starts_seconds"] = sorted(
-                t for t in times if measured[0]["time_seconds"] <= t <= measured[-1]["time_seconds"])
+    if detailed_flow_analysis:
+        service_evaluation["route_stress"] = evaluate_route_stress(route_views, service_views)
+        sla_forecaster.case_traces(service_evaluation)
+        for case in service_evaluation["cases"].values():
+            if case and case.get("measurements"):
+                measured = case["measurements"]
+                times = impacts_by_flow.get((case["service"], case["flow_id"]), ())
+                case["flow_impact_starts_seconds"] = sorted(
+                    t for t in times if measured[0]["time_seconds"] <= t <= measured[-1]["time_seconds"])
     return {
         "mode": {
             "none": "stationary_healthy_baseline",

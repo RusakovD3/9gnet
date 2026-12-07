@@ -26,17 +26,8 @@ QUICK_TESTS = (
     "tests/test_check_tool.py",
 )
 SMOKE_FILES = (
-    "charts/incident_overview.png", "charts/sla_by_class.png",
-    "charts/event_timeline.png", "charts/capacity_bottlenecks.png",
-    "charts/network_topology.png", "charts/koopman_consequences.png",
-    "charts/arbitrator_signals.png", "charts/attack_traffic.png",
-    "charts/attacked_node_sla.png", "charts/ip_address_map.png",
-    "charts/link_utilization.png", "charts/lyapunov_growth.png",
-    "charts/native_traffic.png", "charts/network_levels.png",
-    "charts/resource_utilization.png", "charts/security_dashboard.png",
-    "charts/service_flow_map.png", "charts/service_sla_forecast.png",
+    "charts/incident_overview.png", "charts/network_topology.png", "charts/arbitrator_signals.png",
     "step_log.csv", "detection_rules/manifest.json", "detection_rules/soc_playbook.json",
-    "network_dynamics.json", "algorithm_dialogue.md", "algorithm_dialogue.json",
     "run_summary.json", "run_summary.md",
 )
 

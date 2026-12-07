@@ -70,6 +70,7 @@ def export_dynamics_charts(
     model=None,
     flow_snapshots: list[dict[str, Any]] | None = None,
     detailed: bool = False,
+    forecast_records: list[dict] | None = None,
 ) -> dict[str, Path]:
     """Сохранить каждый график в отдельном PNG."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -80,19 +81,20 @@ def export_dynamics_charts(
         snapshots = dynamics.get("snapshots", [])
         detail = flow_snapshots or snapshots
         run = RunTimeAxis.from_result(dynamics)
-        line_peaks, peak_series = _link_load_summary(model, detail)
         _plot_overview(series, snapshots, run, charts["overview"])
+        _plot_arbitrator(snapshots, run, charts["arbitrator"])
         if "koopman" in charts:
-            _plot_koopman(snapshots, run, charts["koopman"])
-        _plot_sla_by_class(series, run, charts["sla"])
-        _plot_timeline(dynamics, run, charts["timeline"])
-        _plot_capacity_bottlenecks(line_peaks, charts["capacity"])
+            _plot_koopman(snapshots, run, charts["koopman"], records=forecast_records)
+        if "timeline" in charts:
+            _plot_timeline(dynamics, run, charts["timeline"])
         if detailed:
+            line_peaks, peak_series = _link_load_summary(model, detail)
+            _plot_capacity_bottlenecks(line_peaks, charts["capacity"])
+            _plot_sla_by_class(series, run, charts["sla"])
             _plot_lyapunov(series, dynamics, run, charts["lyapunov"])
             _plot_native_traffic(series, detail, run, charts["native_traffic"])
             _plot_attack_traffic(snapshots, run, charts["attack_traffic"])
             _plot_target_sla(detail, run, charts["target_sla"])
-            _plot_arbitrator(snapshots, run, charts["arbitrator"])
             _plot_service_forecast(dynamics.get("service_sla_evaluation", {}), charts["service_forecast"], run)
             _plot_link_utilization(_steps(snapshots), peak_series, run, charts["links"])
             _plot_resource_utilization(snapshots, run, charts["resources"])
@@ -300,8 +302,7 @@ def _plot_overview(series, snapshots, run, path):
     _save_time(fig, axes, run, path, bottom=.12, top=.90, hspace=.63)
 
 
-def _plot_target_load(ax, snapshots):
-    records = evaluate_consequences(snapshots)["records"]
+def _plot_target_load(ax, records):
     groups = sorted({tuple(r["target_utilization_ids"]) for r in records})
     show_names = len(groups) <= 3 and all(len(", ".join(ids)) <= 32 for ids in groups)
     group_colors = dict(zip(groups, (BLUE, PURPLE, GREEN))) if show_names and len(groups) > 1 else {}
@@ -325,9 +326,11 @@ def _plot_target_load(ax, snapshots):
                 labels.add(label)
 
 
-def _plot_koopman(snapshots, run, path):
+def _plot_koopman(snapshots, run, path, *, records=None):
     fig, axes = plt.subplots(2, 1, figsize=(14, 6.5), sharex=True)
-    _plot_target_load(axes[0], snapshots)
+    if records is None:
+        records = evaluate_consequences(snapshots)["records"]
+    _plot_target_load(axes[0], records)
     _plot_projected_metric(axes[1], snapshots, "OBS.gold_sla_compliance_ratio", scale=100)
     issued = any(s.get("incident_forecast", {}).get("status") == "issued" for s in snapshots)
     _style_axes(axes[0], "Загрузка узлов, для которых выдан прогноз", "% ресурса", (0, 100), legend=issued)

@@ -191,6 +191,23 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
         highlight = 0
     forecast = evaluate_consequences(snapshots)
     charts = dynamics_chart_files(dynamics, detailed=detailed_output)
+    service = dynamics.get("service_sla_evaluation", {})
+    flow_results = {}
+    if detailed_output:
+        flow_results["service_sla_forecast"] = {
+            k: v for k, v in service.items()
+            if k in {"maximum_horizon_seconds", "methods", "by_horizon_seconds", "by_service", "cases",
+                     "attribution", "route_stress", "operator_alert_evaluation", "operator_rule_version"}
+        }
+        flow_results["service_sla_runtime"] = dynamics.get("service_sla_runtime", {})
+    elif service.get("methods"):
+        counts = ("hits", "onsets", "false_alarms", "censored")
+        flow_results["service_sla_forecast"] = {
+            "maximum_horizon_seconds": service["maximum_horizon_seconds"],
+            "methods": {method: {k: row[k] for k in counts} for method, row in service["methods"].items()},
+            "operator_alert_evaluation": {h: {k: row[k] for k in counts}
+                                          for h, row in service.get("operator_alert_evaluation", {}).items() if h == "2"},
+        }
     return {
         "schema_version": 4,
         "scope": "offline_simulation_not_independent_external_validation",
@@ -228,12 +245,7 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
             for snapshot in action_snapshots
         ],
         "highlighted_recommendation_index": highlight,
-        **({"service_sla_forecast": {
-            k: v for k, v in dynamics.get("service_sla_evaluation", {}).items()
-            if k in {"maximum_horizon_seconds", "methods", "by_horizon_seconds", "by_service", "cases",
-                     "attribution", "route_stress", "operator_alert_evaluation", "operator_rule_version"}
-        },
-        "service_sla_runtime": dynamics.get("service_sla_runtime", {})} if detailed_output else {}),
+        **flow_results,
         "operation_mode": "forecast_and_human_recommendations_only",
         "events": [{key: record.get(key) for key in (
             "attack_id", "kind", "attack_family", "attack_mechanism", "attack_label_ru",
@@ -417,6 +429,19 @@ def write_run_summary(summary, directory: Path):
     t0 = {True: "исправен", False: "проверка выявила нарушения"}.get(summary["observation"]["ideal_t0_ok"], "нет данных")
     lines += [f"Эталон `t0` — {t0}. Снимков — {summary['observation']['snapshot_count']}. "
               f"Прогнозов последствий — {prediction['issued_count']}.", ""]
+    horizons = prediction["by_horizon_seconds"]
+    if horizons:
+        horizon = max(horizons, key=float)
+        lines += [f"**Проверка прогноза через {horizon} с после выпуска.** "
+                  "Средняя абсолютная ошибка в процентных пунктах. Базовый прогноз сохраняет последнее измерение.", "",
+                  "| Показатель | Сравнимых пар | Купман, п. п. | Базовый прогноз, п. п. |", "|---|---:|---:|---:|"]
+        for name, label in (("OBS.gold_sla_compliance_ratio", "Выполнение SLA Gold"),
+                            ("OBS.legitimate_loss_ratio", "Потери обычных пакетов")):
+            row = horizons[horizon]["metrics"].get(name, {})
+            count = row.get("count", 0)
+            errors = [f"{100 * row[k]:.2f}" if count else "—" for k in ("mae", "persistence_mae")]
+            lines.append(f"| {label} | {count} | {errors[0]} | {errors[1]} |")
+        lines.append("")
     overview_links = [f"[{label}]({summary['files'][key]})"
                       for key, label in (("overview", "Потери, доставка и SLA"), ("network", "Карта сети"))
                       if key in summary["files"]]
@@ -506,8 +531,16 @@ def write_run_summary(summary, directory: Path):
     lines += ["", "<details>", "<summary>Проверка прогноза, обучение и наблюдённые события</summary>", "",
               f"За весь прогон принято исправных переходов — {_display(training['accepted_transitions_total'])}. "
               f"До первого сигнала — {_display(training['accepted_transitions_before_first_detection'])}."]
-    if "service_sla_forecast" in summary:
+    flow_forecast = summary.get("service_sla_forecast", {})
+    if "by_service" in flow_forecast:
         lines += _service_forecast_text(summary)
+    elif flow_forecast.get("methods"):
+        lines += ["", f"**Предупреждения о нарушениях SLA по потокам за окно {flow_forecast['maximum_horizon_seconds']} с.**",
+                  "", "| Метод | Предупреждено начал / наблюдалось | Ложных тревог | Исход ещё неизвестен |",
+                  "|---|---:|---:|---:|"]
+        for key, label in (("koopman", "Купман"), ("persistence", "Последнее значение"), ("trend", "Линейный тренд")):
+            row = flow_forecast["methods"][key]
+            lines.append(f"| {label} | {row['hits']} / {row['onsets']} | {row['false_alarms']} | {row['censored']} |")
     lines += ["", "## События сценария для сверки", ""]
     for event in summary["events"]:
         label = event["attack_label_ru"] or ATTACK_KIND_DISPLAY_NAMES.get(event["kind"], event["kind"])

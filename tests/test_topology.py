@@ -538,5 +538,5 @@ def test_chart_export_keeps_only_the_compact_current_chart_set(
         tmp_path,
     )
 
-    assert set(paths) == {"overview", "sla", "timeline", "capacity"}
+    assert set(paths) == {"overview", "arbitrator"}
     assert all(not (tmp_path / stale_name).exists() for stale_name in stale_names)

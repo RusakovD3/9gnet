@@ -8,7 +8,7 @@ import pytest
 
 from main import _write_dynamics_json, export_attack_catalog, export_l1_monitoring, export_stationary_dynamics, parse_args
 from src.gnet9.attacks import attack_catalog
-from src.gnet9.constants import DETAILED_CHART_FILES, DETAILED_MAP_FILES, DYNAMICS_CHART_FILES, NETWORK_MAP_FILE, SUBSCRIBER_COUNT
+from src.gnet9.constants import NETWORK_MAP_FILE, SUBSCRIBER_COUNT
 from src.gnet9.detection_rules import export_detection_rules
 from src.gnet9.dynamics import DynamicsConfig
 from src.gnet9.topology_builder import GNetBaselineBuilder
@@ -23,26 +23,57 @@ def test_minimal_run_writes_all_linked_results(tmp_path, monkeypatch):
     policy.write_bytes((root / "policies" / policy.name).read_bytes())
     monkeypatch.setattr(main, "__file__", str(tmp_path / "main.py"))
     monkeypatch.setattr(sys, "argv", ["main.py", "--steps", "2"])
+    directory = tmp_path / "output"
+    (directory / "charts").mkdir(parents=True)
+    for name in ("network_dynamics.json", "algorithm_dialogue.md", "algorithm_dialogue.json",
+                 "charts/ip_address_map.png", "charts/koopman_consequences.png", "charts/event_timeline.png"):
+        (directory / name).write_bytes(b"old export")
+    (directory / "notes.md").write_bytes(b"personal")
+    def unused(*args, **kwargs):
+        pytest.fail("Штатный запуск выполнил расчёт для подробного экспорта")
+    monkeypatch.setattr(main, "_write_dynamics_json", unused)
+    monkeypatch.setattr("src.gnet9.dynamics_charts._link_load_summary", unused)
+    monkeypatch.setattr("src.gnet9.dynamics.evaluate_route_stress", unused)
     main.main()
 
-    directory = tmp_path / "output"
-    charts = {*DYNAMICS_CHART_FILES.values(), *DETAILED_CHART_FILES.values(), *DETAILED_MAP_FILES.values(), NETWORK_MAP_FILE}
+    charts = {"incident_overview.png", "arbitrator_signals.png", NETWORK_MAP_FILE}
     assert {p.name for p in (directory / "charts").glob("*.png")} == charts
     assert {p.name for p in directory.iterdir()} == {
         "charts", "detection_rules", "run_summary.json", "run_summary.md", "step_log.csv",
-        "algorithm_dialogue.json", "algorithm_dialogue.md", "network_dynamics.json",
+        "notes.md",
     }
     report = json.loads((directory / "run_summary.json").read_bytes())
-    exported = json.loads((directory / "network_dynamics.json").read_bytes())
-    assert report == exported["result_summary"]
-    assert exported["config"]["packet_detail"] == "summary"
-    assert all("flows" not in snapshot["traffic"] for snapshot in exported["snapshots"])
+    assert (directory / "notes.md").read_bytes() == b"personal"
+    assert report["config"]["packet_detail"] == "summary"
+    assert report["consequence_forecast"]["records"] == []
     assert report["files"]["detection_rules"] == "detection_rules/manifest.json"
     assert json.loads((directory / report["files"]["soc_playbook"]).read_bytes())["incidents"] == []
     assert report["observation"]["snapshot_count"] == 3
     links = re.findall(r"\]\(([^)]+)\)", (directory / "run_summary.md").read_text(encoding="utf-8"))
     for name in [*report["files"].values(), *links]:
         assert (directory / name).is_file(), name
+
+
+def test_compact_run_preserves_forecasts_and_service_warning_scores():
+    from dataclasses import replace
+    from src.gnet9.dynamics import simulate_stationary_dynamics
+    from src.gnet9.run_report import build_run_summary
+
+    model = GNetBaselineBuilder().build()
+    config = DynamicsConfig(attack_scenario="mitre-demo", step_count=8, step_seconds=2,
+                            snapshot_detail="summary", packet_detail="flows")
+    detailed = simulate_stationary_dynamics(model, config)
+    compact = simulate_stationary_dynamics(model, replace(config, packet_detail="summary"),
+                                           compact_traffic_history=True, detailed_flow_analysis=False)
+    expected, actual = (build_run_summary(run) for run in (detailed, compact))
+    assert actual["consequence_forecast"]["scored_points"] > 0
+    for key in ("observation", "training", "consequence_forecast", "service_sla_forecast", "sla", "events"):
+        assert actual[key] == expected[key], key
+    assert {name for name in actual["files"] if name in {"koopman", "timeline"}} == {"koopman", "timeline"}
+    for old, new in zip(detailed["snapshots"], compact["snapshots"]):
+        assert old["incident_forecast"] == new["incident_forecast"]
+        assert old["koopman"]["ideal_operator_fingerprint"] == new["koopman"]["ideal_operator_fingerprint"]
+        assert "flows" not in new["traffic"]
 
 
 def test_dynamics_json_replaces_only_a_complete_export(tmp_path: Path) -> None:

@@ -420,11 +420,12 @@ def _score_window(views, method, horizon, *, on_outcome=None):
             "by_service": by_service, "by_forecast_source": sources}, cases
 
 
-def evaluate_service_forecasts(views):
+def evaluate_service_forecasts(views, *, all_horizons=True):
     """Сверить прогнозы с началом нарушения того же условия того же потока."""
     period = views[0]["step_seconds"] if views else None
     max_horizon = (forecast_horizon_steps_for_sample_period(period) * period if period else 0)
-    horizons = sorted({h for h in (period, 2, 10, max_horizon)
+    selected = (period, 2, 10, max_horizon) if all_horizons else (max_horizon,)
+    horizons = sorted({h for h in selected
                        if h and period and h <= max_horizon and h % period == 0})
     by_horizon = {}
     cases = dict.fromkeys(CASE_TYPES)

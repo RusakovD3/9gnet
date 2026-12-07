@@ -156,7 +156,7 @@ def test_png_exports_render_for_empty_and_recorded_data(tmp_path):
         (directory / "notes.png").write_bytes(b"personal")
         exported = charts.export_dynamics_charts(dynamics, directory)
         assert {path.name for path in exported.values()} == {
-            "incident_overview.png", "sla_by_class.png", "event_timeline.png", "capacity_bottlenecks.png",
+            "incident_overview.png", "arbitrator_signals.png",
         }
         assert not (directory / "attack_traffic.png").exists()
         assert not (directory / "koopman_consequences.png").exists()
