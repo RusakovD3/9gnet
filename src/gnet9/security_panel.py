@@ -15,9 +15,10 @@ class SecurityPanel:
 
     PAGE_SIZE = 4
 
-    def __init__(self, fig, snapshots, on_selection):
+    def __init__(self, fig, snapshots, on_selection, *, rules_by_incident=None):
         self.fig = fig
         self.snapshots = snapshots
+        self.rules_by_incident = rules_by_incident or {}
         self.on_selection = on_selection
         self.selected_key = None
         self.page = 0
@@ -176,10 +177,18 @@ class SecurityPanel:
 
     def _recommendation_lines(self):
         rec = self._recommendation()
-        lines = []
-        for number, step in enumerate(rec.get("steps_ru", []), 1):
-            lines.extend(textwrap.wrap(f"{number}. {step}", width=self._wrap_width("recommendations", 9.7), subsequent_indent="   "))
-        return lines or ["Продолжайте наблюдение. План для выбранного сигнала ещё не выпущен."]
+        steps = [f"{number}. {step}" for number, step in enumerate(rec.get("steps_ru", []), 1)]
+        if not steps:
+            steps.append("Продолжайте наблюдение. План для выбранного сигнала ещё не выпущен.")
+        alarm = self.selected
+        if alarm and alarm.get("issued_step") is not None:
+            rules = self.rules_by_incident.get(alarm["incident_id"], [])
+            labels = [f"{r['format']} · {r['file']} · {r.get('id', r.get('sid'))}"
+                      for r in rules if r["target_id"] == alarm["target_id"]]
+            if labels:
+                steps[1:1] = ["Правила наблюдения", *dict.fromkeys(labels)]
+        width = self._wrap_width("recommendations", 9.7)
+        return [line for step in steps for line in textwrap.wrap(step, width=width, subsequent_indent="   ")]
 
     def _recommendation(self):
         return (self.selected or {}).get("recommendation", self.data["recommendation"])

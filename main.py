@@ -310,9 +310,10 @@ def export_stationary_dynamics(
 
 
 def _write_reports(model, dynamics, summary, directory):
-    export_detection_rules(model, dynamics["snapshots"], directory / "detection_rules")
+    rules = export_detection_rules(model, dynamics["snapshots"], directory / "detection_rules")
     export_step_log(dynamics, directory / "step_log.csv")
     write_run_summary(summary, directory)
+    return rules
 
 
 def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
@@ -399,15 +400,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Смоделировать сеть GNet9 и сохранить карты, графики и журналы в output/.",
         allow_abbrev=False,
     )
-    parser.add_argument("--steps", type=int, default=defaults.step_count, metavar="N",
+    parser.add_argument("--steps", type=int, metavar="N",
                         help=f"Число шагов после исходного состояния t0, от 2 (по умолчанию {defaults.step_count}).")
     parser.add_argument("--step-seconds", type=int, default=defaults.step_seconds, metavar="S",
                         help=f"Длительность шага от 1 до 10 целых секунд (по умолчанию {defaults.step_seconds}).")
-    parser.add_argument("--attacks", choices=ATTACK_MODE_LABELS, default=defaults.attack_scenario,
+    parser.add_argument("--attacks", choices=ATTACK_MODE_LABELS,
                         help="none — без атак (по умолчанию), sequential — по очереди, overlap — могут пересекаться.")
-    parser.add_argument("--intensity", choices=INTENSITY_LABELS, default=defaults.attack_intensity,
+    parser.add_argument("--intensity", choices=INTENSITY_LABELS,
                         help="Частота и сила атак: low — низкая, medium — средняя (по умолчанию), high — высокая.")
+    parser.add_argument("--show-flows", action="store_true",
+                        help="Открыть пошаговую карту трафика. По умолчанию для показа: 60 шагов, overlap, high.")
     args = parser.parse_args(argv)
+    if args.steps is None:
+        args.steps = 60 if args.show_flows else defaults.step_count
+    if args.attacks is None:
+        args.attacks = "overlap" if args.show_flows else defaults.attack_scenario
+    if args.intensity is None:
+        args.intensity = "high" if args.show_flows else defaults.attack_intensity
     if args.steps < 2:
         parser.error("--steps должно быть целым числом не меньше 2")
     if not 1 <= args.step_seconds <= 10:
@@ -441,12 +450,13 @@ def main() -> None:
     config = DynamicsConfig(
         step_count=args.steps, step_seconds=args.step_seconds,
         attack_scenario=args.attacks, attack_intensity=args.intensity,
-        snapshot_detail="summary", packet_detail="summary",
+        snapshot_detail="summary", packet_detail="flows" if args.show_flows else "summary",
     )
     model = GNetBaselineBuilder(d0sl_policy_path=project_root / "policies" / "l1_policies.d0sl").build()
-    dynamics = simulate_stationary_dynamics(model, config, compact_traffic_history=True, detailed_flow_analysis=False)
+    dynamics = simulate_stationary_dynamics(model, config, compact_traffic_history=not args.show_flows,
+                                            detailed_flow_analysis=False)
     summary = build_run_summary(dynamics)
-    _write_reports(model, dynamics, summary, output_dir)
+    rules_by_incident = _write_reports(model, dynamics, summary, output_dir)
     print("Сохраняю графики и карту сети…", flush=True)
     charts = _export_charts(model, dynamics, output_dir, summary["consequence_forecast"]["records"])
     for name in ("network_dynamics.json", "algorithm_dialogue.json", "algorithm_dialogue.md"):
@@ -454,8 +464,12 @@ def main() -> None:
     print(f"Обучение: принято исправных переходов — {dynamics['training_summary']['nominal_transitions']}.")
     print(f"Отчёт — {output_dir / 'run_summary.md'}")
     print(f"Журнал — {output_dir / 'step_log.csv'}")
-    print(f"План реагирования — {output_dir / 'detection_rules' / 'soc_playbook.json'}")
+    print(f"План действий оператора — {output_dir / 'detection_rules' / 'soc_playbook.md'}")
     print(f"Графики и карты ({len(charts)}) — {output_dir / 'charts'}")
+    if args.show_flows:
+        from src.gnet9.flow_visualizer import show_service_flow_window
+
+        show_service_flow_window(model, dynamics["snapshots"], rules_by_incident=rules_by_incident)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import NAMESPACE_OID, uuid5
 
 from .attacks import AttackKind, MITRE_TENSOR_MAPPINGS
+from .constants import ATTACK_KIND_DISPLAY_NAMES
 from .incident_forecast import issued_incident_cases
 
 
@@ -15,7 +16,7 @@ DEMO_SYN_THRESHOLD_PPS = 100
 USER_EXECUTION_FIXTURE = "GNET9_SYNTHETIC_USER_EXECUTION\ntechnique_id=T1204\n"
 
 
-def export_detection_rules(model, snapshots, directory: Path) -> None:
+def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[dict]]:
     directory.mkdir(exist_ok=True)
     mappings = {item.technique_id: item for item in MITRE_TENSOR_MAPPINGS if item.technique_id}
     known_kinds = {kind.value for kind in AttackKind}
@@ -33,7 +34,9 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
             interpretation = incident.get("interpretation", {})
             recommendation = incident.get("recommendation", {})
             rules = []
-            cases.append({**position, "rules": rules, "target_ids": incident["target_ids"],
+            cases.append({**position, "target_ids": incident["target_ids"],
+                          "primary_action_ru": recommendation.get("primary_action_ru"),
+                          "steps_ru": recommendation.get("steps_ru", []), "rules": rules,
                           "expected_consequences": incident["horizons"],
                           "metric_scope": incident.get("metric_scope"),
                           "ambiguous_observation": incident.get("ambiguous_observation", False),
@@ -46,9 +49,7 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
                           "classifications": interpretation.get("classifications", []),
                           "kill_chain": interpretation.get("kill_chain", []),
                           "game_theory": incident.get("game_theory", {}),
-                          "primary_action_ru": recommendation.get("primary_action_ru"),
                           "source_confirmation_required": recommendation.get("source_confirmation_required"),
-                          "steps_ru": recommendation.get("steps_ru", []),
                           "response_stage": recommendation.get("response_stage"),
                           "source_confirmed": incident.get("source_confirmed", False)})
             for row in interpretation.get("classifications", []):
@@ -80,7 +81,11 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
                         sid = syn_ids.setdefault(destination, 9_000_001 + len(syn_ids))
                         rules.append({"format": "Suricata", "file": "gnet9.rules", "sid": sid, "target_id": target})
 
-    playbook = {"schema_version": 2, "mode": "human_review", "incidents": cases,
+    playbook = {"schema_version": 2, "mode": "human_review",
+                "reading_guide_ru": "План для оператора — soc_playbook.md. Найдите эпизод по incident_id. "
+                                   "steps_ru перечисляет действия, rules — связанные правила. "
+                                   "expected_consequences содержит прогноз на момент его выдачи.",
+                "incidents": cases,
                 "pending_cases_at_end": pending}
     (directory / "soc_playbook.json").write_text(json.dumps(playbook, ensure_ascii=False, indent=2,
                                                            allow_nan=False) + "\n", encoding="utf-8")
@@ -126,6 +131,60 @@ def export_detection_rules(model, snapshots, directory: Path) -> None:
         },
     }
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (directory / "soc_playbook.md").write_text(_operator_playbook(cases, pending), encoding="utf-8")
+    return {case["incident_id"]: case["rules"] for case in cases}
+
+
+def _operator_playbook(cases, pending):
+    lines = ["# План действий по инцидентам", "",
+             "SOC — центр мониторинга безопасности. Решение принимает оператор. "
+             "Каждая карточка содержит рекомендации, выданные в момент прогноза.", "",
+             "В коде `OBS-8-1` число 8 означает шаг обнаружения, 1 — номер нового эпизода на этом шаге. "
+             "По этому коду можно найти прогноз и фактические измерения в [отчёте](../run_summary.md).", "",
+             "Sigma ищет запись по признакам в журнале GNet9. YARA проверяет учебный файл-маркер. "
+             "Suricata описывает сетевое оповещение для наблюдаемого адреса. "
+             "В карточке перечислены только сформированные правила.", ""]
+    if not cases:
+        lines += ["За этот прогон система не выпустила плана действий по отдельному инциденту.", ""]
+    for case in cases:
+        targets = ", ".join(case["target_ids"])
+        label = case["incident_id"] or "эпизод без идентификатора"
+        lines += [f"## {targets} · {label}", "",
+                  f"Сигнал — шаг {case['detected_step']} ({case['detected_time_seconds']} с). "
+                  f"План выдан на шаге {case['issued_step']} ({case['issued_time_seconds']} с).", ""]
+        hypotheses = [ATTACK_KIND_DISPLAY_NAMES.get(row.get("kind"), row.get("kind") or "не определена")
+                      + (f" ({row['technique_id']})" if row.get("technique_id") else "")
+                      for row in case["classifications"]]
+        if hypotheses:
+            lines += ["**Гипотеза датчика.** " + ", ".join(dict.fromkeys(hypotheses)), ""]
+        if case["ambiguous_observation"]:
+            lines += ["Несколько наблюдений могли относиться к разным воздействиям.", ""]
+        steps = list(case["steps_ru"])
+        first = case["primary_action_ru"] or next(iter(steps), None)
+        if first:
+            lines += [f"**Первое действие.** {first}", ""]
+        lines += ["<details>", "<summary>Все действия, затраты и правила</summary>", ""]
+        if first and first not in steps:
+            steps.insert(0, first)
+        lines += [f"{i}. {step}" for i, step in enumerate(steps, 1)]
+        costs = case["game_theory"].get("economics", {}).get("costs_by_action", {}).get(case["recommended_action"])
+        if costs and costs.get("capex_points") is not None and costs.get("opex_points") is not None:
+            lines += ["", f"Разовые затраты (CAPEX) — {costs['capex_points']:g}, "
+                      f"работа за горизонт прогноза (OPEX) — {costs['opex_points']:g} усл. ед."]
+        if case["source_confirmation_required"]:
+            lines += ["", "Перед ограничением доступа подтвердите источник по журналам."]
+        lines += ["", "**Правила для проверки**", ""]
+        for rule in case["rules"]:
+            identifier = rule.get("id", rule.get("sid"))
+            lines.append(f"- {rule['target_id']} · [{rule['format']}]({rule['file']}) · `{identifier}`")
+        if not case["rules"]:
+            lines.append("Для этого эпизода правила не сформированы.")
+        lines += ["", "</details>", ""]
+    if pending:
+        lines += ["## Сигналы на последнем шаге", "",
+                  "Прогон закончился до выдачи плана по следующим сигналам.", ""]
+        lines.extend(f"- {p['incident_id']} · {', '.join(p['target_ids'])}" for p in pending)
+    return "\n".join(lines) + "\n"
 
 
 def _write_optional(path: Path, content: str) -> None:

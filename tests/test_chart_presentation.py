@@ -38,6 +38,13 @@ def test_unknown_measurements_are_gaps_instead_of_zero_or_success():
     assert np.isnan(charts._link_load_summary(None, [{}])[1][0])
 
 
+def test_delivery_requires_sent_packets_but_preserves_measured_zero():
+    snapshots = [{"attacks": {"legitimate_packet_count": n, "legitimate_delivery_ratio": ratio}}
+                 for n, ratio in [(0, 0), (12, 0), (12, .75)]]
+    series = charts.extract_dynamics_chart_series({"snapshots": snapshots})
+    np.testing.assert_equal(series["legitimate_delivery_percent"], [np.nan, 0., 75.])
+
+
 def test_observed_windows_preserve_gaps_and_ignore_future_schedule():
     snapshots = _snapshots()
     event = {"attack_id": "one", "kind": "dos", "temporal": {"start_step": 100}}
@@ -118,7 +125,7 @@ def test_timeline_contains_only_training_native_traffic_and_observed_attacks(tmp
     try:
         ax, = fig.axes
         assert [label.get_text() for label in ax.get_yticklabels()] == [
-            "Обучение Купмана", "Обычный трафик", "Атака · DoS · A"]
+            "Обучение Купмана", "Нормальный трафик сети", "Атака · DoS · A"]
         assert [t.get_text() for t in fig.legends[0].get_texts()] == ["Начало атаки", "Конец атаки"]
         assert len(ax.collections) == 5
         intervals = [[(p.vertices[:, 0].min(), p.vertices[:, 0].max()) for p in row.get_paths()]
@@ -386,6 +393,29 @@ def test_last_step_forecast_is_visible_through_its_unobserved_horizon(tmp_path, 
         assert fig.axes[1].get_xlim()[1] >= 26
         assert fig.axes[1].lines[-1].get_xdata()[-1] == 26
         assert any("Наблюдения до 6 с" in t.get_text() for t in fig.texts)
+    finally:
+        plt.close(fig)
+
+
+def test_many_targets_keep_each_forecast_and_measurement_in_chart(tmp_path, monkeypatch):
+    figures = []
+    monkeypatch.setattr(charts, "save_figure", lambda fig, *args, **kwargs: figures.append(fig))
+    snapshots = _snapshots()
+    snapshots[0]["incident_forecast"] = {"status": "issued", "horizons": [], "issued_time_seconds": 0}
+    metric = charts.TARGET_LOAD
+    records = [{"target_utilization_ids": [f"node-{i}"], "issued_time_seconds": 0,
+                "issue_observed_metrics": {metric: 50}, "horizons": [
+                    {"target_time_seconds": 2, "metrics": {metric: 51}, "observed_metrics": {metric: 52}}]}
+               for i in range(13)]
+    charts._plot_koopman(snapshots, charts.RunTimeAxis.from_result({"snapshots": snapshots}),
+                         tmp_path / "targets.png", records=records)
+    fig, = figures
+    try:
+        assert len(fig.axes) == 13  # 11 целей, две оставшиеся на общей панели и качество Gold
+        assert fig.axes[0].get_title(loc="left") == "Загрузка node-0"
+        assert "остальных групп целей (2)" in fig.axes[-2].get_title(loc="left")
+        for ax, count in zip(fig.axes[:-1], [1] * 11 + [2]):
+            assert [list(line.get_ydata()) for line in ax.lines] == [[50, 52], [50, 51]] * count
     finally:
         plt.close(fig)
 

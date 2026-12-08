@@ -141,6 +141,8 @@ def extract_dynamics_chart_series(dynamics: dict[str, Any]) -> dict[str, list[fl
             series[name].append(_aggregate(snapshot, level, metric, statistic) * multiplier)
         for name, path, multiplier in (*TRAFFIC_SERIES, *ARBITRATOR_SERIES, *ATTACK_SERIES):
             series[name].append(_nested_float(snapshot, path, default=float("nan")) * multiplier)
+        if snapshot.get("attacks", {}).get("legitimate_packet_count") == 0:
+            series["legitimate_delivery_percent"][-1] = np.nan
     for grade in SLA_GRADES:
         values = []
         counts = []
@@ -241,6 +243,9 @@ def _save_time(fig, axes, run, path, *, bottom=.28, top=.83, hspace=None, show_r
             continue
         low = np.array([at_time[t].index(index) / len(at_time[t]) for t in times])
         high = low + np.array([1 / len(at_time[t]) for t in times])
+        # При частых событиях оставляем метки у верхнего края, чтобы они не закрывали кривые.
+        if len(at_time) > 8:
+            low, high = .86 + .14 * low, .86 + .14 * high
         for ax in axes:
             ax.vlines(times, low, high, transform=ax.get_xaxis_transform(), colors=color,
                       linestyles=style, linewidth=.85, alpha=.52, zorder=1.8)
@@ -248,7 +253,7 @@ def _save_time(fig, axes, run, path, *, bottom=.28, top=.83, hspace=None, show_r
     for ax in axes:
         ax.set_xlim(*limits)
         ax.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=run.period.is_integer()))
-    axes[-1].set_xlabel("Время от t0, с", color=MUTED, fontsize=9)
+    axes[-1].set_xlabel("Время от начала прогона, с", color=MUTED, fontsize=9)
     if handles:
         fig.legend(handles=handles, loc="upper right", bbox_to_anchor=(.925, .998),
                    ncol=len(handles), frameon=False, labelcolor=TEXT, fontsize=9)
@@ -269,22 +274,22 @@ def _plot_projected_metric(ax, snapshots, metric, *, scale=1):
             continue
         x = [forecast["issued_time_seconds"], *(p["target_time_seconds"] for p in points)]
         y = [value, *(p["metrics"][metric] * scale for p in points)]
-        ax.plot(x, y, color=AMBER, linestyle="--", linewidth=1.6, marker=".", markersize=3,
+        ax.plot(x, y, color=AMBER, linestyle="--", linewidth=1.4, marker=".", markevery=[-1], markersize=3,
                 label="Прогноз с шага выпуска" if first else "_nolegend_")
         first = False
 
 
 def _plot_overview(series, snapshots, run, path):
-    fig, axes = plt.subplots(3, 1, figsize=(14, 8), sharex=True)
+    fig, axes = plt.subplots(3, 1, figsize=(14, 9.5), sharex=True)
     times = run.seconds(series["steps"])
     _plot_projected_metric(axes[0], snapshots, "OBS.legitimate_loss_ratio", scale=100)
     delivery = series["legitimate_delivery_percent"]
     _plot_line(axes[1], times, delivery, _minimum_caption(times, delivery), GREEN)
     _sla_lines(axes[2], series, times)
     panels = [
-        ("Потери после сигнала", "% обычных пакетов", None),
-        ("Доставка обычных пакетов", "% пакетов", None),
-        ("Выполнение SLA по всей сети", "% потоков класса", (0, 100)),
+        ("Потери пакетов нормального трафика", "% отправленных", None),
+        ("Доставка пакетов нормального трафика", "% отправленных", None),
+        ("Какая доля потоков выполнила требования к качеству (SLA)", "% потоков класса", (0, 100)),
     ]
     for ax, (title, unit, limits) in zip(axes, panels):
         _style_axes(ax, title, unit, limits, legend=False)
@@ -298,13 +303,15 @@ def _plot_overview(series, snapshots, run, path):
     if finite.size:
         # Один процентный пункт даёт читаемую шкалу и при постоянной доставке.
         axes[1].set_ylim(max(0, min(99, finite.min()) - .1), 100.1)
-    fig.text(.24, .025, SLA_SCOPE, color=MUTED, fontsize=8)
+    fig.text(.24, .043, "Нормальный трафик сети — пакеты абонентских услуг. Пакеты самой атаки учитываются отдельно.",
+             color=MUTED, fontsize=9)
+    fig.text(.24, .018, SLA_SCOPE, color=MUTED, fontsize=8)
     _save_time(fig, axes, run, path, bottom=.12, top=.90, hspace=.63)
 
 
-def _plot_target_load(ax, records):
+def _plot_target_load(ax, records, *, show_target_names=True):
     groups = sorted({tuple(r["target_utilization_ids"]) for r in records})
-    show_names = len(groups) <= 3 and all(len(", ".join(ids)) <= 32 for ids in groups)
+    show_names = show_target_names and len(groups) <= 3 and all(len(", ".join(ids)) <= 32 for ids in groups)
     group_colors = dict(zip(groups, (BLUE, PURPLE, GREEN))) if show_names and len(groups) > 1 else {}
     labels = set()
     for record in records:
@@ -316,7 +323,7 @@ def _plot_target_load(ax, records):
         group_color = group_colors.get(tuple(ids))
         times = [record["issued_time_seconds"], *(p["target_time_seconds"] for p in points)]
         start = record["issue_observed_metrics"].get(TARGET_LOAD, np.nan)
-        for field, title, color, style in (("observed_metrics", "Факт по целям выпуска", BLUE, "-"),
+        for field, title, color, style in (("observed_metrics", "Измеренная загрузка", BLUE, "-"),
                                            ("metrics", "Прогноз", AMBER, "--")):
             values = np.asarray([start, *(p[field].get(TARGET_LOAD, np.nan) for p in points)], dtype=float)
             if np.isfinite(values).any():
@@ -327,23 +334,37 @@ def _plot_target_load(ax, records):
 
 
 def _plot_koopman(snapshots, run, path, *, records=None):
-    fig, axes = plt.subplots(2, 1, figsize=(14, 6.5), sharex=True)
     if records is None:
         records = evaluate_consequences(snapshots)["records"]
-    _plot_target_load(axes[0], records)
-    _plot_projected_metric(axes[1], snapshots, "OBS.gold_sla_compliance_ratio", scale=100)
+    by_target = {}
+    for record in records:
+        if any(TARGET_LOAD in point["metrics"] for point in record["horizons"]):
+            by_target.setdefault(tuple(record["target_utilization_ids"]), []).append(record)
+    # Отдельные ряды для целей, когда одной легенды уже недостаточно. Высота PNG ограничена.
+    panels = [("Загрузка " + ", ".join(ids), rows) for ids, rows in by_target.items()]
+    if len(panels) <= 3:
+        panels = [("Загрузка узлов, для которых выдан прогноз", records)]
+    elif len(panels) > 12:
+        remainder = [row for _, rows in panels[11:] for row in rows]
+        panels = panels[:11] + [(f"Загрузка остальных групп целей ({len(panels) - 11})", remainder)]
+    stacked = len(panels) > 1
+    height = 3.8 + 1.65 * len(panels) if stacked else 6.5
+    fig, axes = plt.subplots(len(panels) + 1, 1, figsize=(14, height), sharex=True)
     issued = any(s.get("incident_forecast", {}).get("status") == "issued" for s in snapshots)
-    _style_axes(axes[0], "Загрузка узлов, для которых выдан прогноз", "% ресурса", (0, 100), legend=issued)
+    for ax, (name, forecasts) in zip(axes, panels):
+        _plot_target_load(ax, forecasts, show_target_names=not stacked)
+        _style_axes(ax, name, "% ресурса", (0, 100), legend=issued and (not stacked or ax is axes[0]))
     if not issued:
         axes[0].set_yticks([])
         axes[0].text(.5, .5, "За время наблюдения прогноз последствий не выпускался",
                      transform=axes[0].transAxes, color=MUTED, ha="center", va="center")
-    _style_axes(axes[1], "Выполнение SLA золотого класса", "% потоков", (0, 100))
+    _plot_projected_metric(axes[-1], snapshots, "OBS.gold_sla_compliance_ratio", scale=100)
+    _style_axes(axes[-1], "Выполнение SLA золотого класса", "% потоков", (0, 100))
     if issued:
         last_time = max(run.by_step.values())
-        fig.text(.24, .032, f"Наблюдения до {last_time:g} с. Пунктир показывает прогноз. "
+        fig.text(.24, .19 / height, f"Наблюдения до {last_time:g} с. Пунктир показывает прогноз. "
                  "Разрыв линии измерений означает пропуск данных.", color=MUTED, fontsize=8)
-    _save_time(fig, axes, run, path, bottom=.15, top=.88, hspace=.52)
+    _save_time(fig, axes, run, path, bottom=.9 / height, top=1 - .8 / height, hspace=.75)
 
 
 def _plot_lyapunov(series, dynamics, run, path):
@@ -380,10 +401,10 @@ def _plot_native_traffic(series, snapshots, run, path):
     expected = dict(zip(_steps(snapshots), _expected_native_rates(snapshots)))
     expected_values = [expected.get(step, np.nan) for step in steps]
     steps = run.seconds(steps)
-    _plot_line(ax, steps, actual, "обычные поступления", BLUE)
+    _plot_line(ax, steps, actual, "пакеты абонентских услуг", BLUE)
     _plot_line(ax, steps, expected_values, "расчётная средняя интенсивность", MUTED, linestyle=":")
     _plot_line(ax, steps, filtered, "Калман на исправных наблюдениях", GREEN)
-    _style_axes(ax, "Обычный трафик и поступления по Пуассону", "пакетов/с")
+    _style_axes(ax, "Нормальный трафик сети и поступления по Пуассону", "пакетов/с")
     finite = [value for values in (actual, filtered, expected_values) for value in values if np.isfinite(value)]
     if finite:
         padding = max((max(finite) - min(finite)) * .15, max(finite) * .0001, 1e-9)
@@ -824,7 +845,7 @@ def _plot_timeline(dynamics, run, path):
 
     attacks = [window for window in run.windows if not window["recovery"]]
     event_labels = {w["attack_id"]: w["label"] for w in attacks}
-    labels = ["Обучение Купмана", "Обычный трафик"]
+    labels = ["Обучение Купмана", "Нормальный трафик сети"]
     event_rows = {key: row for row, key in enumerate(event_labels, start=len(labels))}
     labels.extend(f"Атака · {name}" for name in event_labels.values())
     if not attacks:
@@ -839,13 +860,13 @@ def _plot_timeline(dynamics, run, path):
                        (row - .26, .52), color=RED)
 
     if not traffic:
-        ax.text(.01, 1, "Обычных поступлений не зарегистрировано" if traffic_measured else "Нет данных о трафике",
+        ax.text(.01, 1, "Пакеты абонентских услуг не поступали" if traffic_measured else "Нет данных о трафике",
                 transform=ax.get_yaxis_transform(), va="center", color=MUTED, fontsize=9)
     if not attacks:
         ax.text(.01, 2, "Активные атаки не наблюдались", transform=ax.get_yaxis_transform(),
                 va="center", color=MUTED, fontsize=9)
 
-    style_axis(ax, "Обучение, обычный трафик и атаки")
+    style_axis(ax, "Обучение, нормальный трафик сети и атаки")
     ax.set_yticks(range(len(labels)), [fill(label, 42) for label in labels])
     ax.set_ylim(len(labels) - .5, -.5)
     ax.grid(True, axis="y", color=MUTED, alpha=.15, linewidth=.6)
@@ -853,7 +874,7 @@ def _plot_timeline(dynamics, run, path):
     transitions = _accepted_transition_count(dynamics)
     count = "нет данных" if transitions is None else str(transitions)
     fig.text(.24, .18 / fig.get_figheight(),
-             f"Принято переходов в обучение: {count}. Обычный трафик отмечен на шагах с поступлением абонентских пакетов.",
+             f"Принято переходов в обучение: {count}. Нормальный трафик сети отмечен на шагах с поступлением абонентских пакетов.",
              color=MUTED, fontsize=8)
     _save_time(fig, [ax], run, path, bottom=.85 / fig.get_figheight(), top=1 - .85 / fig.get_figheight(),
                show_recovery=False)

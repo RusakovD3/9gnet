@@ -134,7 +134,8 @@ def _draw_network_overview(model, pos, path, forecast, title_suffix):
 class ServiceFlowWindow:
     """Интерактивное окно трафика с выбором и просмотром точного шага."""
 
-    def __init__(self, model, snapshots: list[dict[str, Any]], *, particles_per_frame: int = 52) -> None:
+    def __init__(self, model, snapshots: list[dict[str, Any]], *, particles_per_frame: int = 52,
+                 rules_by_incident=None) -> None:
         if not any(isinstance(snapshot.get("traffic", {}).get("flows"), list) for snapshot in snapshots):
             raise ValueError("Для интерактивного окна требуется packet_detail='flows' или 'sample'")
         usable = list(snapshots)
@@ -213,7 +214,7 @@ class ServiceFlowWindow:
             self.status_cards.append((heading, body, panel))
             top = bottom
         self.status = self.status_cards[0][1]
-        self.security_panel = SecurityPanel(self.fig, usable, self._select_alarm)
+        self.security_panel = SecurityPanel(self.fig, usable, self._select_alarm, rules_by_incident=rules_by_incident)
         self.security_panel.update(0)
         self.status_ax.set_visible(False)
         self.security_button = Button(self.fig.add_axes([.640, .913, .168, .034]), "Тревоги и атаки",
@@ -561,8 +562,8 @@ class ServiceFlowWindow:
         )
 
 
-def show_service_flow_window(model, snapshots: list[dict[str, Any]]) -> None:
-    create_service_flow_window(model, snapshots).show()
+def show_service_flow_window(model, snapshots: list[dict[str, Any]], *, rules_by_incident=None) -> None:
+    create_service_flow_window(model, snapshots, rules_by_incident=rules_by_incident).show()
 
 
 def draw_security_dashboard(model, snapshots: list[dict[str, Any]], path: Path) -> None:
@@ -655,7 +656,7 @@ def _draw_security_quality(ax, tier_rows):
     tiers = {t.get("sla_grade"): t for t in tier_rows}
     if not tiers:
         return _dashboard_text(ax, 435, 163, "Нет данных о качестве", 14)
-    y = _dashboard_text(ax, 435, 163, "Абонентские потоки, выполнившие проверенные требования", 11, color=chart_style.MUTED) + 9
+    y = _dashboard_text(ax, 435, 163, "Сколько потоков выполнили требования", 11, color=chart_style.MUTED) + 9
     for grade, label in (("gold", "Золотой"), ("silver", "Серебряный"), ("bronze", "Бронзовый")):
         tier = tiers.get(grade, {})
         total = tier.get("flow_count")
@@ -671,14 +672,14 @@ def _draw_security_quality(ax, tier_rows):
     return y
 
 
-def create_service_flow_window(model, snapshots: list[dict[str, Any]]) -> ServiceFlowWindow:
+def create_service_flow_window(model, snapshots: list[dict[str, Any]], *, rules_by_incident=None) -> ServiceFlowWindow:
     """Создать окно без запуска блокирующего цикла Matplotlib.
 
     Это позволяет сначала создать окно сети и окно диагностики, а затем показать
     их одновременно одним общим циклом обработки событий.
     """
     ensure_interactive_backend()
-    return ServiceFlowWindow(model, snapshots)
+    return ServiceFlowWindow(model, snapshots, rules_by_incident=rules_by_incident)
 
 
 def show_visualization_windows(*windows: Any) -> None:

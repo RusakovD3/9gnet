@@ -261,6 +261,16 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
     return {
         "schema_version": 4,
         "scope": "offline_simulation_not_independent_external_validation",
+        "reading_guide_ru": {
+            "начать": "run_summary.md — итог и графики. detection_rules/soc_playbook.md — действия оператора.",
+            "эпизод": "consequence_forecast.records содержит выпуски прогноза. incident_id связывает выпуск с плейбуком. "
+                      "OBS-8-1 означает первый новый эпизод на шаге 8.",
+            "сверка": "В horizons выберите срок horizon_seconds. metrics — прогноз, observed_metrics — последующее "
+                      "измерение на тот же момент. Отсутствие значения означает, что сравнение недоступно.",
+            "единицы": "Поля ratio выражены в долях, percent — в процентах, seconds — в секундах модели. "
+                       "legitimate обозначает нормальный трафик сети — пакеты абонентских услуг.",
+            "справка": "В проекте откройте doc/full_project_explanation_ru.md, раздел «Как читать обозначения JSON».",
+        },
         "runtime": {"python": platform.python_version(),
                     "packages": {name: metadata.version(name) for name in ("numpy", "networkx", "matplotlib")}},
         "config": dict(dynamics.get("config", {})),
@@ -308,7 +318,7 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
             "Купман обучается на исправных парах. Коэффициент Ляпунова относится к выбранному оператору.",
         ],
         "files": {"step_log": "step_log.csv", "detection_rules": "detection_rules/manifest.json",
-                  "soc_playbook": "detection_rules/soc_playbook.json",
+                  "soc_playbook": "detection_rules/soc_playbook.json", "operator_playbook": "detection_rules/soc_playbook.md",
                   **({"complete_result": "network_dynamics.json", "decisions": "algorithm_dialogue.md"}
                      if detailed_output else {}),
                   **({key: f"charts/{name}" for key, name in
@@ -456,7 +466,7 @@ def _operator_overview(summary):
             lines.append(primary_action)
         if item.get("gold_path_review_ru"):
             lines.append(item["gold_path_review_ru"])
-        lines += ["", "[План действий по инцидентам](detection_rules/soc_playbook.json) · [Журнал всех шагов](step_log.csv)."]
+        lines += ["", "[План действий по инцидентам](detection_rules/soc_playbook.md) · [Журнал всех шагов](step_log.csv)."]
     else:
         lines.append("Сигналов, требующих защитных действий человека, не было.")
     return lines
@@ -476,9 +486,13 @@ def write_run_summary(summary, directory: Path):
         f"Режим — {description}. "
         f"Период наблюдений: {_display(summary['observation']['first_time_seconds'])}–"
         f"{_display(summary['observation']['last_time_seconds'])} с.", ""]
-    t0 = {True: "исправен", False: "проверка выявила нарушения"}.get(summary["observation"]["ideal_t0_ok"], "нет данных")
+    t0 = {True: "корректен", False: "проверка выявила нарушения"}.get(summary["observation"]["ideal_t0_ok"], "нет данных")
     lines += [f"Эталон `t0` — {t0}. Снимков — {summary['observation']['snapshot_count']}. "
               f"Прогнозов последствий — {prediction['issued_count']}.", ""]
+    lines += ["[Открыть план действий оператора](detection_rules/soc_playbook.md) · "
+              "[Посмотреть измерения по шагам](step_log.csv)", "",
+              "Нормальный трафик сети — пакеты абонентских услуг. Их доставка показывает, какая доля "
+              "отправленных пакетов дошла до получателей, в том числе во время атаки.", ""]
     horizons = prediction["by_horizon_seconds"]
     if horizons:
         horizon = max(horizons, key=float)
@@ -486,7 +500,7 @@ def write_run_summary(summary, directory: Path):
                   "Средняя абсолютная ошибка в процентных пунктах. Базовый прогноз сохраняет последнее измерение.", "",
                   "| Показатель | Сравнимых пар | Купман, п. п. | Базовый прогноз, п. п. |", "|---|---:|---:|---:|"]
         for name, label in (("OBS.gold_sla_compliance_ratio", "Выполнение SLA Gold"),
-                            ("OBS.legitimate_loss_ratio", "Потери обычных пакетов")):
+                            ("OBS.legitimate_loss_ratio", CONSEQUENCE_METRICS["OBS.legitimate_loss_ratio"][0])):
             row = horizons[horizon]["metrics"].get(name, {})
             count = row.get("count", 0)
             errors = [f"{100 * row[k]:.2f}" if count else "—" for k in ("mae", "persistence_mae")]
@@ -503,10 +517,12 @@ def write_run_summary(summary, directory: Path):
         lines.append("За время наблюдения прогноз последствий не выпущен.")
     else:
         lines += [f"Выпущено прогнозов — {prediction['issued_count']}. "
-                  f"Точек горизонта с парной оценкой — {prediction['scored_points']}, "
-                  f"из них с частью показателей — {_display(prediction.get('partially_scored_points'))}. "
-                  f"За концом прогона — {prediction['right_censored_points']}, "
-                  f"без сравнимых данных внутри записи — {prediction['missing_points']}.", "",
+                  f"В {prediction['scored_points']} прогнозных точках есть измерение для сравнения, "
+                  f"из них в {_display(prediction.get('partially_scored_points'))} — только по части показателей. "
+                  f"За пределами прогона осталось {prediction['right_censored_points']} точек. "
+                  f"Внутри прогона без измерения для сравнения — {prediction['missing_points']}.", "",
+                  "Код эпизода читается как `OBS-шаг-номер`. Например, `OBS-8-1` — первый новый эпизод "
+                  "на шаге 8. Тот же код указан в плане оператора и в JSON.", "",
                   "| Эпизод | Сигнал, шаг / с | Выпуск, шаг / с | Цель | Гипотеза MITRE | Горизонт, с | Загрузка цели в конце, % (прогноз / факт) | Потери в сети в конце, прогноз / факт |",
                   "|---|---|---|---|---|---:|---|---|"]
         for record in prediction["records"]:
@@ -607,7 +623,7 @@ def write_run_summary(summary, directory: Path):
     lines += ["", "</details>"]
     lines += ["", "## Как читать результат", ""]
     lines += [f"- {text}" for text in summary["interpretation_ru"]]
-    lines += ["", "[Журнал шагов](step_log.csv) · [План SOC](detection_rules/soc_playbook.json) · "
+    lines += ["", "[Журнал шагов](step_log.csv) · [Плейбук для программ (JSON)](detection_rules/soc_playbook.json) · "
               "[Правила наблюдения](detection_rules/manifest.json)", ""]
     if "complete_result" in summary["files"]:
         lines += ["[Расчёты JSON](network_dynamics.json) · [Пояснения решений](algorithm_dialogue.md)", ""]
@@ -618,7 +634,7 @@ def write_run_summary(summary, directory: Path):
     chart_labels = {
         "sla": "Выполнение SLA по классам", "timeline": "Хронология",
         "capacity": "Наиболее загруженные линии", "koopman": "Прогноз Купмана по целям и Gold",
-        "lyapunov": "Ляпунов", "arbitrator": "Арбитр", "native_traffic": "Обычный трафик",
+        "lyapunov": "Ляпунов", "arbitrator": "Арбитр", "native_traffic": "Нормальный трафик сети",
         "attack_traffic": "Трафик атак", "target_sla": "SLA атакованных узлов",
     }
     for key, label in chart_labels.items():

@@ -175,8 +175,8 @@ SLA_PRIORITY_ORDER = tuple(SLA_COMPLIANCE_METRICS)
 
 # Порядок координат блока Купмана, подписи показателей и единицы для проверки прогноза.
 CONSEQUENCE_METRICS = {
-    "OBS.legitimate_loss_ratio": ("Потери обычных пакетов", "доля"),
-    "OBS.legitimate_delivery_ratio": ("Доставка обычных пакетов", "доля"),
+    "OBS.legitimate_loss_ratio": ("Потери пакетов нормального трафика", "доля"),
+    "OBS.legitimate_delivery_ratio": ("Доставка пакетов нормального трафика", "доля"),
     **{metric: (f"Выполнение SLA {grade.title()}", "доля") for grade, metric in SLA_COMPLIANCE_METRICS.items()},
     "OBS.maximum_target_utilization_percent": ("Максимальная загрузка цели", "%"),
     "EDGE.utilization.mean": ("Средняя предложенная нагрузка линий", "доля пропускной способности"),

@@ -260,6 +260,9 @@ def test_rules_and_playbook_use_only_classification_after_detection(tmp_path: Pa
     case = incidents[0]
     assert case["kill_chain"] == [{"target_id": "C2", "level": "L2"}]
     assert case["steps_ru"] == ["Сверить журнал C2."]
+    readable = (tmp_path / "soc_playbook.md").read_text(encoding="utf-8")
+    assert "Сверить журнал C2." in readable and "[Sigma](gnet9.yml)" in readable
+    assert case["rules"][0]["id"] in readable and "T1110.001" not in readable
     assert case["target_ids"] == ["C2"] and case["issued_time_seconds"] == 10
     ref, = case["rules"]
     assert ref["format"] == "Sigma" and ref["target_id"] == "C2"
@@ -334,8 +337,38 @@ def test_cli_rejects_invalid_run(option, value):
 @pytest.mark.parametrize("mode", ["none", "sequential", "overlap"])
 def test_cli_accepts_short_runs_and_step_duration_boundaries(seconds, mode):
     args = parse_args(["--steps", "2", "--step-seconds", str(seconds), "--attacks", mode, "--intensity", "low"])
-    assert vars(args) == {"steps": 2, "step_seconds": seconds, "attacks": mode, "intensity": "low"}
+    assert vars(args) == {"steps": 2, "step_seconds": seconds, "attacks": mode, "intensity": "low", "show_flows": False}
 
 
 def test_cli_defaults():
-    assert vars(parse_args([])) == {"steps": 30, "step_seconds": 2, "attacks": "none", "intensity": "medium"}
+    assert vars(parse_args([])) == {"steps": 30, "step_seconds": 2, "attacks": "none", "intensity": "medium", "show_flows": False}
+
+
+def test_show_flows_opens_window_with_same_steps_as_report(tmp_path, monkeypatch):
+    import main
+    from src.gnet9 import flow_visualizer
+
+    policy = tmp_path / "policies" / "l1_policies.d0sl"
+    policy.parent.mkdir()
+    policy.write_bytes((Path(main.__file__).parent / "policies" / policy.name).read_bytes())
+    monkeypatch.setattr(main, "__file__", str(tmp_path / "main.py"))
+    monkeypatch.setattr(sys, "argv", ["main.py", "--show-flows", "--steps", "2"])
+    calls = []
+
+    def show(model, snapshots, *, rules_by_incident):
+        report = json.loads((tmp_path / "output" / "run_summary.json").read_bytes())
+        assert report["observation"]["snapshot_count"] == len(snapshots) == 3
+        assert all(frame["traffic"]["flows"] for frame in snapshots)
+        assert rules_by_incident == {}
+        calls.append(model)
+
+    monkeypatch.setattr(flow_visualizer, "show_service_flow_window", show)
+    main.main()
+    assert len(calls) == 1
+
+
+def test_show_flows_defaults_to_demo_and_accepts_explicit_overrides():
+    demo = parse_args(["--show-flows"])
+    assert (demo.steps, demo.step_seconds, demo.attacks, demo.intensity) == (60, 2, "overlap", "high")
+    manual = parse_args(["--attacks", "none", "--steps", "4", "--show-flows", "--intensity", "low"])
+    assert (manual.steps, manual.attacks, manual.intensity) == (4, "none", "low")

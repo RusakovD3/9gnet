@@ -27,7 +27,7 @@ QUICK_TESTS = (
 )
 SMOKE_FILES = (
     "charts/incident_overview.png", "charts/network_topology.png", "charts/arbitrator_signals.png",
-    "step_log.csv", "detection_rules/manifest.json", "detection_rules/soc_playbook.json",
+    "step_log.csv", "detection_rules/manifest.json", "detection_rules/soc_playbook.json", "detection_rules/soc_playbook.md",
     "run_summary.json", "run_summary.md",
 )
 

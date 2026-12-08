@@ -47,6 +47,32 @@ def test_loads_and_particles_exclude_unavailable_or_empty_flows():
     assert _point_on_route(["a", "missing", "b"], {"a": (0, 0), "b": (2, 0)}, 0.5) is None
 
 
+def test_selected_alarm_shows_only_its_issued_rules(model, packet):
+    snapshots = _snapshots(packet)[:2]
+    case = {"incident_id": "OBS-0-1", "target_ids": ["C1", "C2"]}
+    snapshots[0]["incident_forecast"] = {"status": "pending", "detected_step": 0,
+                                          "cases": [], "pending_cases": [case]}
+    snapshots[1]["incident_forecast"] = {"status": "active", "cases": [
+        {**case, "issued_step": 10, "recommendation": {"steps_ru": ["Проверьте журнал."]}}],
+        "active_case_ids": [case["incident_id"]]}
+    rules = {case["incident_id"]: [
+        {"format": "Suricata", "file": "gnet9.rules", "sid": 9000001, "target_id": "C1"},
+        {"format": "Sigma", "file": "gnet9.yml", "id": "test", "target_id": "C2"}]}
+    window = ServiceFlowWindow(model, snapshots, rules_by_incident=rules)
+    try:
+        panel = window.security_panel
+        assert "Правила" not in " ".join(panel._recommendation_lines())
+        window._select_step(1)
+        assert panel.selected["target_id"] == "C1"
+        lines = " ".join(panel._recommendation_lines())
+        assert "Проверьте журнал." in lines and "Suricata · gnet9.rules · 9000001" in lines
+        assert "Sigma" not in lines
+        window._select_step(0)
+        assert "Suricata" not in " ".join(panel._recommendation_lines())
+    finally:
+        plt.close(window.fig)
+
+
 def test_cards_separate_prediction_from_observed_actions_and_all_sla_classes(model):
     snapshot = {"step_index": 20, "time_seconds": 40,
                 "attacks": {"sla_accounted_flow_count": 20,

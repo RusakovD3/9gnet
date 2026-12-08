@@ -82,7 +82,7 @@ def _flow_summary(flows: list[dict[str, Any]]) -> str:
     offered_rate_mbps = wire_bytes * 8.0 / max(interval, 1) / 1_000_000
     routed_offered_mbps = routed_wire_bytes * 8.0 / max(interval, 1) / 1_000_000
     lines = [
-        f"Обычные потоки: {legitimate_count}",
+        f"Потоки абонентских услуг: {legitimate_count}",
         "По одному потоку на абонента",
         f"Атакующие агрегированные потоки: {attack_count}",
         f"Сформировано пакетов за {interval} с: {packets:,}",
@@ -125,10 +125,10 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
                       for f in carried if not f.get("is_attack_traffic"))
     attack_rate = sum(float(f.get("wire_bytes", 0)) * 8 / max(float(f.get("interval_seconds", 1)), 1e-9) / 1e6
                       for f in carried if f.get("is_attack_traffic"))
-    observed = [state, f"Обычный трафик: {normal_rate:,.1f} Мбит/с",
+    observed = [state, f"Нормальный трафик сети: {normal_rate:,.1f} Мбит/с",
                 f"Атакующий трафик: {attack_rate:,.1f} Мбит/с"]
     if "flows" not in snapshot.get("traffic", {}):
-        observed[1:3] = ["Обычный трафик: нет подробных потоков",
+        observed[1:3] = ["Нормальный трафик сети: нет подробных потоков",
                          "Атакующий трафик: нет подробных потоков"]
     classifications = incident.get("interpretation", {}).get("classifications", [])
     if classifications:
@@ -155,7 +155,7 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
             last = incident["horizons"][-1]
             forecast.append(f"Горизонт +{last['horizon_seconds']:g} с · время {last['target_time_seconds']:g} с")
             for key, label, digits in (("OBS.gold_sla_compliance_ratio", "SLA Gold", 1),
-                                       ("OBS.legitimate_loss_ratio", "Потери обычных пакетов", 2)):
+                                       ("OBS.legitimate_loss_ratio", "Потери пакетов нормального трафика", 2)):
                 value = last["metrics"].get(key)
                 if value is not None:
                     forecast.append(f"{label}: {100 * value:.{digits}f}%")
@@ -194,7 +194,7 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
         learning = ["Обучение: нет текущей оценки"]
     kalman = koopman.get("kalman_filter", {})
     if "applied_to_nominal_observation" in kalman:
-        learning.append("Калман: обычный шум сглажен" if kalman["applied_to_nominal_observation"] else "Калман: признаки угрозы сохранены")
+        learning.append("Фильтр Калмана сгладил колебания измерений" if kalman["applied_to_nominal_observation"] else "Калман: признаки угрозы сохранены")
     return [
         {"title": f"СЕЙЧАС · ШАГ {step} · {now:g} с", "lines": observed, "color": color},
         {"title": "ПРОГНОЗ КУПМАНА", "lines": forecast, "color": PURPLE},
