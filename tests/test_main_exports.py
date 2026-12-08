@@ -337,11 +337,23 @@ def test_cli_rejects_invalid_run(option, value):
 @pytest.mark.parametrize("mode", ["none", "sequential", "overlap"])
 def test_cli_accepts_short_runs_and_step_duration_boundaries(seconds, mode):
     args = parse_args(["--steps", "2", "--step-seconds", str(seconds), "--attacks", mode, "--intensity", "low"])
-    assert vars(args) == {"steps": 2, "step_seconds": seconds, "attacks": mode, "intensity": "low", "show_flows": False}
+    assert (args.steps, args.step_seconds, args.attacks, args.intensity, args.show_flows) == (2, seconds, mode, "low", False)
 
 
 def test_cli_defaults():
-    assert vars(parse_args([])) == {"steps": 30, "step_seconds": 2, "attacks": "none", "intensity": "medium", "show_flows": False}
+    assert vars(parse_args([])) == {"steps": 30, "step_seconds": 2, "attacks": "none", "intensity": "medium",
+                                    "show_flows": False, "seed": 42, "attack_seed": 42}
+
+
+def test_random_seed_is_resolved_once_and_can_be_replayed(monkeypatch):
+    monkeypatch.setattr("main.secrets.randbits", lambda bits: 713)
+    random_demo = parse_args(["--show-flows", "--seed", "random"])
+    assert random_demo.seed == random_demo.attack_seed == 713
+    assert random_demo == parse_args(["--show-flows", "--seed", "713"])
+    varied = parse_args(["--attack-seed", "43"])
+    assert (varied.seed, varied.attack_seed) == (42, 43)
+    with pytest.raises(SystemExit):
+        parse_args(["--seed", "1.5"])
 
 
 def test_show_flows_opens_window_with_same_steps_as_report(tmp_path, monkeypatch):

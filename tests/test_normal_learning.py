@@ -29,6 +29,25 @@ def test_poisson_moments_and_independent_reproducible_streams():
         poisson_arrivals(float("inf"), node_id="test", step=1)
 
 
+def test_traffic_seed_repeats_each_service_and_keeps_reference_load_and_routes():
+    model = GNetBaselineBuilder().build()
+
+    def counts(seed, step):
+        packet = simulate_packet_snapshot(model, step_index=step, time_seconds=step * 2, step_seconds=2,
+                                          detail="flows", normal_traffic_seed=seed)
+        assert packet["summary"]["normal_traffic_seed"] == seed
+        assert all(flow["normal_traffic_seed"] == seed for flow in packet["flows"])
+        return {(flow["application"], flow["client_node"], tuple(flow["route"])): flow["packet_count"]
+                for flow in packet["flows"]}
+
+    assert counts(42, 0) == counts(713, 0)
+    sample = counts(713, 1)
+    assert sample == counts(713, 1)
+    original = counts(42, 1)
+    assert sample.keys() == original.keys()
+    assert {key[0] for key in sample if sample[key] != original[key]} == {key[0] for key in sample}
+
+
 def test_kalman_known_gain_preserves_unfiltered_threat():
     filter_ = DiagonalKalmanFilter(2, process_variance=1, measurement_variance=1)
     assert filter_.update(np.array([2., 7.]), np.array([True, False])) == pytest.approx([1, 7])

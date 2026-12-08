@@ -132,7 +132,7 @@ def test_keyboard_buttons_slider_and_hover_select_the_actual_snapshot(model, pac
     snapshots = _snapshots(packet)
     window = ServiceFlowWindow(model, snapshots)
     try:
-        window.animation.event_source.stop()
+        window.timer.stop()
         window.fig.canvas.draw()
         assert len(window.hover_nodes) == model.graph.number_of_nodes()
         assert len(window.hover_nodes) > 510
@@ -171,7 +171,7 @@ def test_animation_stops_at_last_snapshot_and_empty_frames_do_not_disappear(mode
     snapshots[2]["traffic"]["flows"] = []
     window = ServiceFlowWindow(model, snapshots)
     try:
-        window.animation.event_source.stop()
+        window.timer.stop()
         window.fig.canvas.draw()
         window.slider.set_val(1)
         assert window.step_index == 1 and len(window.snapshots) == 3
@@ -193,6 +193,36 @@ def test_animation_stops_at_last_snapshot_and_empty_frames_do_not_disappear(mode
         plt.close(window.fig)
 
 
+def test_playback_keeps_routes_and_reuses_the_map_between_steps(model, packet, monkeypatch):
+    import numpy as np
+
+    window = ServiceFlowWindow(model, _snapshots(packet))
+    try:
+        window._select_step(1)
+        window._toggle_pause(None)
+        canvas = window.fig.canvas
+        canvas.draw()
+        routes = window._particle_routes
+        initial = window.particles.get_offsets().copy()
+        with monkeypatch.context() as m:
+            m.setattr(canvas, "draw", lambda: pytest.fail("Полный кадр при движении по одному снимку"))
+            m.setattr(window.security_panel, "update", lambda _: pytest.fail("Повторный расчёт тревог"))
+            for _ in range(3):
+                window._update()
+        assert window._particle_routes is routes
+        assert not np.array_equal(initial, window.particles.get_offsets())
+        # Быстрый кадр должен совпадать с полной перерисовкой при той же фазе.
+        fast_frame = np.asarray(canvas.buffer_rgba()).copy()
+        canvas.draw()
+        np.testing.assert_array_equal(fast_frame, np.asarray(canvas.buffer_rgba()))
+        window._toggle_pause(None)
+        frozen = window.particles.get_offsets().copy()
+        window._update()
+        np.testing.assert_array_equal(frozen, window.particles.get_offsets())
+    finally:
+        plt.close(window.fig)
+
+
 def test_status_cards_and_legend_fit_their_panels(model, packet, tmp_path):
     snapshot = _snapshots(packet)[1]
     snapshot["incident_forecast"] = {"status": "issued", "detected_step": 9, "issued_step": 10,
@@ -205,7 +235,7 @@ def test_status_cards_and_legend_fit_their_panels(model, packet, tmp_path):
         "Проверьте журнал управления питанием, напряжение и запас энергии ИБП (источника бесперебойного питания)."]}}
     window = ServiceFlowWindow(model, [snapshot])
     try:
-        window.animation.event_source.stop()
+        window.timer.stop()
         window.fig.canvas.draw()
         renderer = window.fig.canvas.get_renderer()
         for heading, body, panel in window.status_cards:
@@ -261,7 +291,7 @@ def test_live_map_highlights_measured_target_before_classification(model, packet
     snapshots[1]["incident_forecast"] = {"status": "pending", "pending_target_ids": ["C1"], "detected_step": 10}
     window = ServiceFlowWindow(model, snapshots)
     try:
-        window.animation.event_source.stop()
+        window.timer.stop()
         window._select_step(1)
         assert np.allclose(window.attack_targets.get_offsets(), [window.pos["C1"]])
         assert np.allclose(window.attack_targets.get_edgecolors()[0][:3], to_rgb(MUTED))
@@ -282,7 +312,7 @@ def test_alarm_selection_paging_and_recommendations_are_linked_to_map(model, pac
     before = deepcopy(snapshots)
     window = ServiceFlowWindow(model, snapshots)
     try:
-        window.animation.event_source.stop()
+        window.timer.stop()
         window._select_step(1)
         assert window.slider.val == 1
         window.fig.canvas.draw()
@@ -335,7 +365,7 @@ def test_security_text_fits_full_hd_and_new_attack_replaces_automatic_history_se
         "attack_id": "new", "kind": "dns_flood", "target_id": "SRV_DATA", "routes": []}])
     window = ServiceFlowWindow(model, snapshots)
     try:
-        window.animation.event_source.stop()
+        window.timer.stop()
         window.fig.set_size_inches(19.2, 10.8)
         window._select_step(1)
         panel = window.security_panel

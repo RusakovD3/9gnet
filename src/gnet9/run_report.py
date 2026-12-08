@@ -487,6 +487,9 @@ def write_run_summary(summary, directory: Path):
         f"Период наблюдений: {_display(summary['observation']['first_time_seconds'])}–"
         f"{_display(summary['observation']['last_time_seconds'])} с.", ""]
     t0 = {True: "корректен", False: "проверка выявила нарушения"}.get(summary["observation"]["ideal_t0_ok"], "нет данных")
+    if "normal_traffic_seed" in config and "attack_seed" in config:
+        lines += [f"Начальные числа для повтора (seed). Нормальный трафик — `{config['normal_traffic_seed']}`, "
+                  f"сценарий атак — `{config['attack_seed']}`.", ""]
     lines += [f"Эталон `t0` — {t0}. Снимков — {summary['observation']['snapshot_count']}. "
               f"Прогнозов последствий — {prediction['issued_count']}.", ""]
     lines += ["[Открыть план действий оператора](detection_rules/soc_playbook.md) · "

@@ -8,7 +8,6 @@ import textwrap
 from typing import Any
 
 import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
 from matplotlib.patheffects import withStroke
@@ -215,7 +214,6 @@ class ServiceFlowWindow:
             top = bottom
         self.status = self.status_cards[0][1]
         self.security_panel = SecurityPanel(self.fig, usable, self._select_alarm, rules_by_incident=rules_by_incident)
-        self.security_panel.update(0)
         self.status_ax.set_visible(False)
         self.security_button = Button(self.fig.add_axes([.640, .913, .168, .034]), "Тревоги и атаки",
                                       color=SELECTED, hovercolor=SURFACE)
@@ -229,10 +227,10 @@ class ServiceFlowWindow:
         self.help_text = self.help_ax.text(
             0.0, 1.0,
             "КАК ЧИТАТЬ И УПРАВЛЯТЬ\n"
-            "Точки — условная выборка потоков, не отдельные пакеты.\n"
+            "Точки — выборка потоков. Каждая движется по своему маршруту.\n"
             "Контур — узел наблюдения. Цвет показывает гипотезу о типе.\n"
             "Цвет линии — услуга, толщина — предложенный объём за шаг.\n"
-            "← / → — шаг; пробел — воспроизведение / пауза.\n"
+            "← / → — шаг · пробел — пуск или пауза · Home / End — начало / конец.\n"
             "Наведение — показатели выбранного шага.",
             transform=self.help_ax.transAxes, va="top", fontsize=9.2, color=TEXT,
             linespacing=1.12, bbox=panel_style,
@@ -248,6 +246,7 @@ class ServiceFlowWindow:
         # географические точки L8.  Это сохраняет правило интерфейса:
         # если объект виден, его смысл можно узнать наведением.
         self.hover_nodes = list(model.graph.nodes)
+        self.hover_positions = np.array([self.pos[node] for node in self.hover_nodes])
         self.fig.canvas.mpl_connect("motion_notify_event", self._on_hover)
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
 
@@ -268,6 +267,7 @@ class ServiceFlowWindow:
         )
         slider_ax.tick_params(axis="x", length=2, pad=3, colors=MUTED)
         self.slider.on_changed(self._select_step)
+        self.slider.drawon = False  # Ползунок и выбранный снимок выводятся одним кадром.
         self.slider.track.set_facecolor(BORDER)
         self.playback_status = self.fig.text(
             0.16, 0.090, "", ha="left", va="center",
@@ -283,9 +283,19 @@ class ServiceFlowWindow:
         self.button.label.set_color(TEXT)
         self.button.label.set_fontweight("bold")
         self.button.on_clicked(self._toggle_pause)
+        canvas = self.fig.canvas
+        self.timer = canvas.new_timer(interval=40)
+        self.timer.add_callback(self._update)
+        canvas.mpl_connect("close_event", lambda _: self.timer.stop())
+        self._map_background = None
+        self._moving_artists = (self.particle_glow, self.particles, self.attack_routes, self.selected_routes,
+                                self.warning_targets, self.attack_targets, self.attack_sources,
+                                self.selected_target, self.hover_note)
+        for artist in self._moving_artists:
+            artist.set_animated(canvas.supports_blit)
+        canvas.mpl_connect("draw_event", self._remember_map)
         self._set_playback_style()
-        self._render_snapshot(update_edges=True)
-        self.animation = FuncAnimation(self.fig, self._update, interval=48, blit=False, cache_frame_data=False)
+        self._render_step()
 
     def show(self) -> None:
         manager = plt.get_current_fig_manager()
@@ -342,6 +352,7 @@ class ServiceFlowWindow:
             arrow = FancyArrowPatch(start + .50 * (end - start), start + .78 * (end - start),
                                     arrowstyle="-|>", mutation_scale=19, linewidth=1.4,
                                     color=alarm["color"], zorder=13)
+            arrow.set_animated(self.fig.canvas.supports_blit)
             self.ax.add_patch(arrow)
             self.route_arrows.append(arrow)
         sources = [self.pos[n] for n in alarm["source_ids"] if n in self.pos] if alarm else []
@@ -365,7 +376,7 @@ class ServiceFlowWindow:
                 self.hover_note.set_visible(False)
                 self.fig.canvas.draw_idle()
             return
-        display_points = self.ax.transData.transform([self.pos[node] for node in self.hover_nodes])
+        display_points = self.ax.transData.transform(self.hover_positions)
         distances = np.hypot(display_points[:, 0] - event.x, display_points[:, 1] - event.y)
         nearest_index = int(np.argmin(distances))
         if distances[nearest_index] > 13.0:
@@ -374,6 +385,8 @@ class ServiceFlowWindow:
                 self.fig.canvas.draw_idle()
             return
         node_id = self.hover_nodes[nearest_index]
+        if self.hover_note.get_visible() and self.hover_note.xy == self.pos[node_id]:
+            return
         self.hover_note.xy = self.pos[node_id]
         right_half = event.x > (self.ax.bbox.x0 + self.ax.bbox.x1) / 2.0
         upper_half = event.y > (self.ax.bbox.y0 + self.ax.bbox.y1) / 2.0
@@ -387,25 +400,22 @@ class ServiceFlowWindow:
     def _select_step(self, value: float) -> None:
         if self._syncing_slider:
             return
-        self.step_index = max(0, min(len(self.snapshots) - 1, int(value)))
-        if int(value) != self.step_index:
-            self._sync_slider()
-        self.frame_in_step = (
-            0
-            if self.step_index == 0
-            else int(round(((self.step_index * 0.173) % 1.0) * self.frames_per_step))
-        )
+        index = max(0, min(len(self.snapshots) - 1, int(value)))
+        if self.paused and index == self.step_index:
+            return
+        self.step_index = index
+        self.frame_in_step = 0
         self.paused = True
+        self.timer.stop()
         self.hover_note.set_visible(False)
         self._set_playback_style()
-        self._render_snapshot(update_edges=True)
+        self._render_step()
         self._sync_slider()
         self.fig.canvas.draw_idle()
 
     def _move_step(self, direction: int) -> None:
         """Выбрать соседний сохранённый снимок и остановить воспроизведение."""
         self._select_step(self.step_index + direction)
-        self._sync_slider()
 
     def _on_key(self, event) -> None:
         if event.key in {"right", "left"}:
@@ -414,7 +424,6 @@ class ServiceFlowWindow:
             self._toggle_pause(event)
         elif event.key in {"home", "end"}:
             self._select_step(0 if event.key == "home" else len(self.snapshots) - 1)
-            self._sync_slider()
 
     def _toggle_pause(self, _event) -> None:
         restarted = False
@@ -426,33 +435,59 @@ class ServiceFlowWindow:
             self._sync_slider()
         self.paused = not self.paused
         self._set_playback_style()
-        self._render_snapshot(update_edges=restarted)
+        if restarted:
+            self._render_step()
+        if self.paused:
+            self.timer.stop()
+        else:
+            self.timer.start()
         self.fig.canvas.draw_idle()
 
-    def _update(self, _frame_number):
-        update_edges = False
-        if not self.paused:
-            previous_step = self.step_index
-            self.step_index, self.frame_in_step, finished = _advance_playback(
-                step_index=self.step_index,
-                frame_in_step=self.frame_in_step,
-                final_step=len(self.snapshots) - 1,
-                frames_per_step=self.frames_per_step,
-            )
-            if self.step_index != previous_step:
-                self.hover_note.set_visible(False)
-                self._sync_slider()
-                self._set_playback_style()
-                update_edges = True
-            if finished:
-                self.paused = True
-                self._set_playback_style(finished=True)
-        return self._render_snapshot(update_edges=update_edges)
+    def _update(self, _frame_number=None):
+        if self.paused:
+            return
+        previous = self.step_index
+        self.step_index, self.frame_in_step, finished = _advance_playback(
+            step_index=previous, frame_in_step=self.frame_in_step,
+            final_step=len(self.snapshots) - 1, frames_per_step=self.frames_per_step,
+        )
+        if finished:
+            self.paused = True
+            self.timer.stop()
+            self._set_playback_style(finished=True)
+        if self.step_index != previous:
+            self.hover_note.set_visible(False)
+            self._sync_slider()
+            self._set_playback_style()
+            self._render_step()
+        else:
+            self._move_particles()
+        canvas = self.fig.canvas
+        if finished or self._map_background is None or self.fig.stale:
+            canvas.draw_idle()
+        else:
+            canvas.restore_region(self._map_background)
+            self._draw_moving_layer()
+            canvas.blit(self.ax.bbox)
+
+    def _remember_map(self, event):
+        canvas = event.canvas
+        if canvas.is_saving() or not canvas.supports_blit:
+            self._map_background = None
+            return
+        self._map_background = canvas.copy_from_bbox(self.ax.bbox)
+        self._draw_moving_layer()
+
+    def _draw_moving_layer(self):
+        for artist in sorted((*self._moving_artists, *self.route_arrows), key=lambda item: item.get_zorder()):
+            if artist.get_visible():
+                self.ax.draw_artist(artist)
 
     def _sync_slider(self) -> None:
         self._syncing_slider = True
         try:
-            self.slider.set_val(self.step_index)
+            if self.slider.val != self.step_index:
+                self.slider.set_val(self.step_index)
             self.slider.valtext.set_text(str(self.snapshots[self.step_index].get("step_index", self.step_index)))
         finally:
             self._syncing_slider = False
@@ -474,7 +509,7 @@ class ServiceFlowWindow:
             self.playback_status.set_color(GREEN)
             self.slider.poly.set_facecolor(GREEN)
         elif self.paused:
-            self.button.label.set_text("▶  Продолжить")
+            self.button.label.set_text("▶  Пуск" if self.step_index == self.frame_in_step == 0 else "▶  Продолжить")
             self.playback_status.set_text(f"{prefix} · ПАУЗА")
             self.playback_status.set_color(BLUE)
             self.slider.poly.set_facecolor(BLUE)
@@ -484,48 +519,35 @@ class ServiceFlowWindow:
             self.playback_status.set_color(GREEN)
             self.slider.poly.set_facecolor(GREEN)
 
-    def _render_snapshot(self, *, update_edges: bool):
+    def _render_step(self):
+        self._map_background = None
         snapshot = self.snapshots[self.step_index]
         flows = snapshot.get("traffic", {}).get("flows", [])
         loads = self.edge_loads[self.step_index]
-        if update_edges:
-            self.security_panel.update(self.step_index)
-            self._render_attack_context()
-            segments, colors, widths = [], [], []
-            for key, load in loads.items():
-                if key not in self.edge_segments:
-                    continue
-                dominant = load["applications"].most_common(1)[0][0]
-                segments.append(self.edge_segments[key])
-                colors.append(RED if str(dominant).startswith("ATTACK_") else FLOW_COLORS.get(dominant, AMBER))
-                widths.append(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.max_wire_bytes))
-            self.flow_lines.set_segments(segments)
-            self.flow_lines.set_colors(colors)
-            self.flow_lines.set_linewidths(widths)
-
-        selected = _spread_sample(flows, self.particles_per_frame, self.step_index + self.frame_in_step)
-        points: list[tuple[float, float]] = []
-        colors: list[str] = []
-        sizes: list[float] = []
-        for offset, flow in enumerate(selected):
-            progress = _particle_progress(
-                step_index=int(snapshot.get("step_index", 0)),
-                frame=self.frame_in_step,
-                offset=offset,
-                particle_count=len(selected),
-                paused=self.paused,
-                frames_per_step=self.frames_per_step,
-            )
-            point = _point_on_route(flow.get("route", []), self.pos, progress)
-            if point is None:
+        self.security_panel.update(self.step_index)
+        self._render_attack_context()
+        segments, colors, widths = [], [], []
+        for key, load in loads.items():
+            if key not in self.edge_segments:
                 continue
-            points.append(point)
-            colors.append(RED if flow.get("is_attack_traffic") else FLOW_COLORS.get(flow.get("application"), AMBER))
-            sizes.append(46.0 if flow.get("is_attack_traffic") else 23.0 if flow.get("transport") == "TCP" else 17.0)
-        self.particles.set_offsets(np.asarray(points) if points else np.empty((0, 2)))
+            dominant = load["applications"].most_common(1)[0][0]
+            segments.append(self.edge_segments[key])
+            colors.append(RED if str(dominant).startswith("ATTACK_") else FLOW_COLORS.get(dominant, AMBER))
+            widths.append(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.max_wire_bytes))
+        self.flow_lines.set_segments(segments)
+        self.flow_lines.set_colors(colors)
+        self.flow_lines.set_linewidths(widths)
+
+        # Один набор маршрутов на снимок: точка движется по своему потоку до смены шага.
+        selected = [flow for flow in _spread_sample(flows, self.particles_per_frame, self.step_index)
+                    if all(node in self.pos for node in flow["route"])]
+        self._particle_routes = [flow["route"] for flow in selected]
+        colors = [RED if flow.get("is_attack_traffic") else FLOW_COLORS.get(flow.get("application"), AMBER)
+                  for flow in selected]
+        sizes = [46.0 if flow.get("is_attack_traffic") else 23.0 if flow.get("transport") == "TCP" else 17.0
+                 for flow in selected]
         self.particles.set_color(colors)
         self.particles.set_sizes(sizes)
-        self.particle_glow.set_offsets(np.asarray(points) if points else np.empty((0, 2)))
         self.particle_glow.set_color(colors)
         self.particle_glow.set_sizes([size * 3.0 for size in sizes])
         current_alarms = [alarm for alarm in self.security_panel.data["alarms"]
@@ -534,7 +556,7 @@ class ServiceFlowWindow:
         self.attack_targets.set_offsets(
             np.asarray([self.pos[node] for node in target_nodes]) if target_nodes else np.empty((0, 2))
         )
-        self.attack_targets.set_sizes([360.0 + 35.0 * np.sin(self.frame_in_step / 4.0) for _ in target_nodes])
+        self.attack_targets.set_sizes([360.0])
         self.attack_targets.set_edgecolors([alarm["color"] for alarm in current_alarms])
         incident = snapshot.get("incident_forecast", {})
         warning_nodes = [node for node in incident.get("target_ids", []) if node in self.pos
@@ -542,24 +564,26 @@ class ServiceFlowWindow:
         self.warning_targets.set_offsets(
             np.asarray([self.pos[node] for node in warning_nodes]) if warning_nodes else np.empty((0, 2))
         )
-        self.warning_targets.set_sizes(
-            [430.0 + 45.0 * np.sin(self.frame_in_step / 5.0) for _ in warning_nodes]
-        )
+        self.warning_targets.set_sizes([430.0])
         for section, (heading, body, panel) in zip(
                 _interactive_status_sections(snapshot, flows, loads, self.paused, self.model), self.status_cards):
             heading.set_text(section["title"])
             heading.set_color(section["color"])
             body.set_text("\n".join(textwrap.fill(line, width=57) for line in section["lines"]))
             panel.set_edgecolor(section["color"])
-        return (
-            self.particle_glow,
-            self.particles,
-            self.attack_targets,
-            self.warning_targets,
-            self.attack_routes, self.selected_routes, self.attack_sources, self.selected_target,
-            *(text for heading, body, _ in self.status_cards for text in (heading, body)),
-            self.flow_lines,
-        )
+        self._move_particles()
+
+    def _move_particles(self):
+        step = self.snapshots[self.step_index].get("step_index", self.step_index)
+        points = []
+        for offset, route in enumerate(self._particle_routes):
+            progress = _particle_progress(step_index=step, frame=self.frame_in_step, offset=offset,
+                                          particle_count=len(self._particle_routes), paused=self.paused,
+                                          frames_per_step=self.frames_per_step)
+            points.append(_point_on_route(route, self.pos, progress))
+        positions = np.asarray(points, dtype=float).reshape(-1, 2)
+        self.particles.set_offsets(positions)
+        self.particle_glow.set_offsets(positions)
 
 
 def show_service_flow_window(model, snapshots: list[dict[str, Any]], *, rules_by_incident=None) -> None:
@@ -942,10 +966,9 @@ def _spread_sample(flows: list[dict[str, Any]], limit: int, frame: int) -> list[
         return flows
     attack_flows = [flow for flow in flows if flow.get("is_attack_traffic")]
     legitimate = [flow for flow in flows if not flow.get("is_attack_traffic")]
-    regular_limit = max(0, limit - len(attack_flows))
-    stride = max(1, len(legitimate) // max(regular_limit, 1))
-    start = frame % stride
-    return attack_flows[:limit] + legitimate[start::stride][:regular_limit]
+    regular_count = min(len(legitimate), max(0, limit - len(attack_flows)))
+    return attack_flows[:limit] + [legitimate[(i * len(legitimate) // regular_count + frame) % len(legitimate)]
+                                   for i in range(regular_count)]
 
 
 def _advance_playback(
@@ -970,10 +993,10 @@ def _particle_progress(
     frames_per_step: int = 32,
 ) -> float:
     """Return route progress while preserving the semantics of the t0 snapshot."""
-    if step_index == 0 and paused:
-        return 0.0
-    spacing = offset / max(1, particle_count)
     phase = min(1.0, max(0.0, frame / max(frames_per_step, 1)))
+    if step_index == 0:
+        return 0.0 if paused else phase
+    spacing = offset / max(1, particle_count)
     return (phase + spacing) % 1.0
 
 

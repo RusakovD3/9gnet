@@ -141,15 +141,14 @@ def replay(path, forecaster=None):
 
 def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seconds=2, start_step=70,
            demand_seed=391):
-    import numpy as np
     from src.gnet9 import packet_simulator
     from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
-    from src.gnet9.normal_traffic import poisson_arrivals
+    from tools.forecast_experiment import varying_demand
     from src.gnet9.topology_builder import GNetBaselineBuilder
 
     config = DynamicsConfig(step_seconds=step_seconds, step_count=step_count, attack_start_step=start_step,
                             attack_seed=seed, attack_scenario=scenario, snapshot_detail="summary",
-                            packet_detail="summary")
+                            packet_detail="summary", normal_traffic_seed=demand_seed if vary_demand else 42)
     info = {"format": "gnet9-flow-observations-v2", "step_seconds": step_seconds, "step_count": step_count,
             "scenario": scenario, "seed": seed, "vary_demand": vary_demand, "start_step": start_step,
             "demand_seed": demand_seed if vary_demand else None, "records_route_sensors": True,
@@ -189,12 +188,7 @@ def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seco
                     writer.frame(time_seconds, nominal, flows, sensors, enabled)
                     return original_route(monitor, flows, readings, time_seconds=time_seconds, issue_forecast=enabled)
 
-                def shifted(expected_count, *, node_id, step):
-                    # Отдельный профиль спроса для проверки переноса.
-                    factor = 1 + .12 * np.sin(2 * np.pi * step / 32)
-                    return poisson_arrivals(factor * expected_count, node_id=node_id, step=step, seed=demand_seed)
-
-                demand = patch.object(packet_simulator, "poisson_arrivals", shifted) if vary_demand else nullcontext()
+                demand = patch.object(packet_simulator, "poisson_arrivals", varying_demand) if vary_demand else nullcontext()
                 with (patch.object(ServiceSLAForecaster, "observe", capture),
                       patch.object(RouteStressMonitor, "observe", capture_route), demand):
                     result = simulate_stationary_dynamics(GNetBaselineBuilder().build(), config)

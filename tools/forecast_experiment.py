@@ -10,12 +10,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-def varying_demand(expected_count, *, node_id, step):
+def varying_demand(expected_count, *, node_id, step, seed=391):
     """Отложенный профиль обычного спроса, независимый от расписания воздействий."""
     from src.gnet9.normal_traffic import poisson_arrivals
 
     factor = 1 + .12 * np.sin(2 * np.pi * step / 32)
-    return poisson_arrivals(factor * expected_count, node_id=node_id, step=step, seed=391)
+    return poisson_arrivals(factor * expected_count, node_id=node_id, step=step, seed=seed)
 
 
 def compare_at_alarm_budget(views, calibration, *, horizon_seconds=20):

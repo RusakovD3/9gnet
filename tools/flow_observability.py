@@ -19,7 +19,7 @@ from src.gnet9.topology_builder import GNetBaselineBuilder
 from tools.forecast_experiment import varying_demand
 
 
-def packets_for_run(scenario, seed):
+def packets_for_run(scenario, seed, *, normal_traffic_seed=42):
     model = GNetBaselineBuilder().build()
     routing, power = FixedTopologyRoutes(model), {}
     config = DynamicsConfig(step_seconds=2, step_count=160, attack_start_step=70,
@@ -30,7 +30,7 @@ def packets_for_run(scenario, seed):
         events = active_attack_events(model, config.attack_scenario, **params)
         events, runtime = advance_power_runtime_state(model, events, power, **options)
         packet = simulate_packet_snapshot(model, **options, detail="summary", retain_flows=True,
-            attack_events=events, attack_scenario=config.attack_scenario,
+            attack_events=events, attack_scenario=config.attack_scenario, normal_traffic_seed=normal_traffic_seed,
             power_runtime_state=runtime, routing=routing)
         sensors = packet["attack_state"]["signature_observations"]
         yield step * 2, packet["flows"], packet["summary"]["observed_links"], sensors
@@ -43,13 +43,13 @@ def tally(counter, onset, flags):
         counter[label + "_" + flag] += 1
 
 
-def audit(scenario, seed):
+def audit(scenario, seed, *, normal_traffic_seed=42):
     monitor = RouteStressMonitor(2)
     route_views, service_views, sensor_series, dns_qps = [], [], [], []
     previous, previous_losses, baseline_latency, previous_sensors = {}, {}, {}, {}
     counts, first_loss, by_criterion = Counter(), Counter(), defaultdict(Counter)
     baseline_util = {}
-    for time_seconds, packets, links, samples in packets_for_run(scenario, seed):
+    for time_seconds, packets, links, samples in packets_for_run(scenario, seed, normal_traffic_seed=normal_traffic_seed):
         flows = [f for f in packets if f.get("slo_evaluation") and not f.get("security_excluded_from_sla_accounting")]
         route_views.append(monitor.observe(flows, samples, time_seconds=time_seconds))
         util = {tuple(sorted((r["source"], r["target"]))): r["utilization_percent"] for r in links}
@@ -136,7 +136,7 @@ if __name__ == "__main__":
     destination.parent.mkdir(parents=True, exist_ok=True)
     demand = patch("src.gnet9.packet_simulator.poisson_arrivals", varying_demand) if args.holdout else nullcontext()
     with demand:
-        result = audit(scenario, seed)
+        result = audit(scenario, seed, normal_traffic_seed=391 if args.holdout else 42)
     result["vary_demand"] = args.holdout
     destination.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
     print(destination)

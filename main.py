@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -394,6 +395,15 @@ def _l1_export_base(node_id: str, attrs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _run_seed(value: str) -> int:
+    if value == "random":
+        return secrets.randbits(32)
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Укажите целое число или random.") from exc
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     defaults = DynamicsConfig()
     parser = argparse.ArgumentParser(
@@ -410,7 +420,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Частота и сила атак: low — низкая, medium — средняя (по умолчанию), high — высокая.")
     parser.add_argument("--show-flows", action="store_true",
                         help="Открыть пошаговую карту трафика. По умолчанию для показа: 60 шагов, overlap, high.")
+    parser.add_argument("--seed", type=_run_seed, default=defaults.normal_traffic_seed, metavar="N|random",
+                        help="Начальное число для нормального трафика и сценария атак. По умолчанию 42. "
+                             "Значение random выбирает новое число и выводит его для повтора.")
+    parser.add_argument("--attack-seed", type=int, metavar="N",
+                        help="Задать отдельное начальное число только для сценария атак.")
     args = parser.parse_args(argv)
+    if args.attack_seed is None:
+        args.attack_seed = args.seed
     if args.steps is None:
         args.steps = 60 if args.show_flows else defaults.step_count
     if args.attacks is None:
@@ -447,9 +464,11 @@ def main() -> None:
     if args.attacks != "none":
         mode += f", интенсивность — {INTENSITY_LABELS[args.intensity]}"
     print(f"Расчёт сети · {mode} · число шагов — {args.steps}, длительность шага — {args.step_seconds} с.", flush=True)
+    print(f"Seed нормального трафика: {args.seed}. Seed сценария атак: {args.attack_seed}.", flush=True)
     config = DynamicsConfig(
         step_count=args.steps, step_seconds=args.step_seconds,
         attack_scenario=args.attacks, attack_intensity=args.intensity,
+        normal_traffic_seed=args.seed, attack_seed=args.attack_seed,
         snapshot_detail="summary", packet_detail="flows" if args.show_flows else "summary",
     )
     model = GNetBaselineBuilder(d0sl_policy_path=project_root / "policies" / "l1_policies.d0sl").build()

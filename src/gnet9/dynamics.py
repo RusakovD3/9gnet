@@ -84,6 +84,7 @@ class DynamicsConfig:
     kalman_process_variance: float = DEFAULT_PROCESS_VARIANCE
     kalman_measurement_variance: float = DEFAULT_MEASUREMENT_VARIANCE
     attack_intensity: Literal["low", "medium", "high"] = "medium"
+    normal_traffic_seed: int = 42
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -843,6 +844,7 @@ def _snapshot(
             step_seconds=config.step_seconds,
             detail=config.packet_detail,
             retain_flows=True,
+            normal_traffic_seed=config.normal_traffic_seed,
             packet_sample_limit=config.packet_sample_limit,
             attack_events=attack_events,
             attack_scenario=config.attack_scenario,

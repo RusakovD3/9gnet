@@ -43,12 +43,15 @@ class SecurityPanel:
         return next((a for a in self.data.get("alarms", []) if a["key"] == self.selected_key), None)
 
     def set_visible(self, visible):
+        opening = visible and not self.visible
         self.visible = visible
         for ax in self.axes.values():
             ax.set_visible(visible)
+        if opening:
+            self.draw()
 
     def _resize(self, _event):
-        if self.data:
+        if self.visible and self.data:
             self.draw()
             self.fig.canvas.draw_idle()
 
@@ -65,7 +68,8 @@ class SecurityPanel:
         self.page = min(self.page, max(0, (len(alarms) - 1) // self.PAGE_SIZE))
         self.recommendation_offset = 0
         self.evidence_offset = 0
-        self.draw()
+        if self.visible:
+            self.draw()
 
     def _base(self, name, title, color=TEXT):
         ax = self.axes[name]
@@ -221,12 +225,15 @@ class SecurityPanel:
                 self.recommendation_offset = 0
                 self.draw()
                 self.on_selection()
+            return
         elif event.inaxes is self.axes["chain"] and event.ydata < .10:
             self.evidence_offset = max(0, self.evidence_offset + (2 if event.xdata > .95 else -2))
             self._draw_chain()
         elif event.inaxes is self.axes["recommendations"] and event.ydata < .20:
             self.recommendation_offset = max(0, self.recommendation_offset + (6 if event.xdata > .95 else -6))
             self._draw_recommendations()
+        else:
+            return
         self.fig.canvas.draw_idle()
 
     def _page(self, direction):

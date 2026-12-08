@@ -121,6 +121,10 @@ class FlowContext:
     payload_bps: float
     flow_id: str
     route: list[str]
+    normal_traffic_seed: int
+
+    def arrivals(self, expected: float) -> int:
+        return poisson_arrivals(expected, node_id=self.subscriber_id, step=self.step_index, seed=self.normal_traffic_seed)
 
 
 def simulate_packet_snapshot(
@@ -131,6 +135,7 @@ def simulate_packet_snapshot(
     step_seconds: int,
     detail: PacketDetail = "sample",
     retain_flows: bool = False,
+    normal_traffic_seed: int = 42,
     packet_sample_limit: int = 48,
     attack_events: list[dict[str, Any]] | None = None,
     attack_scenario: str | None = None,
@@ -157,7 +162,7 @@ def simulate_packet_snapshot(
 
     for flow_index, (subscriber_id, attrs) in enumerate(subscribers, start=1):
         flow = _build_flow(model, identities, subscriber_id, attrs, flow_index, step_index, time_seconds,
-                           step_seconds, routing=routing)
+                           step_seconds, routing=routing, normal_traffic_seed=normal_traffic_seed)
         flows.append(flow)
 
     # Все шаги используют исходные пути; прогноз не влияет на трафик.
@@ -180,7 +185,7 @@ def simulate_packet_snapshot(
         attack_state["scenario"] = "predictive-demo"
     attack_state["route_observation"] = route_observation
     result: dict[str, Any] = {
-        "summary": _traffic_summary(flows, model),
+        "summary": _traffic_summary(flows, model, normal_traffic_seed=normal_traffic_seed),
         "network_state": network_runtime_metrics(model, flows, attack_events or [], detail=detail),
         "attack_state": attack_state,
     }
@@ -207,6 +212,7 @@ def _build_flow(
     step_seconds: int,
     *,
     routing: FixedTopologyRoutes,
+    normal_traffic_seed: int,
 ) -> dict[str, Any]:
     traffic_kind = attrs.get("traffic_kind")
     app = TRAFFIC_APPS[traffic_kind]
@@ -231,6 +237,7 @@ def _build_flow(
         step_seconds=step_seconds,
         payload_bps=payload_bps,
         flow_id=flow_id,
+        normal_traffic_seed=normal_traffic_seed,
         route=route,
     )
 
@@ -258,7 +265,7 @@ def _build_voice_flow(context: FlowContext) -> dict[str, Any]:
     datagrams = packets_per_second * context.step_seconds
     codec_payload_bytes = max(1, int(round(context.payload_bps * context.step_seconds / 8.0)))
     codec_bytes_per_packet = max(1, int(round(codec_payload_bytes / datagrams)))
-    datagrams = poisson_arrivals(datagrams, node_id=context.subscriber_id, step=context.step_index)
+    datagrams = context.arrivals(datagrams)
     codec_payload_bytes = datagrams * codec_bytes_per_packet
     wire_bytes = codec_payload_bytes + datagrams * (
         RTP_HEADER_BYTES + UDP_HEADER_BYTES + IPV4_HEADER_BYTES + ETHERNET_WIRE_OVERHEAD_BYTES
@@ -304,7 +311,7 @@ def _build_tcp_flow(context: FlowContext) -> dict[str, Any]:
     ack_route = list(reversed(data_route))
     payload_bytes = _payload_bytes(context.payload_bps, context.step_seconds, TCP_MSS_BYTES)
     expected_segments = payload_bytes / TCP_MSS_BYTES
-    data_segments = math.ceil(expected_segments) if context.step_index == 0 else poisson_arrivals(expected_segments, node_id=context.subscriber_id, step=context.step_index)
+    data_segments = math.ceil(expected_segments) if context.step_index == 0 else context.arrivals(expected_segments)
     if context.step_index > 0:
         payload_bytes = data_segments * TCP_MSS_BYTES
     ack_segments = math.ceil(data_segments / 2)
@@ -354,7 +361,7 @@ def _build_udp_media_flow(context: FlowContext) -> dict[str, Any]:
     route = context.route
     payload_unit = context.app["payload_unit_bytes"]
     payload_bytes = _payload_bytes(context.payload_bps, context.step_seconds, payload_unit)
-    datagrams = math.ceil(payload_bytes / payload_unit) if context.step_index == 0 else poisson_arrivals(payload_bytes / payload_unit, node_id=context.subscriber_id, step=context.step_index)
+    datagrams = math.ceil(payload_bytes / payload_unit) if context.step_index == 0 else context.arrivals(payload_bytes / payload_unit)
     if context.step_index > 0:
         payload_bytes = datagrams * payload_unit
     has_rtp = context.app["application"].startswith("RTP_")
@@ -417,7 +424,7 @@ def _build_dns_flow(context: FlowContext) -> dict[str, Any]:
         policy.get("request_rate_qps")
         or _tensor_metric(context.attrs.get("tensor"), "request_rate_pps", default=1.0)
     )
-    query_count = poisson_arrivals(request_rate * context.step_seconds, node_id=context.subscriber_id, step=context.step_index)
+    query_count = context.arrivals(request_rate * context.step_seconds)
     query_bytes = int(context.app["query_payload_bytes"])
     response_bytes = int(context.app["response_payload_bytes"])
     payload_bytes = query_count * (query_bytes + response_bytes)
@@ -483,7 +490,7 @@ def _flow_record(
         "flow_id": context.flow_id,
         "step_index": context.step_index,
         "arrival_process": "expected_reference" if context.step_index == 0 else "poisson",
-        "normal_traffic_seed": 42,
+        "normal_traffic_seed": context.normal_traffic_seed,
         "time_seconds": context.time_seconds,
         "interval_seconds": context.step_seconds,
         "application": context.app["application"],
@@ -1035,7 +1042,7 @@ def _hop_frames(
     return frames
 
 
-def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel) -> dict[str, Any]:
+def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel, *, normal_traffic_seed: int = 42) -> dict[str, Any]:
     legitimate = [flow for flow in flows if not flow.get("is_attack_traffic")]
     security_excluded = [
         flow
@@ -1188,7 +1195,7 @@ def _traffic_summary(flows: list[dict[str, Any]], model: NetworkModel) -> dict[s
         ),
         "most_utilized_links": top_links,
         "normal_arrival_process": "poisson",
-        "normal_traffic_seed": 42,
+        "normal_traffic_seed": normal_traffic_seed,
         "normal_arrival_rate_pps": legitimate_packets / max(interval_seconds, 1),
         "attack_arrival_rate_pps": sum(int(flow["packet_count"]) for flow in attack_flows) / max(interval_seconds, 1),
         "legitimate_packet_count": legitimate_packets,
