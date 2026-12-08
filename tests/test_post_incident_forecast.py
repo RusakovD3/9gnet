@@ -232,6 +232,63 @@ def test_media_peak_uses_only_earlier_samples_of_the_same_server():
     assert [p["metrics"][metric] for p in media["horizons"]] == loads
 
 
+def test_first_media_peak_requires_rising_work_at_the_same_server_and_ignores_future():
+    from src.gnet9.runtime_metrics import network_runtime_metrics
+
+    model = GNetBaselineBuilder().build()
+    metric = "OBS.maximum_target_utilization_percent"
+    state = {"metric_names": [metric], "vector": [0.]}
+    runtime = network_runtime_metrics(model, [], detail="summary")
+
+    def issue(current_pressure, future, *, rising_neighbor=False, next_load=100.):
+        analyzer = KoopmanOnlineAnalyzer.from_t0(model, state, step_seconds=2, runtime_state=runtime)
+        for step, load, pressure in ((1, 62., .5), (2, 84., current_pressure)):
+            observations = [{"sensor_node_id": "SRV_MEDIA", "signals": {"application_work_pressure_ratio": pressure}}]
+            if rising_neighbor:
+                observations.append({"sensor_node_id": "SRV_DATA",
+                                     "signals": {"application_work_pressure_ratio": .25 * step}})
+            attacks = {"signature_observations": observations, "future_attack_step": future,
+                       "target_observations": [{"target_id": "SRV_MEDIA", "estimated_resource_utilization_percent": load}]}
+            result = analyzer.analyze_step(model, state, step_index=step, time_seconds=2*step, attack_state=attacks)
+        case = next(c for c in result["incident_forecast"]["cases"] if c["target_ids"] == ["SRV_MEDIA"])
+        published = deepcopy(case)
+        analyzer.analyze_step(model, state, step_index=3, time_seconds=6, attack_state={
+            "signature_observations": [],
+            "target_observations": [{"target_id": "SRV_MEDIA", "estimated_resource_utilization_percent": next_load}]})
+        assert case == published
+        return case
+
+    issued = issue(.75, 4)
+    loads = [p["metrics"][metric] for p in issued["horizons"]]
+    # При B=18, P=62, C=84 спрос на 9-й шаг равен 103,43%, на 10-й — 97,24%.
+    assert loads[:9] == [100.] * 9
+    assert loads[9] == pytest.approx(87.7)
+    assert issued["server_load_inputs"]["SRV_MEDIA"]["workload_peak"]["forecast_peak_samples"] == 9
+    assert issue(.75, 90, next_load=18.)["horizons"] == issued["horizons"]
+    for pressure in (.5, .25):
+        unchanged = issue(pressure, 4, rising_neighbor=True)
+        assert unchanged["horizons"][1]["metrics"][metric] == pytest.approx(87.7)
+
+
+def test_workload_peak_weights_completed_and_interrupted_history_within_horizon():
+    from src.gnet9.incident_forecast import ServerPeakHistory, _workload_peak
+
+    evidence = [{"target_id": "S", "signals": {"application_work_pressure_ratio": .75},
+                 "previous_signals": {"application_work_pressure_ratio": .5}}]
+
+    def samples(history, horizon=10):
+        prediction = _workload_peak("S", evidence, 18., 62., 84., .85, horizon, history.estimate(84., 100.))
+        return prediction["forecast_peak_samples"]
+
+    # Одна завершённая серия в 3 отсчёта и текущая оценка 9 дают 6.
+    assert samples(ServerPeakHistory(lengths=[3], completed_lengths=[3])) == 6
+    assert samples(ServerPeakHistory(lengths=[3]*5, completed_lengths=[3]*5)) == 4
+    # Только завершённая серия задаёт верхнюю границу. (9 + 4) / 2 → 7.
+    assert samples(ServerPeakHistory(lengths=[2, 4], completed_lengths=[4])) == 7
+    assert samples(ServerPeakHistory(lengths=[2])) == 9
+    assert samples(ServerPeakHistory(lengths=[12]), horizon=5) == 5
+
+
 def test_observation_then_single_forecast_then_reset_with_new_episode():
     model = GNetBaselineBuilder().build()
     metric = "OBS.legitimate_loss_ratio"

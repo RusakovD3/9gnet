@@ -191,7 +191,51 @@ class ServerPeakHistory:
                 "forecast_peak_samples": max(0, duration - self.current_samples)}
 
 
-def _target_load_projection(report, scope, ranges, previous, reference_cpu, retention, peak_histories):
+def _workload_peak(node, evidence, baseline, prior, current, retention, horizon_steps, history):
+    """Число будущих отсчётов, на которых расчётный спрос достигает 100% мощности."""
+    if not (baseline <= current < 100. and prior < current and 0. < retention < 1.):
+        return None
+    demand = current + retention * (current - prior)
+    if demand < 100.:
+        return None
+    readings = [row for row in evidence if row["target_id"] == node]
+    if len(readings) != 1:
+        return None
+    row = readings[0]
+    previous_pressure = row.get("previous_signals", {}).get("application_work_pressure_ratio", 0.)
+    pressure = row["signals"].get("application_work_pressure_ratio", 0.)
+    if not 0. < previous_pressure < pressure <= 1.:
+        return None
+
+    # Дополнительный спрос в п. п. загрузки за шаг. Его начальная величина
+    # воспроизводит первый шаг тренда. При продолжении затухает с коэффициентом K.
+    impulse = demand - baseline - retention * (current - baseline)
+    samples = 1
+    while samples < horizon_steps:
+        impulse *= retention
+        demand = baseline + retention * (demand - baseline) + impulse
+        if demand < 100.:
+            break
+        samples += 1
+    result = {"previous_pressure_ratio": previous_pressure, "current_pressure_ratio": pressure,
+              "demand_peak_samples": samples, "forecast_peak_samples": samples}
+    if history:
+        # История даёт типичную длину прошлого пика. Один завершённый пик
+        # и новая оценка имеют равный вес. Обрывы подтверждают только нижнюю границу.
+        anchor = max(samples, min(horizon_steps, history["median_samples"]))
+        weight = history["past_peaks"]
+        upper = history["median_upper_samples"]
+        if upper is not None and samples > upper:
+            anchor = upper
+            weight -= history["censored_peaks"]
+        total_weight = weight + 1
+        result.update(history_anchor_samples=anchor, history_weight=weight,
+                      forecast_peak_samples=(samples + weight * anchor + total_weight // 2) // total_weight)
+    return result
+
+
+def _target_load_projection(report, scope, ranges, previous, reference_cpu, retention, peak_histories,
+                            evidence, horizon_steps):
     """Уровень восстановления (%), начальная оценка (%) и срок её удержания (отсчёты)."""
     floor, first, hold = [], [], []
     server_inputs = {}
@@ -212,13 +256,21 @@ def _target_load_projection(report, scope, ranges, previous, reference_cpu, rete
                 if peak is not None:
                     hold_samples = peak["forecast_peak_samples"]
                     server_inputs[node]["peak_history"] = peak
+                workload = _workload_peak(node, evidence, baseline, prior, high, retention, horizon_steps, peak)
+                if workload is not None:
+                    hold_samples = workload["forecast_peak_samples"]
+                    server_inputs[node]["workload_peak"] = workload
         floor.append(baseline)
         first.append(first_load)
         hold.append(hold_samples)
     if server_inputs:
         report["server_load_inputs"] = server_inputs
         peak_count = sum("peak_history" in inputs for inputs in server_inputs.values())
-        if peak_count == len(scope):
+        workload_count = sum("workload_peak" in inputs for inputs in server_inputs.values())
+        if workload_count:
+            assumption = ("application_pressure_peak_then_t0_recovery" if workload_count == len(scope)
+                          else "mixed_node_projections")
+        elif peak_count == len(scope):
             assumption = "observed_peak_duration_then_t0_recovery"
         elif not peak_count and len(server_inputs) == len(scope):
             assumption = "server_trend_then_t0_recovery"
@@ -242,7 +294,8 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
     действует на первом интервале. Далее сетевые показатели затухают свободно.
     Сервер с эталонной загрузкой и двумя разными однозначными замерами переносит тенденцию
     на один шаг. При достижении 100% история узла задаёт время до начала
-    затухания к t0. При росте без истории пиков затухание начинается со второго шага.
+    затухания к t0. При росте нагрузки и давления запросов срок пика оценивается
+    по затухающему спросу с учётом границ медианы прошлых пиков.
     Например, K=0,85, z[n]=0,2 и z[n+1]=0,3 дают 0,385, затем 0,32725.
     Сценарии показывают постоянное воздействие и свободное затухание. Доли
     и проценты ограничиваются физической областью в исходных единицах.
@@ -268,9 +321,10 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
         target_index = metrics.index(target_metric)
         retention = block[target_index, target_index]
         previous_loads = {} if target_metric in previously_unavailable_metrics else (previous_target_ranges or {})
+        continuation_is_unambiguous = due["continued"] and not report.get("ambiguous_observation")
         floor, first_load, hold = _target_load_projection(
             report, scope, target_ranges, previous_loads, server_reference_cpu or {}, retention,
-            server_peak_histories or {})
+            server_peak_histories or {}, due["evidence"] if continuation_is_unambiguous else (), horizon_steps)
         report["target_load_ranges_percent"] = {t: list(target_ranges[t]) for t in scope}
         observed = max(target_ranges[t][1] for t in scope)
         z[target_index] = (observed - base[target_index]) / scale[target_index]

@@ -79,8 +79,7 @@ def _check_server_peak(record, observed, issue_key):
     """Границы длины начальной серии на 100% и её ошибки только внутри горизонта."""
     points = record["horizons"]
     targets = record["target_utilization_ids"]
-    if (len(targets) != 1 or targets[0] not in record.get("server_load_inputs", {})
-            or not points or points[0]["metrics"].get(TARGET_LOAD) != 100.):
+    if len(targets) != 1 or targets[0] not in record.get("server_load_inputs", {}) or not points:
         return None
     period = points[0]["horizon_seconds"]
     predicted, measured = [], []
@@ -94,7 +93,7 @@ def _check_server_peak(record, observed, issue_key):
         predicted.append(load)
         bounds = observed.get((step, time), ({}, {}))[1].get(targets[0])
         measured.append(target_saturation(bounds))
-    if all(saturated is None for saturated in measured):
+    if all(saturated is None for saturated in measured) or (predicted[0] < 100. and measured[0] is not True):
         return None
     count = len(points)
     forecast = next((i for i, load in enumerate(predicted) if load < 100.), count)
@@ -568,6 +567,12 @@ def write_run_summary(summary, directory: Path):
                 observed_length = str(lower) if lower == upper else f"{lower}–{upper}"
                 lines.append(f"Длительность пика в пределах горизонта из {peak['horizon_samples']} отсчётов. "
                              f"Прогноз — {peak['forecast_samples']}, по измерениям — {observed_length}.")
+                node = next(iter(record.get("target_utilization_ids", ())), None)
+                workload = record.get("server_load_inputs", {}).get(node, {}).get("workload_peak", {})
+                if workload.get("history_weight") and workload["demand_peak_samples"] != peak["forecast_samples"]:
+                    lines.append(f"Оценка по росту запросов — {workload['demand_peak_samples']} отсч., "
+                                 f"по истории — {workload['history_anchor_samples']} отсч. "
+                                 f"Число прошлых серий в расчёте — {workload['history_weight']}.")
             action = game.get("recommended_action")
             if action:
                 costs = game.get("economics", {}).get("costs_by_action", {}).get(action, {})
