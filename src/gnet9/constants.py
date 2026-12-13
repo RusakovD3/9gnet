@@ -5,6 +5,10 @@ service templates and topology sizes. Keeping these values in one place makes
 it easier to tune the experiment without digging through the builder logic.
 """
 
+# Маршрутизаторы с внешним стыком по схеме сети оператора.
+OPERATOR_BORDER_ROUTERS = ("C1", "C5", "C9")
+MONITORED_EXTERNAL_PORTS = {"C5": "WAN_C5"}
+
 # Human-readable names of the 9 G-Net layers.
 LEVEL_NAMES = {
     "L0": "Сервисы",
@@ -52,7 +56,10 @@ ACTION_DISPLAY_NAMES = {
     "OBSERVE": "продолжить наблюдение",
     "VERIFY_INCIDENT": "перепроверить зарегистрированный инцидент",
     "RECOMMEND_REVIEW": "рассмотреть меры защиты",
-    "REVIEW_CONFIRMED_SOURCES": "проверить подтверждённые источники",
+    "REVIEW_CONFIRMED_SOURCES": "проверить источник по журналам",
+    "REVIEW_TARGET_CAPACITY": "проверить ресурс узла и зависимые потоки",
+    "PREPARE_ALTERNATE_ROUTE": "подготовить альтернативный маршрут",
+    "PLAN_CHANNEL_CRYPTO": "запланировать установку СКЗИ для защиты канала",
 }
 
 RESPONSE_STAGE_DISPLAY_NAMES = {

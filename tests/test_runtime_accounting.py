@@ -10,6 +10,7 @@ from src.gnet9.gelenbe import gelenbe_queue
 from src.gnet9.packet_simulator import _traffic_summary
 from src.gnet9.runtime_metrics import EDGE_METRICS, VERTEX_METRICS, network_runtime_metrics
 from src.gnet9.transport_queue import apply_transport_queues
+from src.gnet9.source_origin import read_port_counts
 
 
 def _model():
@@ -33,6 +34,55 @@ def _flow(**changes):
                   normal_service_reference_packet_rate_pps=50.0)
     result.update(changes)
     return result
+
+
+@pytest.mark.parametrize("detail", ["flows", "summary"])
+def test_port_counts_depend_only_on_direction_and_packets(detail):
+    a = _flow()
+    b = _flow(route=list(reversed(a["route"])), packet_count=17)
+    expected = {("server", "router"): 100, ("router", "client"): 100,
+                ("client", "router"): 17, ("router", "server"): 17}
+    for marked in (False, True):
+        a.update(is_attack_traffic=marked, traffic_kind="syn_flood" if marked else "ftp")
+        assert read_port_counts(network_runtime_metrics(_model(), [a, b], detail=detail)) == expected
+
+
+@pytest.mark.parametrize("detail", ["flows", "summary"])
+def test_external_sensor_counts_every_crossing_regardless_of_labels(detail):
+    model = _model()
+    model.graph.nodes["router"]["external_port_id"] = "port-7"
+    local = _flow(route=["router", "client"], scenario_origin="external")
+    transit = _flow(route=["router", "client"], wire_route=["port-7", "router", "client"],
+                    scenario_origin="router_local", ack_segments=17)
+    for flows, rx, tx in [([local], 0, 0), ([local, transit, transit], 166, 34)]:
+        counts = read_port_counts(network_runtime_metrics(model, flows, detail=detail))
+        assert counts.get(("port-7", "router")) == rx
+        assert counts.get(("router", "port-7")) == tx
+        assert counts["router", "client"] == 100 + rx
+
+
+@pytest.mark.parametrize("detail", ["flows", "summary"])
+def test_external_rx_destination_follows_each_packet_direction(detail):
+    model = _model()
+    model.graph.nodes["router"]["external_port_id"] = "wan"
+    incoming = _flow(route=["router", "client"], wire_route=["wan", "router", "client"],
+                     scenario_target="server", ack_segments=17)
+    outgoing = _flow(route=["server", "router"], wire_route=["server", "router", "wan"],
+                     scenario_target="client", ack_segments=12)
+    local = _flow(route=["router", "client"], scenario_origin="external")
+    port, = network_runtime_metrics(model, [incoming, outgoing, local], detail=detail)["external_ports"]
+    assert port["port_packets"] == [95, 105]
+    assert port.get("rx_packets_by_destination") == {"client": 83, "server": 12}
+
+
+@pytest.mark.parametrize(("fields", "forward", "reverse"), [
+    (dict(packet_count=15, data_segments=8, ack_segments=4, handshake_packets=3), 9, 6),
+    (dict(packet_count=10, dns_queries=5, dns_responses=5), 5, 5),
+])
+def test_port_counts_include_return_traffic(fields, forward, reverse):
+    counts = read_port_counts(network_runtime_metrics(_model(), [_flow(**fields)]))
+    assert counts["router", "client"] == counts["server", "router"] == forward
+    assert counts["router", "server"] == counts["client", "router"] == reverse
 
 
 def test_gelenbe_two_place_known_delay_variance_and_flow_balance():
@@ -112,6 +162,21 @@ def test_attack_arrivals_remain_positive_competing_load_in_both_export_formats()
     index = compact["node_ids"].index("router")
     assert compact["node_attack_arrival_rates_pps"][index] == 5
     assert sum(compact["edge_observed_flow_drops"]) == 4
+
+
+def test_extra_ratios_keep_distinct_denominators_and_missing_values():
+    model = _model()
+    empty = network_runtime_metrics(model, [])
+    assert empty["edge_syn_to_ack_ratios"] == [None, None]
+    assert empty["edge_drop_fractions"] == [None, None]
+    # 1 завершённое рукопожатие, ещё 3 SYN, 7 подтверждений данных.
+    flow = _flow(handshake_packets=3, syn_packets=3, ack_segments=7)
+    state = network_runtime_metrics(model, [flow])
+    assert state["edge_syn_to_ack_ratios"] == [.5, .5]
+    assert sorted(state["edge_drop_fractions"]) == [0., .1]
+    assert all(v[EDGE_METRICS.index("syn_ack_fraction")] == .01 for v in state["edge_vectors"])
+    assert state["node_jitter_ms"] == pytest.approx(
+        [v[VERTEX_METRICS.index("delay_variance_ms2")] ** .5 for v in state["vertex_vectors"]])
 
 
 def test_link_load_above_capacity_remains_offered_in_both_exports():

@@ -11,12 +11,14 @@ from pathlib import Path
 from .constants import (ATTACK_KIND_DISPLAY_NAMES, ATTACK_MODE_LABELS, CONSEQUENCE_METRICS,
                         DETAILED_MAP_FILES, INTENSITY_LABELS, NETWORK_MAP_FILE, RESPONSE_STAGE_DISPLAY_NAMES,
                         SLA_COMPLIANCE_METRICS, dynamics_chart_files)
-from .decision_dialogue import describe_defense_choice
+from .decision_dialogue import describe_defense_choice, describe_defense_cost, format_defense_options
 from .flow_details import TRAFFIC_LABELS
 from .incident_analysis import observed_target_load_ranges, target_saturation
 from .incident_forecast import issued_incident_cases
 from .l1_d0sl import measured_sla_ratios, measured_tier_compliance
 from .security_dashboard import peak_security_step
+from .target_objectives import compare_target_objectives, format_target_objective
+from .source_origin import format_origin
 
 
 TARGET_LOAD = "OBS.maximum_target_utilization_percent"
@@ -128,7 +130,7 @@ def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon,
     record = {key: forecast.get(key) for key in ("incident_id", "metric_scope", "ambiguous_observation",
               "detected_step", "detected_time_seconds",
               "issued_step", "issued_time_seconds", "target_ids", "detection", "spectrum", "lyapunov_stability_factor",
-              "forcing_assumption", "interpretation", "game_theory")}
+              "forcing_assumption", "interpretation", "game_theory", "window", "observation_cutoff_seconds")}
     record["recommendation"] = forecast.get("recommendation", {})
     if "target_load_assumption" in forecast:
         record["target_load_assumption"] = forecast["target_load_assumption"]
@@ -193,12 +195,15 @@ def _score_case(forecast, issue_key, observed, last_time, last_step, by_horizon,
 def evaluate_consequences(snapshots):
     """Сравнить выпущенные точки с измерением ровно в указанном шаге и времени."""
     observed = {}
+    snapshots_by_step_time = {}
     for snapshot in snapshots:
         time = _number(snapshot.get("time_seconds"))
         if time is not None:
             unavailable = snapshot.get("state_vector", {}).get("unavailable_metric_names", ())
             ranges = {} if TARGET_LOAD in unavailable else observed_target_load_ranges(snapshot.get("attacks", {}))
-            observed[snapshot.get("step_index"), time] = _observed_metrics(snapshot), ranges or {}
+            key = snapshot.get("step_index"), time
+            observed[key] = _observed_metrics(snapshot), ranges or {}
+            snapshots_by_step_time[key] = snapshot
     last_time = max((t for _, t in observed), default=None)
     last_step = max((s for s, _ in observed if _number(s) is not None), default=None)
     records = []
@@ -207,8 +212,11 @@ def evaluate_consequences(snapshots):
     for snapshot in snapshots:
         compared = set()
         for forecast in issued_incident_cases(snapshot):
-            records.append(_score_case(forecast, (snapshot.get("step_index"), snapshot.get("time_seconds")),
-                                       observed, last_time, last_step, by_horizon, counts, compared))
+            record = _score_case(forecast, (snapshot.get("step_index"), snapshot.get("time_seconds")),
+                                 observed, last_time, last_step, by_horizon, counts, compared)
+            if forecast.get("target_objectives"):
+                record["target_objectives"] = compare_target_objectives(forecast["target_objectives"], snapshots_by_step_time)
+            records.append(record)
     for summary in by_horizon.values():
         for metric in summary["metrics"].values():
             for key in ("mae", "persistence_mae"):
@@ -216,6 +224,8 @@ def evaluate_consequences(snapshots):
     final_observation = snapshots[-1].get("incident_forecast", {}) if snapshots else {}
     return {"issued_count": len(records), "pending_target_ids_at_end": final_observation.get("pending_target_ids", []),
             "pending_cases_at_end": final_observation.get("pending_cases", []),
+            "classification_updates": [r for s in snapshots
+                                       for r in s.get("incident_forecast", {}).get("classification_updates", ())],
             **counts, "by_horizon_seconds": by_horizon, "records": records}
 
 
@@ -250,12 +260,14 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
         }
         flow_results["service_sla_runtime"] = dynamics.get("service_sla_runtime", {})
     elif service.get("methods"):
-        counts = ("hits", "onsets", "false_alarms", "censored")
+        counts = ("hits", "onsets", "false_alarms", "censored", "onsets_in_issued_windows", "recall_in_issued_windows")
         flow_results["service_sla_forecast"] = {
             "maximum_horizon_seconds": service["maximum_horizon_seconds"],
-            "methods": {method: {k: row[k] for k in counts} for method, row in service["methods"].items()},
-            "operator_alert_evaluation": {h: {k: row[k] for k in counts}
-                                          for h, row in service.get("operator_alert_evaluation", {}).items() if h == "2"},
+            "methods": {method: {k: row.get(k) for k in counts} for method, row in service["methods"].items()},
+            "operator_rule_version": service.get("operator_rule_version"),
+            "operator_alert_evaluation": {
+                h: {k: row.get(k) for k in (*counts, "precision", "recall", "by_forecast_source")}
+                for h, row in service.get("operator_alert_evaluation", {}).items()},
         }
     return {
         "schema_version": 4,
@@ -275,6 +287,8 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
         "config": dict(dynamics.get("config", {})),
         "observation": {
             "snapshot_count": len(snapshots),
+            "resource_margins": [dict(s["failure_distance"], step_index=s["step_index"], time_seconds=s["time_seconds"])
+                                 for s in snapshots if "failure_distance" in s],
             "first_time_seconds": min(finite_times) if finite_times else None,
             "last_time_seconds": max(finite_times) if finite_times else None,
             "ideal_t0_ok": dynamics.get("ideal_t0", {}).get("ok"),
@@ -306,9 +320,12 @@ def build_run_summary(dynamics, *, include_charts=True, detailed_output=False):
         "highlighted_recommendation_index": highlight,
         **flow_results,
         "operation_mode": "forecast_and_human_recommendations_only",
-        "events": [{key: record.get(key) for key in (
-            "attack_id", "kind", "attack_family", "attack_mechanism", "attack_label_ru",
-            "target_id", "first_step", "last_step", "actions", "response_stages", "scope")}
+        "events": [
+            {key: record.get(key) for key in (
+                "attack_id", "kind", "attack_family", "attack_mechanism", "attack_label_ru",
+                "target_id", "first_step", "last_step", "actions", "response_stages", "scope")}
+            | {key: record[key] for key in ("scenario_origin", "scenario_target", "scenario_source_id", "scenario_path")
+               if key in record}
             for record in dynamics.get("attack_response_evaluation", [])],
         "interpretation_ru": [
             "На шаге после сигнала Купман учитывает измеренный импульс на ближайшем интервале и рассчитывает дальнейшее свободное развитие. В JSON приведены также продолжительное воздействие и свободное восстановление.",
@@ -409,6 +426,10 @@ def _service_forecast_text(summary):
                "на сервер, число запросов и наблюдаемые тайм-ауты.",
             4: "Для прогноза битрейта проверяются средний спрос и его разброс у абонентов. "
                "Прогноз задержки учитывает очередь, прогноз тайм-аутов DNS — число запросов и тайм-аутов сервера.",
+            6: "Купман учитывает общий рост потерь на нескольких ветвях, очередь и запас до порога потока. "
+               "Сигналы маршрута и прогноза объединены по самому раннему пересечению.",
+            5: "Общий прогноз по медиапотокам дополняет сигналы маршрута. При совпадении выбирается "
+               "самое раннее пересечение порога этого потока и критерия.",
         }.get(forecast.get("operator_rule_version"), "Прежнее правило предупреждало о задержке медиапотока при потере.")
         lines += ["", description,
                   "", "| Окно зачёта, с | Предупреждены / все начала | Ложные / ч |",
@@ -495,9 +516,18 @@ def write_run_summary(summary, directory: Path):
               "[Посмотреть измерения по шагам](step_log.csv)", "",
               "Нормальный трафик сети — пакеты абонентских услуг. Их доставка показывает, какая доля "
               "отправленных пакетов дошла до получателей, в том числе во время атаки.", ""]
+    if "tensor" in summary:
+        lines += [f"[Тензор по шагам](tensor.npz) · после чтения совпало "
+                  f"{summary['tensor']['reconstructed_fraction']:.1%} записанных координат и значений.", ""]
+    margins = [m for m in summary["observation"].get("resource_margins", ()) if m.get("distance") is not None]
+    if margins:
+        worst = min(margins, key=lambda x: x["signed_margin"])
+        lines += [f"**Наименьший относительный запас ресурса** — {worst['distance']:.1%}. "
+                  f"Шаг {worst['step_index']} · {worst['node_id']} · {worst['metric_id']} "
+                  f"{worst['value']:.3g} при пределе {worst['limit']:g} {worst['unit']}.", ""]
     horizons = prediction["by_horizon_seconds"]
-    if horizons:
-        horizon = max(horizons, key=float)
+    times = sorted(horizons, key=float)
+    for horizon in dict.fromkeys(times[:1] + times[-1:]):
         lines += [f"**Проверка прогноза через {horizon} с после выпуска.** "
                   "Средняя абсолютная ошибка в процентных пунктах. Базовый прогноз сохраняет последнее измерение.", "",
                   "| Показатель | Сравнимых пар | Купман, п. п. | Базовый прогноз, п. п. |", "|---|---:|---:|---:|"]
@@ -560,6 +590,13 @@ def write_run_summary(summary, directory: Path):
             lines += [f"**Шаг {record['issued_step']} · {label or 'сигнал датчика'}.** Спектральный радиус — {_display(spectrum.get('spectral_radius'))}. "
                       f"Коэффициент Ляпунова V(Kz)/V(z) — {_display(record.get('lyapunov_stability_factor'))}.",
                       "Гипотезы об этапах по наблюдениям — " + (", ".join(stages) if stages else "нет данных") + "."]
+            window = record.get("window")
+            if window:
+                lines += [f"Окно наблюдений — {window['observations']} из {window['requested']}. "
+                          f"Исправных пар для совместной динамики нагрузки — {len(window['training_end_steps'])}."]
+            lines.extend(format_target_objective(obj) for obj in record.get("target_objectives", ()))
+            lines.extend(format_origin(row) for row in (record.get("interpretation") or {}).get("classifications", ())
+                         if row.get("origin_hypothesis"))
             game = record.get("game_theory") or {}
             peak = record.get("peak_duration_check")
             if peak:
@@ -575,11 +612,9 @@ def write_run_summary(summary, directory: Path):
                                  f"Число прошлых серий в расчёте — {workload['history_weight']}.")
             action = game.get("recommended_action")
             if action:
-                costs = game.get("economics", {}).get("costs_by_action", {}).get(action, {})
                 lines.append(f"{describe_defense_choice(game, action)} "
-                             f"Чистых равновесий Нэша — {len(game.get('pure_nash_equilibria', []))}. "
-                             f"Разовые затраты (CAPEX) — {_display(costs.get('capex_points'))}, "
-                             f"текущие за горизонт (OPEX) — {_display(costs.get('opex_points'))} условных единиц.")
+                             f"Чистых равновесий Нэша — {len(game.get('pure_nash_equilibria', []))}.")
+                lines += [describe_defense_cost(game, action), "", format_defense_options(game)]
             steps = record["recommendation"].get("steps_ru", [])
             if steps:
                 lines += ["", *(f"- {step}" for step in steps)]
@@ -602,12 +637,22 @@ def write_run_summary(summary, directory: Path):
     if prediction["pending_target_ids_at_end"]:
         targets = ", ".join(prediction["pending_target_ids_at_end"])
         lines += ["", f"На последнем шаге получен новый сигнал для {targets}. Шаг выпуска за пределами прогона."]
-    at_issue_horizon = summary.get("service_sla_forecast", {}).get("operator_alert_evaluation", {}).get("2")
-    if at_issue_horizon:
-        lines += ["", "**Предупреждения о нарушении SLA (требований к качеству услуг) за 2 с.** "
-                  f"Подтверждено {at_issue_horizon['hits']} из {at_issue_horizon['onsets']} начал нарушений "
-                  f"по потокам. Ложных предупреждений — {at_issue_horizon['false_alarms']}, "
-                  f"с незавершённым окном проверки — {at_issue_horizon['censored']}."]
+    windows = summary.get("service_sla_forecast", {}).get("operator_alert_evaluation", {})
+    if windows:
+        lines += ["", "**Предупреждения оператору о нарушении SLA по потокам**", "",
+                  "| После выпуска | Предупреждено / начал в окнах | Всего начал | Ложных | Не проверено |",
+                  "|---|---:|---:|---:|---:|"]
+        for seconds, row in sorted(windows.items(), key=lambda item: int(item[0])):
+            lines.append(f"| До {seconds} с | {row['hits']} / {_display(row.get('onsets_in_issued_windows'))} "
+                         f"| {row['onsets']} | {row['false_alarms']} | {row['censored']} |")
+        lines += ["", "На ближайшем шаге проверяется точное время начала. За 20 с засчитывается первое "
+                  "нарушение того же критерия у того же потока в пределах окна. "
+                  "Погрешность значения ровно через 20 с приведена отдельно в таблице прогноза сети."]
+        if summary["service_sla_forecast"].get("operator_rule_version") == 6:
+            lines += ["", "Для голоса, видео VLC и DNS модель сверяет давление на сервере "
+                      "с измерениями на разных ветвях сети. В JSON поле `by_forecast_source` "
+                      "показывает исходы по источникам предупреждений. "
+                      "Межуровневый прогноз Купмана обозначен `dependency_koopman`."]
     lines += ["", "<details>", "<summary>Проверка прогноза, обучение и наблюдённые события</summary>", "",
               f"За весь прогон принято исправных переходов — {_display(training['accepted_transitions_total'])}. "
               f"До первого сигнала — {_display(training['accepted_transitions_before_first_detection'])}."]
@@ -626,6 +671,11 @@ def write_run_summary(summary, directory: Path):
         label = event["attack_label_ru"] or ATTACK_KIND_DISPLAY_NAMES.get(event["kind"], event["kind"])
         lines.append(f"- `{event['attack_id']}` · {label}. "
             f"цель `{event['target_id']}`, шаги {_display(event['first_step'])}–{_display(event['last_step'])}.")
+        if event.get("scenario_path"):
+            origin = {"external": "внешний узел", "router_local": "сам пограничный маршрутизатор",
+                      "subscriber": "внутренний абонент"}[event["scenario_origin"]]
+            path = " → ".join(f"`{node}`" for node in event["scenario_path"])
+            lines.append(f"  Источник по сценарию — {origin}. Путь воздействия — {path}.")
     if not summary["events"]:
         lines.append("События не наблюдались.")
     lines += ["", "</details>"]

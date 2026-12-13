@@ -42,7 +42,55 @@ def describe_defense_choice(game: dict[str, Any], action: str) -> str:
               if priority.get("by_grade", {}).get(grade, {}).get("deficit") is not None]
     ordering = ("Меры сравниваются по остаточным дефицитам SLA в порядке " + " → ".join(ranked)
                 + ". При равных дефицитах учитываются совокупный ущерб и стоимость меры.") if ranked else ""
-    return " ".join(filter(None, (message, game.get("selection_reason_ru"), ordering)))
+    option = game.get("action_options", {}).get(action)
+    details = ""
+    if option:
+        details = f"Сложность — {option['complexity_points']}/100. {option['effect_ru']}"
+    return " ".join(filter(None, (message, game.get("selection_reason_ru"), ordering, details)))
+
+
+def describe_defense_cost(game, action):
+    """Показать расчёт выбранной меры, включая прежние выпуски без разбивки."""
+    economics = game.get("economics", {})
+    cost = economics.get("costs_by_action", {}).get(action, {})
+    if cost.get("capex_points") is None or cost.get("opex_points") is None:
+        return ""
+    capex = f"Разовые затраты (CAPEX) — {cost['capex_points']:g}"
+    capital = ", ".join(f"{key} {value:g}" for key, value in cost.get("capex_items", {}).items())
+    if capital:
+        capex += f" ({capital})"
+    operating = f"затраты за горизонт (OPEX) — {cost['opex_points']:g}"
+    horizon = cost.get("horizon_seconds", economics.get("horizon_seconds"))
+    rate = cost.get("opex_points_per_second")
+    if rate is not None and horizon is not None:
+        operating += f" ({rate:g} балла/с × {horizon:g} с)"
+    rates = ", ".join(f"{key} {value:g} балла/с" for key, value in cost.get("opex_rate_items", {}).items())
+    if rates:
+        operating += f", в том числе {rates}"
+    total = cost.get("total_cost_points")
+    tail = f". Итого {total:g} усл. ед." if total is not None else " усл. ед."
+    return capex + ", " + operating + tail
+
+
+def format_defense_options(game):
+    """Таблица модельных альтернатив; сметы для справки доступны и до согласования."""
+    options = game.get("action_options", {})
+    if not options:
+        return ""
+    lines = ["Сравнение мер в условных баллах. Статус относится к горизонту этого прогноза.",
+             "", "| Мера | Сложность /100 | CAPEX | OPEX/с | До готовности, с | Статус |",
+             "|---|---:|---:|---:|---:|---|"]
+    for action, row in options.items():
+        status = ("предпосылки отсутствуют" if not row["applicable"] else
+                  "план за горизонтом" if not row["available_in_horizon"] else
+                  "выбрано" if action == game.get("recommended_action") else "доступно")
+        targets = sorted({item["target_id"] for item in row.get("evidence", [])})
+        if targets:
+            status += " · " + ", ".join(targets)
+        lines.append(f"| {ACTION_DISPLAY_NAMES.get(action, action)} | {row['complexity_points']} "
+                     f"| {row['capex_points']:g} | {row['opex_points_per_second']:g} "
+                     f"| {row['lead_time_seconds']:g} | {status} |")
+    return "\n".join(lines)
 
 
 def build_algorithm_dialogue(dynamics: dict[str, Any]) -> dict[str, Any]:

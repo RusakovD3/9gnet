@@ -28,6 +28,8 @@ from .constants import (
     L1_MONITORING_SECONDS,
     MOBILE_ACCESS_BY_AGG,
     MOBILE_SUBSCRIBERS_PER_AGG,
+    OPERATOR_BORDER_ROUTERS,
+    MONITORED_EXTERNAL_PORTS,
 )
 from .l1_d0sl import (
     TrafficKind,
@@ -235,6 +237,8 @@ class GNetBaselineBuilder:
         self._add_l2_router(
             node_id,
             role="core-router",
+            is_operator_border=node_id in OPERATOR_BORDER_ROUTERS,
+            external_port_id=MONITORED_EXTERNAL_PORTS.get(node_id),
             pos=pos,
             criticality=criticality,
             port_speed_mbps=100_000.0,

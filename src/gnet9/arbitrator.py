@@ -12,6 +12,7 @@ import math
 
 from .attacks import MITRE_TACTICS_BY_TECHNIQUE
 from .constants import SLA_COMPLIANCE_METRICS, SLA_PRIORITY_ORDER
+from .defense_options import OPTIONS, defense_context, option_estimates
 from .l1_d0sl import measured_sla_ratios, measured_tier_compliance, sla_flow_count, weighted_sla_compliance
 from .models import NetworkModel, StateTensor
 
@@ -247,15 +248,20 @@ def _sla_priority_at_issue(tiers, horizons, horizon_seconds):
     return priority, exposed_by_time, weighted_sla_compliance(complete_tiers)
 
 
-def _residual_sla_deficit(by_grade, exposed_by_time, multiplier, effectiveness):
+def _residual_sla_deficit(by_grade, exposed_by_time, multiplier, effectiveness, *, lead_seconds=0., coverage=None):
     """В каждом отсчёте распределить эффект по приоритету, затем взять худшую долю класса."""
     worst = {}
-    for exposed in exposed_by_time.values():
-        remaining_capacity = effectiveness * math.fsum(exposed.values()) * multiplier
+    for seconds, exposed in exposed_by_time.items():
+        eligible = exposed
+        if coverage is not None:
+            at_risk = coverage.get(seconds, {})
+            eligible = {grade: min(loss, at_risk.get(grade, 0)) for grade, loss in exposed.items()}
+        effect = effectiveness if seconds >= lead_seconds else 0.
+        remaining_capacity = effect * math.fsum(eligible.values()) * multiplier
         for grade in SLA_PRIORITY_ORDER:
             if grade in exposed:
                 loss = exposed[grade] * multiplier
-                covered = min(remaining_capacity, loss)
+                covered = min(remaining_capacity, eligible[grade] * multiplier)
                 remaining_capacity -= covered
                 residual = (loss - covered) / by_grade[grade]["flow_count"]
                 worst[grade] = max(worst.get(grade, 0.), residual)
@@ -271,6 +277,7 @@ def evaluate_defense_game(
     sla_tiers: list[dict[str, Any]] | None = None,
     forecast_horizons: list[dict[str, Any]] | None = None,
     classifications: list[dict[str, Any]] | None = None,
+    target_objectives: list[dict[str, Any]] | None = None,
     horizon_seconds: float = 20.0,
 ) -> dict[str, Any]:
     """Вычесть CAPEX и OPEX за горизонт из выигрыша при трёх нагрузках.
@@ -322,32 +329,35 @@ def evaluate_defense_game(
         1.0,
         max(float(threat_pressure), 0.35 * float(matrix_koopman_pressure), sla_risk or 0.0),
     )
-    # Относительно штатного мониторинга: эффект меры, разовые баллы,
-    # баллы в секунду. Коэффициенты заданы для сравнения вариантов стенда.
     budget_points = 100.0
-    defender_actions = (
-        ("OBSERVE", 0.00, 0.0, 0.0),
-        ("VERIFY_INCIDENT", 0.12, 0.0, 0.125),
-        ("RECOMMEND_REVIEW", 0.58, 4.0, 0.40),
-        ("REVIEW_CONFIRMED_SOURCES", 0.76, 8.0, 0.75),
-    )
+    context, risk_by_node, coverage = defense_context(
+        model, target_ids, classifications or [], target_objectives or [], horizon_seconds)
+    bypass_fractions = {row["target_id"]: row["covered_flow_count"] / max(1, row["dependent_flow_count"])
+                        for row in context["PREPARE_ALTERNATE_ROUTE"][0]}
+    options, costs = option_estimates(context, horizon_seconds, budget_points)
+    # Относительная цена риска конфиденциальности в сценарии наблюдаемой аномалии
+    # происхождения префикса на пути открытого протокола; экспертное допущение.
+    channel_risk = .75 if options["PLAN_CHANNEL_CRYPTO"]["applicable"] else 0.
+    operational_risk = effective_threat * (0.25 + 0.75 * target_criticality)
     attacker_actions = (("MAINTAIN", 0.72), ("ESCALATE", 1.00), ("DISTRIBUTE", 0.88))
     matrix: list[dict[str, Any]] = []
-    costs = {}
-    for defense_name, effectiveness, capex, opex_rate in defender_actions:
-        opex = opex_rate * horizon_seconds
-        total_cost = capex + opex
-        action_cost = total_cost / budget_points
-        costs[defense_name] = {
-            "capex_points": capex, "opex_points_per_second": opex_rate,
-            "opex_points": opex, "total_cost_points": total_cost,
-            "normalized_cost": action_cost,
-        }
+    for defense_name, cost in costs.items():
+        option = OPTIONS[defense_name]
+        specialized = defense_name in coverage or defense_name == "PLAN_CHANNEL_CRYPTO"
+        general_effect = 0. if specialized else option.effect
+        resource_effect = option.effect if defense_name in coverage else general_effect
+        resource_residual = max((
+            risk * (1. - resource_effect * (bypass_fractions.get(node, 0.) if defense_name == "PREPARE_ALTERNATE_ROUTE" else 1.))
+            for node, risk in risk_by_node.items()), default=0.)
+        channel_effect = option.effect if defense_name == "PLAN_CHANNEL_CRYPTO" else general_effect
+        service_effect = 0. if defense_name == "PLAN_CHANNEL_CRYPTO" else option.effect
+        # Один ущерб может быть виден на нескольких уровнях. Для выигрыша берём
+        # наибольший остаточный риск к концу горизонта, не суммируя эти оценки.
+        residual = max(operational_risk * (1. - general_effect),
+                       resource_residual, channel_risk * (1. - channel_effect))
         for attack_name, attack_multiplier in attacker_actions:
-            damage = min(
-                1.0,
-                effective_threat * attack_multiplier * (0.25 + 0.75 * target_criticality) * (1.0 - effectiveness),
-            )
+            damage = min(1., residual * attack_multiplier)
+            action_cost = cost["normalized_cost"]
             matrix.append(
                 {
                     "defender_action": defense_name,
@@ -355,7 +365,9 @@ def evaluate_defense_game(
                     "defender_payoff": round(1.0 - damage - action_cost, 6),
                     "attacker_payoff": round(damage, 6),
                     "residual_sla_deficit": _residual_sla_deficit(priority["by_grade"], exposed,
-                                                                 attack_multiplier, effectiveness),
+                                                                 attack_multiplier, service_effect,
+                                                                 lead_seconds=option.lead_seconds,
+                                                                 coverage=coverage.get(defense_name)),
                 }
             )
 
@@ -369,13 +381,26 @@ def evaluate_defense_game(
         ),
         "sla_priority": priority,
         "scenario_multipliers": dict(attacker_actions),
-        "assumed_effectiveness_by_action": {name: effect for name, effect, _, _ in defender_actions},
+        "assumed_effectiveness_by_action": {name: OPTIONS[name].effect for name in costs},
+        "action_options": options,
+        "long_term_action_ids": [name for name, row in options.items()
+                                 if row["applicable"] and not row["available_in_horizon"]],
+        "infrastructure_risk": max(risk_by_node.values(), default=0.),
+        "infrastructure_risk_by_target": risk_by_node,
+        "local_sla_coverage_by_action": {action: [{"horizon_seconds": seconds, "at_risk_flows_by_grade": grades}
+                                                  for seconds, grades in sorted(by_time.items())]
+                                         for action, by_time in coverage.items()},
+        "channel_confidentiality_risk": channel_risk,
+        "risk_semantics_ru": "Риск узла — максимальная по узлам доля оценённых ресурсных показателей "
+                             "с текущим или ожидаемым нарушением. Риск раскрытия данных на открытом "
+                             "канале при аномалии префикса принят равным 0,75. Выигрыш учитывает "
+                             "наибольший остаточный риск на конец горизонта.",
         "economics": {
             "horizon_seconds": horizon_seconds, "unit": "model_cost_points",
             "budget_points": budget_points, "costs_by_action": costs,
-            "assumption_ru": "При принятии меры разово учитывается дополнительная ёмкость "
-                             "средств наблюдения и за весь горизонт оплачивается работа. "
-                             "Цены и эффективность заданы в условных единицах стенда.",
+            "assumption_ru": "Сложность от 0 до 100, сроки, стоимость и доля снижения риска заданы "
+                             "для условного сравнения после согласования человеком. CAPEX учитывается один раз, "
+                             "OPEX — по ставке за секунду горизонта. Фактическое внедрение и его результат не моделируются.",
         },
         "target_rows": target_rows,
         "target_criticality": round(target_criticality, 6),

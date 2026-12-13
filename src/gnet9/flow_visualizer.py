@@ -151,10 +151,20 @@ class ServiceFlowWindow:
         self.frames_per_step = 32
         self.step_index = 0
         self._syncing_slider = False
-        self.edge_loads = [aggregate_flow_edges(snapshot.get("traffic", {}).get("flows", [])) for snapshot in usable]
-        self.max_wire_bytes = max(1, max(
-            (item["wire_bytes"] for loads in self.edge_loads for item in loads.values()), default=1
-        ))
+        # Сценарная разметка пакетов раскрыла бы путь до выпуска гипотезы.
+        # Толщину нормируем по уже просмотренной части опыта, без будущих пиков.
+        self.edge_loads = []
+        self.peak_bytes = []
+        peak = 1
+        self.incidents = []
+        for index, snapshot in enumerate(usable):
+            loads = aggregate_flow_edges(self._map_flows(snapshot))
+            self.edge_loads.append(loads)
+            peak = max(peak, max((item["wire_bytes"] for item in loads.values()), default=0))
+            self.peak_bytes.append(peak)
+            for case in snapshot.get("incident_forecast", {}).get("pending_cases", ()):
+                for target in case["target_ids"]:
+                    self.incidents.append((index, f"{case['incident_id']}:{target}"))
 
         # The main network area is intentionally wider than the side panels:
         # 480 endpoints are readable without zooming into a single access group.
@@ -169,7 +179,7 @@ class ServiceFlowWindow:
         _style_axes(self.ax, "GNet9 · потоки по шагам")
         _draw_access_zones(self.ax, model, self.pos)
         _draw_topology(self.ax, model.graph, self.pos)
-        _draw_labels(self.ax, model.graph, self.pos, compact=True)
+        _draw_labels(self.ax, model.graph, self.pos, compact=True, interactive=True)
         _set_topology_view(self.ax, self.pos)
         _draw_legend(self.legend_ax, compact=True, dashboard=True)
 
@@ -213,7 +223,9 @@ class ServiceFlowWindow:
             self.status_cards.append((heading, body, panel))
             top = bottom
         self.status = self.status_cards[0][1]
-        self.security_panel = SecurityPanel(self.fig, usable, self._select_alarm, rules_by_incident=rules_by_incident)
+        self.security_panel = SecurityPanel(self.fig, usable, self._select_alarm, rules_by_incident=rules_by_incident,
+                                           on_incident=self._move_incident,
+                                           levels={n: a.get("level") for n, a in model.graph.nodes(data=True)})
         self.status_ax.set_visible(False)
         self.security_button = Button(self.fig.add_axes([.640, .913, .168, .034]), "Тревоги и атаки",
                                       color=SELECTED, hovercolor=SURFACE)
@@ -227,11 +239,11 @@ class ServiceFlowWindow:
         self.help_text = self.help_ax.text(
             0.0, 1.0,
             "КАК ЧИТАТЬ И УПРАВЛЯТЬ\n"
-            "Точки — выборка потоков. Каждая движется по своему маршруту.\n"
-            "Контур — узел наблюдения. Цвет показывает гипотезу о типе.\n"
+            "Точки — выборка обычных потоков. Контур — узел наблюдения.\n"
+            "Пунктир со стрелкой — предполагаемый путь по показаниям портов.\n"
             "Цвет линии — услуга, толщина — предложенный объём за шаг.\n"
             "← / → — шаг · пробел — пуск или пауза · Home / End — начало / конец.\n"
-            "Наведение — показатели выбранного шага.",
+            "PgUp / PgDn — эпизоды · наведение — показатели выбранного шага.",
             transform=self.help_ax.transAxes, va="top", fontsize=9.2, color=TEXT,
             linespacing=1.12, bbox=panel_style,
         )
@@ -322,7 +334,7 @@ class ServiceFlowWindow:
     def _render_attack_context(self) -> None:
         segments, colors = [], []
         for alarm in self.security_panel.data.get("alarms", []):
-            if alarm["phase"] != "active":
+            if alarm["phase"] != "active" or alarm.get("source_confirmed") is False:
                 continue
             for route in alarm["routes"]:
                 for source, target in zip(route, route[1:]):
@@ -340,7 +352,8 @@ class ServiceFlowWindow:
                         selected.append([self.pos[source], self.pos[target]])
         self.selected_routes.set_segments(selected)
         self.selected_routes.set_colors(alarm["color"] if alarm else TEXT)
-        self.selected_routes.set_linestyles("solid" if alarm and alarm["phase"] == "active" else "dashed")
+        hypothesis = alarm and alarm.get("source_confirmed") is False
+        self.selected_routes.set_linestyles("solid" if alarm and alarm["phase"] == "active" and not hypothesis else "dashed")
         for arrow in self.route_arrows:
             arrow.remove()
         self.route_arrows = []
@@ -358,6 +371,7 @@ class ServiceFlowWindow:
         sources = [self.pos[n] for n in alarm["source_ids"] if n in self.pos] if alarm else []
         self.attack_sources.set_offsets(np.asarray(sources) if sources else np.empty((0, 2)))
         self.attack_sources.set_edgecolors(alarm["color"] if alarm else TEXT)
+        self.attack_sources.set_linestyle("dashed" if hypothesis else "solid")
         target = self.pos.get(alarm["target_id"]) if alarm else None
         self.selected_target.set_offsets(np.asarray([target]) if target else np.empty((0, 2)))
         self.selected_target.set_edgecolors(alarm["color"] if alarm else TEXT)
@@ -417,6 +431,26 @@ class ServiceFlowWindow:
         """Выбрать соседний сохранённый снимок и остановить воспроизведение."""
         self._select_step(self.step_index + direction)
 
+    def _move_incident(self, direction):
+        """Перейти на шаг сигнала, включая соседние эпизоды одного шага."""
+        panel = self.security_panel
+        candidates = self.incidents if direction > 0 else reversed(self.incidents)
+        same = [key for index, key in self.incidents if index == self.step_index]
+        for index, key in candidates:
+            if index == self.step_index and panel.selected_key in same:
+                if direction * (same.index(key) - same.index(panel.selected_key)) <= 0:
+                    continue
+            elif direction * (index - self.step_index) <= 0:
+                continue
+            panel.selected_key = key
+            panel.manual_selection = True
+            if index == self.step_index and self.paused:
+                panel.update(index)
+                self._select_alarm()
+            else:
+                self._select_step(index)
+            return
+
     def _on_key(self, event) -> None:
         if event.key in {"right", "left"}:
             self._move_step(1 if event.key == "right" else -1)
@@ -424,6 +458,8 @@ class ServiceFlowWindow:
             self._toggle_pause(event)
         elif event.key in {"home", "end"}:
             self._select_step(0 if event.key == "home" else len(self.snapshots) - 1)
+        elif event.key in {"pageup", "pagedown"}:
+            self._move_incident(1 if event.key == "pagedown" else -1)
 
     def _toggle_pause(self, _event) -> None:
         restarted = False
@@ -519,10 +555,17 @@ class ServiceFlowWindow:
             self.playback_status.set_color(GREEN)
             self.slider.poly.set_facecolor(GREEN)
 
+    @staticmethod
+    def _map_flows(snapshot):
+        flows = snapshot.get("traffic", {}).get("flows", [])
+        if "incident_forecast" in snapshot:
+            return [flow for flow in flows if not flow.get("is_attack_traffic")]
+        return flows
+
     def _render_step(self):
         self._map_background = None
         snapshot = self.snapshots[self.step_index]
-        flows = snapshot.get("traffic", {}).get("flows", [])
+        flows = self._map_flows(snapshot)
         loads = self.edge_loads[self.step_index]
         self.security_panel.update(self.step_index)
         self._render_attack_context()
@@ -533,7 +576,7 @@ class ServiceFlowWindow:
             dominant = load["applications"].most_common(1)[0][0]
             segments.append(self.edge_segments[key])
             colors.append(RED if str(dominant).startswith("ATTACK_") else FLOW_COLORS.get(dominant, AMBER))
-            widths.append(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.max_wire_bytes))
+            widths.append(0.8 + 5.2 * np.sqrt(load["wire_bytes"] / self.peak_bytes[self.step_index]))
         self.flow_lines.set_segments(segments)
         self.flow_lines.set_colors(colors)
         self.flow_lines.set_linewidths(widths)
@@ -658,7 +701,8 @@ def _draw_security_observations(ax, current, attacks):
         y = _dashboard_text(ax, 24, y + 2, alarm["kind_label"], 15, bold=True, wrap=34)
         routes = alarm["routes"]
         if routes:
-            y = _dashboard_text(ax, 24, y + 2, "Маршрут: " + " → ".join(routes[0]), 11, color=chart_style.BLUE, wrap=50)
+            label = "Путь по гипотезе · " if alarm.get("source_confirmed") is False else "Маршрут · "
+            y = _dashboard_text(ax, 24, y + 2, label + " → ".join(routes[0]), 11, color=chart_style.BLUE, wrap=50)
         elif alarm["evidence_lines"]:
             y = _dashboard_text(ax, 24, y + 2, alarm["evidence_lines"][0], 11, color=chart_style.MUTED, wrap=50)
         y += 13
@@ -855,7 +899,7 @@ def _draw_access_zones(ax, model, pos) -> None:
         )
 
 
-def _draw_labels(ax, graph, pos, *, compact=False) -> None:
+def _draw_labels(ax, graph, pos, *, compact=False, interactive=False) -> None:
     for node_id, attrs in graph.nodes(data=True):
         level = attrs.get("level")
         if level not in {"L0", "L2", "L7"}:
@@ -870,10 +914,12 @@ def _draw_labels(ax, graph, pos, *, compact=False) -> None:
                 label = textwrap.fill(label, width=14, break_long_words=False)
         elif level == "L7":
             label = "Арбитр"
+        # При перемотке не строим заново векторные контуры каждой буквы.
+        background = ({"bbox": {"facecolor": BACKGROUND, "edgecolor": "none", "pad": .3, "alpha": .85}}
+                      if interactive else {"path_effects": [withStroke(linewidth=2.2, foreground=BACKGROUND)]})
         ax.text(
             x, y + (0.65 if compact and level == "L7" else 0.34 if level == "L0" else 0.20), label, ha="center",
-            fontsize=8.5, color=TEXT, zorder=9,
-            path_effects=[withStroke(linewidth=2.2, foreground=BACKGROUND)],
+            fontsize=8.5, color=TEXT, zorder=9, **background,
         )
 
 
@@ -936,9 +982,9 @@ def _draw_legend(ax, *, static=False, compact=False, dashboard=False, applicatio
     elif compact:
         handles = [
             *flow_handles[:6], *subscriber_handles,
-            Line2D([0], [0], color=RED, lw=3), semantic_handles[7], semantic_handles[9], semantic_handles[10],
+            Line2D([0], [0], color=RED, lw=3, linestyle="--"), semantic_handles[7], semantic_handles[9], semantic_handles[10],
         ]
-        for handle, label in zip(handles[-4:], ("Атакующий поток модели", "Узел наблюдения", "Выпущен прогноз", "Резерв без потока")):
+        for handle, label in zip(handles[-4:], ("Путь по гипотезе", "Узел наблюдения", "Выпущен прогноз", "Резерв без потока")):
             handle.set_label(label)
         legend_options = {"loc": "upper left", "bbox_to_anchor": (0.0, 1.0), "ncol": 2,
                           "columnspacing": 0.9, "handlelength": 1.7, "borderaxespad": 0.0}

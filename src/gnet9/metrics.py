@@ -39,6 +39,9 @@ def prepare_state_hausdorff_reference(
 ) -> StateTensorHausdorffReference:
     """Compile the invariant ``t0`` half of the sparse state metric once."""
     records = _tensor_records(reference_tensor_state)
+    for record in records.values():
+        record["metrics"] = dict(record["metrics"])
+        record["units"] = dict(record["units"])
     record_ids = tuple(sorted(records))
     basis = tuple(_state_metric_basis(records))
     basis_index = {item: index for index, item in enumerate(basis)}
@@ -182,15 +185,12 @@ def _tensor_records(tensor_state: Mapping[str, Any]) -> dict[str, dict[str, Any]
                 object_id = f"node:{item.get('node_id')}"
             tensor_name = str(item.get("tensor_name", "tensor"))
             record_id = f"{object_id}:{tensor_name}"
-            records[record_id] = {
-                "level": str(item.get("level", level)),
-                "metrics": {
-                    str(name): float(value)
-                    for name, value in item.get("metrics", {}).items()
-                    if math.isfinite(float(value))
-                },
-                "units": {str(name): str(unit) for name, unit in item.get("units", {}).items()},
-            }
+            metrics = item.get("metrics", {})
+            # Текущий снимок уже содержит конечные числа, его словари только читаются.
+            if not all(map(math.isfinite, metrics.values())):
+                metrics = {k: v for k, v in metrics.items() if math.isfinite(v)}
+            records[record_id] = {"level": str(item.get("level", level)),
+                                  "metrics": metrics, "units": item.get("units", {})}
     return records
 
 

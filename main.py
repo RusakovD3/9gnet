@@ -4,15 +4,20 @@ import argparse
 import csv
 import json
 import secrets
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from datetime import datetime
+from time import perf_counter
 from typing import Any, TextIO
 
 from src.gnet9.attack_signatures import signature_catalog
-from src.gnet9.attacks import attack_catalog, mitre_tensor_mapping_catalog
+from src.gnet9.attacks import (
+    SCENARIO_INGRESS, SCENARIO_TARGETS, attack_catalog, mitre_tensor_mapping_catalog, validate_scenario_endpoints,
+)
 from src.gnet9.decision_dialogue import describe_incident_case, export_algorithm_dialogue
 from src.gnet9.incident_forecast import issued_incident_cases
 from src.gnet9.detection_rules import export_detection_rules
@@ -23,6 +28,7 @@ from src.gnet9.service_catalog import CODEC_CATALOG
 from src.gnet9.runtime_metrics import compact_runtime_state
 from src.gnet9.run_report import build_run_summary, write_run_summary
 from src.gnet9.topology_builder import GNetBaselineBuilder
+from src.gnet9.tensor_series import TensorSeries
 
 
 L1_MONITORING_FIELDS = [
@@ -324,7 +330,9 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
         "горизонт_последствий_с", "ожидаемые_потери_в_конце_горизонта_доля",
         "SLA_gold", "SLA_silver", "SLA_bronze", "события_сценария", "цели_сценария",
         "рекомендации_человеку", "семейство_и_механизм_событий", "доля_доставленных_обычных_пакетов",
-        "выпуски_по_инцидентам", "новые_инциденты"]
+        "выпуски_по_инцидентам", "новые_инциденты", "наблюдаемые_ID", "ID_выпусков",
+        "уточнения_техник", "окно_отсчётов", "запас_до_нарушения", "узел_границы", "показатель_границы",
+        "значение", "порог", "единица"]
     sla_by_step = {point["step_index"]: point["score"]
                    for point in dynamics.get("sla_resilience", {}).get("points", [])}
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
@@ -349,6 +357,12 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
                 count = tier.get("flow_count", 0)
                 compliant = tier.get("sla_compliant_flow_count")
                 sla_values.append(compliant / count if count and compliant is not None else "")
+            boundary = snapshot.get("failure_distance", {})
+            kind_label = {"pending": "сигнал, ожидается выпуск", "active": "наблюдение продолжается"}.get(
+                incident.get("status"))
+            if not kind_label:
+                kind_label = "; ".join(ATTACK_KIND_DISPLAY_NAMES.get(kind, "неопределённая угроза")
+                                       for kind in card["attack_kind"].split("+"))
             def yes_no(value):
                 return "да" if value is True else "нет" if value is False else ""
             writer.writerow([
@@ -357,7 +371,7 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
                 training["nominal_transitions"], "да" if training["operator_updated"] else "нет",
                 card["signals"]["hausdorff"]["value"], incident.get("status", ""),
                 incident.get("spectrum", {}).get("spectral_radius"), incident.get("lyapunov_stability_factor"),
-                koopman["lyapunov_derivative_per_second"], "; ".join(ATTACK_KIND_DISPLAY_NAMES.get(kind, "неопределённая угроза") for kind in card["attack_kind"].split("+")),
+                koopman["lyapunov_derivative_per_second"], kind_label,
                 RESPONSE_STAGE_DISPLAY_NAMES[card["response_stage"]], card["reason_ru"],
                 traffic_summary.get("normal_arrival_rate_pps", ""), traffic_summary.get("attack_arrival_rate_pps", ""),
                 (sum(v*v for v in raw) / len(raw)) ** 0.5 if raw else "",
@@ -374,6 +388,13 @@ def export_step_log(dynamics: dict[str, Any], path: Path) -> None:
                 attacks.get("legitimate_delivery_ratio", ""),
                 json.dumps([describe_incident_case(case) for case in issued_incident_cases(snapshot)], ensure_ascii=False),
                 json.dumps(incident.get("pending_cases", []), ensure_ascii=False),
+                ", ".join(incident.get("active_case_ids", [])),
+                ", ".join(c["incident_id"] for c in incident.get("cases", [])),
+                ", ".join(f"{r['incident_id']} {c.get('technique_id') or 'не определена'}"
+                          for r in incident.get("classification_updates", ())
+                          for c in r["interpretation"]["classifications"]),
+                incident.get("window", {}).get("requested"),
+                *(boundary.get(k) for k in ("distance", "node_id", "metric_id", "value", "limit", "unit")),
             ])
 
 
@@ -404,6 +425,50 @@ def _run_seed(value: str) -> int:
         raise argparse.ArgumentTypeError("Укажите целое число или random.") from exc
 
 
+def _number_prompt(label, default, minimum, maximum=None):
+    while True:
+        try:
+            number = int(input(f"{label} [{default}] > ").strip() or default)
+            if number >= minimum and (maximum is None or number <= maximum):
+                return number
+        except ValueError:
+            pass
+        print(f"Введите целое число от {minimum}" + (f" до {maximum}." if maximum is not None else "."))
+
+
+def _menu(args):
+    print("GNet9 · Enter оставляет значение в скобках. Расчёт выполняется в памяти.")
+    mode = _number_prompt("1 Норма · 2 Демонстрация · 3 По очереди · 4 С пересечениями · 5 Источник и цель", 2, 1, 5)
+    args.attacks = ("none", "overlap", "sequential", "overlap", "sequential")[mode - 1]
+    if mode == 5:
+        origin = _number_prompt("Источник · 1 Абонент · 2 Внешний вход · 3 Сам маршрутизатор C5", 1, 1, 3)
+        target = _number_prompt("Цель · 1 Абонент · 2 Маршрутизатор · 3 Сервер", 3, 1, 3)
+        args.attack_origin = ("subscriber", "external", "router_local")[origin - 1]
+        args.attack_target = ("subscriber", "router", "server")[target - 1]
+    args.intensity = "high" if mode == 2 else "medium"
+    if mode >= 3:
+        level = _number_prompt("Интенсивность · 1 Низкая · 2 Средняя · 3 Высокая", 3, 1, 3)
+        args.intensity = ("low", "medium", "high")[level - 1]
+    args.steps = _number_prompt("Число шагов после эталона", 30 if mode == 1 else 60, 2)
+    args.step_seconds = _number_prompt("Секунд на шаг", 2, 1, 10)
+    args.seed = _number_prompt("Начальное число для повтора", 44 if mode == 2 else 42, 0)
+    args.show_flows = bool(_number_prompt("Карта после расчёта · 1 Открыть · 0 Только отчёт", 1, 0, 1))
+    args.new_run = True
+
+
+def _repeat_command(args):
+    command = (f"python main.py --steps {args.steps} --step-seconds {args.step_seconds} "
+               f"--attacks {args.attacks} --intensity {args.intensity} --seed {args.seed}")
+    if args.seed != args.attack_seed:
+        command += f" --attack-seed {args.attack_seed}"
+    if args.attack_origin:
+        command += f" --attack-origin {args.attack_origin} --attack-target {args.attack_target}"
+    for flag in ("map", "tensor", "new_run"):
+        if (args.show_flows if flag == "map" else getattr(args, flag, False)):
+            command += " --" + flag.replace("_", "-")
+    return command
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     defaults = DynamicsConfig()
     parser = argparse.ArgumentParser(
@@ -416,6 +481,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help=f"Длительность шага от 1 до 10 целых секунд (по умолчанию {defaults.step_seconds}).")
     parser.add_argument("--attacks", choices=ATTACK_MODE_LABELS,
                         help="none — без атак (по умолчанию), sequential — по очереди, overlap — могут пересекаться.")
+    parser.add_argument("--attack-origin", choices=SCENARIO_INGRESS,
+                        help="Источник модельной нагрузки — абонент, внешний узел или сам пограничный маршрутизатор.")
+    parser.add_argument("--attack-target", choices=SCENARIO_TARGETS,
+                        help="Цель воздействия: абонент, маршрутизатор или сервер. Укажите вместе с --attack-origin.")
     parser.add_argument("--intensity", choices=INTENSITY_LABELS,
                         help="Частота и сила атак: low — низкая, medium — средняя (по умолчанию), high — высокая.")
     parser.add_argument("--show-flows", action="store_true",
@@ -425,19 +494,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "Значение random выбирает новое число и выводит его для повтора.")
     parser.add_argument("--attack-seed", type=int, metavar="N",
                         help="Задать отдельное начальное число только для сценария атак.")
+    for flag, help_text in (
+        ("--menu", "Пошаговый выбор опыта и отдельная папка каждого запуска."),
+        ("--map", "Открыть карту после расчёта с выбранными параметрами опыта."),
+        ("--new-run", "Записать результат в новую папку внутри outputs/."),
+        ("--tensor", "Сохранить разреженный тензор пяти измерений в tensor.npz и проверить чтение."),
+    ):
+        parser.add_argument(flag, action="store_true", default=argparse.SUPPRESS, help=help_text)
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if getattr(args, "menu", False):
+        if set(argv) - {"--menu", "--new-run", "--tensor"}:
+            parser.error("В режиме --menu параметры опыта выбираются через меню. Допустимы --tensor и --new-run.")
+        try:
+            _menu(args)
+        except (EOFError, KeyboardInterrupt):
+            parser.exit(0, "Расчёт отменён.\n")
     if args.attack_seed is None:
         args.attack_seed = args.seed
     if args.steps is None:
         args.steps = 60 if args.show_flows else defaults.step_count
     if args.attacks is None:
-        args.attacks = "overlap" if args.show_flows else defaults.attack_scenario
+        if args.attack_origin:
+            args.attacks = "sequential"
+        else:
+            args.attacks = "overlap" if args.show_flows else defaults.attack_scenario
+    try:
+        validate_scenario_endpoints(args.attacks, args.attack_origin, args.attack_target)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.intensity is None:
         args.intensity = "high" if args.show_flows else defaults.attack_intensity
     if args.steps < 2:
         parser.error("--steps должно быть целым числом не меньше 2")
     if not 1 <= args.step_seconds <= 10:
         parser.error("--step-seconds должно быть целым числом от 1 до 10")
+    if getattr(args, "map", False):
+        args.show_flows = True
     return args
 
 
@@ -459,28 +552,51 @@ def main() -> None:
     args = parse_args()
     project_root = Path(__file__).resolve().parent
     output_dir = project_root / "output"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "new_run", False):
+        output_dir = project_root / "outputs" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + f"-{args.seed}")
+    output_dir.mkdir(parents=True, exist_ok=not getattr(args, "new_run", False))
+    started = perf_counter()
+    print(f"Продолжительность опыта — {args.step_seconds * args.steps} с. Результаты — {output_dir}")
+    print(f"Повторить опыт — {_repeat_command(args)}")
     mode = ATTACK_MODE_LABELS[args.attacks]
     if args.attacks != "none":
         mode += f", интенсивность — {INTENSITY_LABELS[args.intensity]}"
     print(f"Расчёт сети · {mode} · число шагов — {args.steps}, длительность шага — {args.step_seconds} с.", flush=True)
-    print(f"Seed нормального трафика: {args.seed}. Seed сценария атак: {args.attack_seed}.", flush=True)
+    print(f"Начальные числа · трафик {args.seed} · сценарий {args.attack_seed}.", flush=True)
     config = DynamicsConfig(
         step_count=args.steps, step_seconds=args.step_seconds,
         attack_scenario=args.attacks, attack_intensity=args.intensity,
+        attack_origin=args.attack_origin, attack_target=args.attack_target,
         normal_traffic_seed=args.seed, attack_seed=args.attack_seed,
         snapshot_detail="summary", packet_detail="flows" if args.show_flows else "summary",
     )
     model = GNetBaselineBuilder(d0sl_policy_path=project_root / "policies" / "l1_policies.d0sl").build()
+    recorder = TensorSeries(model) if getattr(args, "tensor", False) else None
     dynamics = simulate_stationary_dynamics(model, config, compact_traffic_history=not args.show_flows,
+                                            tensor_recorder=recorder,
                                             detailed_flow_analysis=False)
     summary = build_run_summary(dynamics)
+    if recorder is not None:
+        summary["files"]["tensor"] = "tensor.npz"
+        summary["tensor"] = recorder.save(output_dir / "tensor.npz")
+        print(f"Тензор проверен. Число снимков — {len(recorder.times)}. Файл — {output_dir / 'tensor.npz'}")
     rules_by_incident = _write_reports(model, dynamics, summary, output_dir)
     print("Сохраняю графики и карту сети…", flush=True)
     charts = _export_charts(model, dynamics, output_dir, summary["consequence_forecast"]["records"])
     for name in ("network_dynamics.json", "algorithm_dialogue.json", "algorithm_dialogue.md"):
         (output_dir / name).unlink(missing_ok=True)
-    print(f"Обучение: принято исправных переходов — {dynamics['training_summary']['nominal_transitions']}.")
+    print(f"Для обучения принято исправных переходов — {dynamics['training_summary']['nominal_transitions']}.")
+    prediction = summary["consequence_forecast"]
+    pending = len(prediction["pending_cases_at_end"])
+    print(f"Сигналов — {pending + prediction['issued_count']}. Прогнозов — {prediction['issued_count']}. "
+          f"Ожидают следующего шага — {pending}.")
+    horizons = sorted(prediction["by_horizon_seconds"], key=float)
+    for h in dict.fromkeys(horizons[:1] + horizons[-1:]):
+        gold = prediction["by_horizon_seconds"][h]["metrics"].get("OBS.gold_sla_compliance_ratio", {})
+        if gold.get("count"):
+            print(f"Gold через {h} с · средняя ошибка {100*gold['mae']:.2f} п. п., "
+                  f"перенос последнего замера {100*gold['persistence_mae']:.2f} п. п. ({gold['count']} пар).")
+    print(f"Расчёт и запись заняли {perf_counter() - started:.2f} с.")
     print(f"Отчёт — {output_dir / 'run_summary.md'}")
     print(f"Журнал — {output_dir / 'step_log.csv'}")
     print(f"План действий оператора — {output_dir / 'detection_rules' / 'soc_playbook.md'}")

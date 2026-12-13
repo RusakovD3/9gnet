@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from copy import deepcopy
+from operator import itemgetter
 from typing import Any
 
+from .source_origin import format_origin
 from .attacks import MITRE_TACTICS_BY_TECHNIQUE
 from .chart_style import AMBER, BLUE, GREEN, MUTED, PURPLE, RED
 from .constants import ATTACK_KIND_DISPLAY_NAMES
@@ -66,25 +69,31 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
     Например, признак в t=2 и воздействие в t=4 дают first_seen_seconds=2.
     Будущие снимки и расписание событий не читаются; входы не изменяются.
     """
-    if not snapshots or not 0 <= step_index < len(snapshots):
-        raise ValueError("Нужен существующий индекс снимка")
-    current = snapshots[step_index]
-    recommendation = deepcopy(current.get("arbitrator", {}).get("recommendation", {}))
-    severity = _severity(current)
-    records: dict[str, dict[str, Any]] = {}
-    current_keys: set[str] = set()
-    for index in range(step_index + 1):
-        snapshot = snapshots[index]
-        previous_keys = current_keys
-        current_keys = set()
+    return SecurityTimeline(snapshots).dashboard(step_index)
+
+
+class SecurityTimeline:
+    """Индекс изменений по эпизодам. Новый снимок разбирается один раз при просмотре."""
+
+    def __init__(self, snapshots):
+        self.snapshots = snapshots
+        self.changes = {}
+        self.measurements = {}
+        self.previous = []
+        self.next_index = 0
+
+    def _append(self, index):
+        snapshot = self.snapshots[index]
         now = float(snapshot.get("time_seconds", 0.0))
+        self.measurements[snapshot.get("step_index"), now] = index
         if "incident_forecast" in snapshot:
-            alarms_on_step = _incident_alarms(snapshot, [records[key] for key in sorted(previous_keys)])
+            alarms_on_step = _incident_alarms(snapshot, self.previous)
         else:
             alarms_on_step = _snapshot_alarms(snapshot)
         for alarm in alarms_on_step:
             key = alarm["key"]
-            previous = records.get(key)
+            changes = self.changes.setdefault(key, [])
+            previous = changes[-1][1] if changes else None
             alarm["first_seen_seconds"] = previous["first_seen_seconds"] if previous else now
             alarm["last_seen_seconds"] = now
             if alarm["phase"] == "history" and previous:
@@ -109,11 +118,73 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
             alarm["_delivery_seen"] = bool(
                 alarm["_delivery_seen"] or previous and previous.get("_delivery_seen")
             )
+            changes.append((index, alarm))
+        self.previous = alarms_on_step
+        self.next_index = index + 1
+
+    def dashboard(self, index):
+        if not 0 <= index < len(self.snapshots):
+            raise ValueError("Нужен существующий индекс снимка")
+        for i in range(self.next_index, index + 1):
+            self._append(i)
+        current = self.snapshots[index]
+        records, current_keys = {}, set()
+        for key, changes in self.changes.items():
+            end = bisect_right(changes, index, key=itemgetter(0))
+            if not end:
+                continue
+            last, alarm = changes[end - 1]
             records[key] = alarm
-            current_keys.add(key)
+            if last == index:
+                current_keys.add(key)
+        return _dashboard(current, records, current_keys, self, index)
+
+    def reading(self, index, target, metric, step, time):
+        found = self.measurements.get((step, time))
+        if found is None or found > index:
+            return {}
+        rows = self.snapshots[found].get("target_objective_observations", {}).get(target, ())
+        return next((row for row in rows if _metric_key(row) == _metric_key(metric)), {})
+
+
+def _metric_key(row):
+    return row.get("metric_id"), row.get("client_node"), row.get("server_node"), row.get("service")
+
+
+def _telemetry(current, alarm, timeline, index):
+    """Один и тот же критерий для сигнала, выпуска и доступных точек прогноза."""
+    target = alarm["target_id"]
+    step, now = current.get("step_index"), current.get("time_seconds")
+    metric = alarm.get("_metric") or {"metric_id": "target_resource_utilization_percent"}
+    live = timeline.reading(index, target, metric, step, now)
+    forecast = []
+    predicted = None
+    for point in metric.get("forecast", ()):
+        future_step, time = point["target_step"], point["target_time_seconds"]
+        due = step is not None and now is not None and future_step <= step and time <= now
+        measured = timeline.reading(index, target, metric, future_step, time) if due else {}
+        if (future_step, time) == (step, now):
+            predicted = point["predicted_value"]
+        forecast.append({"target_step": future_step, "target_time_seconds": time, "due": due,
+                         "predicted_value": point["predicted_value"], "observed_value": measured.get("observed_value")})
+    detected = timeline.reading(index, target, metric, alarm.get("detected_step"), alarm["first_seen_seconds"])
+    return {"step_index": step, "time_seconds": now, "metric_id": metric["metric_id"],
+            "label_ru": metric.get("label_ru", "Загрузка ресурса цели"), "unit": metric.get("unit", "%"),
+            "observed_value": live.get("observed_value"), "compliant": live.get("compliant"),
+            "threshold": live.get("threshold"), "issue_threshold": metric.get("threshold"),
+            "comparison": metric.get("comparison"), "detected_value": detected.get("observed_value"),
+            "issued_value": metric.get("observed_value"), "predicted_value": predicted,
+            "first_forecast_breach_seconds": metric.get("first_forecast_breach_seconds"), "forecast": forecast}
+
+
+def _dashboard(current, records, current_keys, timeline, index):
+    recommendation = deepcopy(current.get("arbitrator", {}).get("recommendation", {}))
+    severity = _severity(current)
     alarms = []
     for key, record in records.items():
-        alarm = deepcopy(record)
+        alarm = {**record, "evidence_lines": list(record["evidence_lines"])}
+        if "incident_id" in alarm:
+            alarm["telemetry"] = _telemetry(current, alarm, timeline, index)
         if key not in current_keys:
             alarm["phase"] = "history"
             alarm["severity"] = "info"
@@ -128,7 +199,7 @@ def build_security_dashboard(snapshots: list[dict[str, Any]], step_index: int) -
         alarm["chain"] = _local_chain(alarm)
         if "classic_chain" not in alarm:
             alarm["classic_chain"] = _classic_chain(alarm)
-        alarms.append({key: value for key, value in alarm.items() if not key.startswith("_")})
+        alarms.append(deepcopy({key: value for key, value in alarm.items() if not key.startswith("_")}))
     level_order = list(LEVEL_LABELS)
     alarms.sort(key=lambda alarm: (
         alarm["phase"] == "history", level_order.index(alarm["severity"]),
@@ -194,11 +265,22 @@ def _incident_alarms(snapshot, previous):
             for target in case["target_ids"]:
                 alarm = _pending_alarm(f"{case['incident_id']}:{target}", target, severity)
                 alarm["incident_id"] = case["incident_id"]
+                alarm["detected_step"] = case.get("detected_step", snapshot.get("step_index"))
                 alarm["recommendation"] = {}
                 result.append(alarm)
         keys = {alarm["key"] for alarm in result}
         result.extend({**alarm, "severity": severity, "phase_label": "Наблюдение продолжается"}
                       for alarm in previous if alarm.get("incident_id") in active and alarm["key"] not in keys)
+        # Уточнение техники не заменяет план и прогноз, выпущенные ранее.
+        reviews = {(update["incident_id"], row["target_id"]): row
+                   for update in incident.get("classification_updates", ())
+                   if (update["step_index"], update["time_seconds"]) == (snapshot["step_index"], snapshot["time_seconds"])
+                   for row in update["interpretation"]["classifications"]}
+        for alarm in result:
+            row = reviews.get((alarm["incident_id"], alarm["target_id"]))
+            if row and alarm.get("issued_step") is not None:
+                alarm["latest_review"] = {"time_seconds": snapshot["time_seconds"], "kind": row["kind"],
+                                          "technique_id": row.get("technique_id")}
         return result
 
     # Старые снимки связывали выпуски только по шагу и цели.
@@ -226,6 +308,7 @@ def _pending_alarm(key, target, severity):
     alarm = _base_alarm(key, target, "unknown_degradation_or_attack", "active", severity,
                         [], [], ["Датчик зарегистрировал отклонение."], [])
     alarm["phase_label"] = "Сигнал обнаружен"
+    alarm["kind_label"] = "Ожидается повторное наблюдение"
     return alarm
 
 
@@ -240,14 +323,54 @@ def _issued_alarm(case, target, severity, *, key=None, readings=None):
         alarm.update(kind=kind, kind_label=KIND_LABELS.get(kind, ATTACK_KIND_DISPLAY_NAMES.get(kind, kind)),
                      color=ATTACK_COLORS.get(kind, MUTED))
     alarm["phase_label"] = "Прогноз последствий"
-    if "incident_id" in case:
-        alarm.update(incident_id=case["incident_id"], recommendation=case.get("recommendation", {}),
-                     issued_step=case.get("issued_step"))
     evidence = []
+    if "incident_id" in case:
+        rec = case.get("recommendation", {})
+        game = case.get("game_theory", {})
+        action = rec.get("action") or game.get("recommended_action")
+        cost = game.get("economics", {}).get("costs_by_action", {}).get(action, {})
+        alarm.update(incident_id=case["incident_id"], recommendation=rec, cost=cost,
+                     detected_step=case.get("detected_step"), issued_step=case.get("issued_step"),
+                     issued_time_seconds=case.get("issued_time_seconds"))
+        for obj in case.get("target_objectives", ()):
+            if obj["target_id"] != target:
+                continue
+            alarm["level"] = obj.get("level")
+            rows = obj.get("criteria", ())
+            # На узлах показываем ресурс цели. Для абонента сначала берём
+            # нарушенное требование, затем первое ожидаемое нарушение.
+            alarm["_metric"] = min(rows, key=lambda r: (
+                r["metric_id"] != "target_resource_utilization_percent",
+                r.get("compliant") is not False,
+                r.get("first_forecast_breach_seconds") if r.get("first_forecast_breach_seconds") is not None else float("inf"),
+                r.get("observed_value") is None), default=None)
+            deps = obj.get("dependencies", [])
+            if deps:
+                alarm["dependent_flow_count"] = sum(d["flow_count"] for d in deps)
+                alarm["dependent_gold_count"] = sum(d["flow_count"] for d in deps if d["grade"] == "gold")
+            for row in rows:
+                value = row.get("observed_value")
+                if value is not None:
+                    evidence.append(f"При выпуске · {row['label_ru']} — {metric_value(value, row['unit'])}")
     if case.get("ambiguous_observation"):
         evidence.append("Несколько показаний одного канала. Связь с отдельным воздействием неоднозначна.")
     for row in readings:
+        if row.get("level"):
+            alarm["level"] = row["level"]
         evidence.append(f"Датчик {target} · {row.get('level') or 'уровень неизвестен'}")
+        origin = row.get("origin_hypothesis")
+        if origin:
+            evidence.append(format_origin(row))
+            for path in origin.get("observed_paths", [origin["observed_path"]]):
+                if len(path) < 2 or path[-1] != target or path in alarm["routes"]:
+                    continue
+                alarm["routes"].append(list(path))
+                alarm["source_confirmed"] = False
+                if origin.get("origin") != "unknown" and path[0] not in alarm["source_ids"]:
+                    alarm["source_ids"].append(path[0])
+            for port in (*origin.get("ports", ()), *origin.get("subscriber_ports", ())):
+                evidence.append(f"{port['from']} → {port['to']} · пак/с · эталон {port['t0_pps']:g} · "
+                                f"сигнал {port['alarm_pps']:g} · выпуск {port['issue_pps']:g}")
         queue = row.get("queue_evidence", {})
         if "mean_queue_packets" in queue:
             evidence.append(f"Средняя очередь Геленбе {queue['mean_queue_packets']:.3g} пак.")
@@ -263,6 +386,16 @@ def _issued_alarm(case, target, severity, *, key=None, readings=None):
         and (stage["status"] == "unknown" or stage.get("technique_id") in techniques)
     ]
     return alarm
+
+
+def metric_value(value, unit):
+    if value is None:
+        return "Нет замера"
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    suffix = {"ratio": "доля", "ms": "мс", "kbit/s": "кбит/с", "s": "с",
+              "errors/s": "ош./с", "processes": "процессов", "bool": ""}.get(unit, unit)
+    return f"{value:.4g}".replace(".", ",") + (suffix if suffix == "%" else f" {suffix}".rstrip())
 
 
 def _snapshot_alarms(snapshot):
@@ -289,7 +422,12 @@ def _snapshot_alarms(snapshot):
         if match:
             evidence.append(f"Совпадение с числовой строкой стенда: {match['margin_ratio']:g} от порога.")
         sources = event.get("ingress_nodes", [])
-        if kind == "ddos" and event.get("external_response_ingress_nodes"):
+        if event.get("scenario_origin") == "external":
+            peer = event.get("scenario_source_id")
+            if sources:
+                evidence.append("Вход в сеть оператора через " + ", ".join(sources))
+            sources = [peer] if peer else []
+        elif kind == "ddos" and event.get("external_response_ingress_nodes"):
             # У отражения инициаторы запросов и входящие ответы — разные
             # участки. Цветной путь routes показывает именно ответы к цели.
             sources = event["external_response_ingress_nodes"]

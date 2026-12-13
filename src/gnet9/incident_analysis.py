@@ -6,7 +6,8 @@ import math
 from collections import Counter, defaultdict
 
 from .attack_signatures import (
-    FEATURE_GROUPS, POWER_CONTROL_THRESHOLD, SIGNATURE_COLUMNS, TECHNIQUE_BY_KIND, flood_fields, match_attack_signature,
+    FEATURE_GROUPS, LAG_WEIGHTS, MITRE_OBSERVATION_WINDOWS, POWER_FIELDS, POWER_MASKS, POWER_NOMINAL,
+    SIGNATURE_COLUMNS, TECHNIQUE_BY_KIND, flood_fields, match_attack_signature,
 )
 from .attacks import MITRE_TACTICS_BY_TECHNIQUE
 
@@ -14,7 +15,7 @@ from .attacks import MITRE_TACTICS_BY_TECHNIQUE
 QUEUE_FIELDS = ("mean_queue_packets", "mean_delay_ms", "utilization_ratio")
 SENSOR_FIELDS = (set(SIGNATURE_COLUMNS) | {
     name for alternatives in FEATURE_GROUPS.values() for group in alternatives for name in group
-} | {"power_control_anomaly_ratio", "power_voltage_sag_ratio"}) - {
+} | POWER_FIELDS | {"dns_response_ratio"}) - {
     "power_observation_ratio", "channel_volume_threshold_exceeded", "inferred_attempt_rate_per_account_per_second",
 }
 QUEUE_TECHNIQUES = {"T1498.001", "T1498.002", "T1499.001", "T1499.002", "T1499.003"}
@@ -28,7 +29,7 @@ CHAIN_STAGES = {
     "installation": ("Установка", set()),
     "command_control": ("Командование и управление", set()),
     "actions_on_objectives": ("Действия для достижения цели",
-                              QUEUE_TECHNIQUES | {"T1041", "T1464", "T0831"}),
+                              QUEUE_TECHNIQUES | {"T1041", "T1464"} | set(POWER_MASKS)),
 }
 
 
@@ -54,8 +55,8 @@ def distinct_sensor_readings(observations):
 
 
 def observation_channel(target, signals):
-    """Различить каналы по месту измерения и наблюдаемым ненулевым признакам."""
-    return str(target), tuple(sorted(key for key, value in signals.items() if value > 0))
+    """Место и признаки датчика. Нулевое состояние питания тоже является измерением."""
+    return str(target), tuple(sorted(key for key, value in signals.items() if value > 0 or key in POWER_NOMINAL))
 
 
 def observed_node_metrics(runtime_state, targets):
@@ -105,32 +106,51 @@ def refresh_incident_evidence(evidence, observations, runtime_state, model, *, s
         key = channel(old)
         candidates = by_channel[key]
         if old_counts[key] == 1 and len(candidates) == 1 and old["step_index"] == step_index - 1:
-            result.append({**candidates[0], "previous_signals": old["signals"]})
+            result.append({**candidates[0], "previous_signals": old["signals"],
+                           "previous_queue_evidence": old["queue_evidence"]})
         else:
             result.append(old)
     return result
 
 
+def _queue_terms(technique, queues, step_seconds, spectral_radius):
+    """Поэлементно умножить q/(q+1 пакет) на маску лагов, пропуски исключить.
+
+    q >= 0 в пакетах. При одном замере q=1 и радиусе 0,8 вклад равен 0,10.
+    """
+    if technique not in QUEUE_TECHNIQUES:
+        return []
+    window = MITRE_OBSERVATION_WINDOWS.get(technique, (math.inf,))[0]
+    samples = [(weight, queue.get("mean_queue_packets"))
+               for lag, (weight, queue) in enumerate(zip(LAG_WEIGHTS, queues)) if lag * step_seconds <= window]
+    total = math.fsum(weight for weight, q in samples if q is not None)
+    if not total:
+        return []
+    scale = .25 * min(1., spectral_radius) / total
+    return [scale * weight * (q / (1. + q)) if q is not None else 0. for weight, q in samples]
+
+
 def _classify(row, step_seconds, spectral_radius):
-    signals, queue = row["signals"], row["queue_evidence"]
-    history = [row["previous_signals"]] if "previous_signals" in row else []
+    row = row.copy()
+    previous = row.pop("_history", ())
+    history = [item["signals"] for item in previous]
+    queues = [row["queue_evidence"], *(item["queue_evidence"] for item in previous)]
+    if "previous_signals" in row:
+        history.append(row["previous_signals"])
+        queues.append(row.get("previous_queue_evidence", {}))
+    signals = row["signals"]
     match = match_attack_signature(signals, history=history, step_seconds=step_seconds) or {}
     matching_kinds = match.get("matching_kinds", [])
     scores = dict(match.get("weighted_technique_scores", {}))
-    if "power_attack" in matching_kinds and signals.get("power_control_anomaly_ratio", 0) >= POWER_CONTROL_THRESHOLD:
-        scores["T0831"] = min(1.0, signals["power_control_anomaly_ratio"] / (2 * POWER_CONTROL_THRESHOLD))
-    # q/(q+1 пакет) — насыщаемая мера длины очереди. За один шаг её вклад
-    # дисконтирует ограниченный спектральный радиус используемого оператора.
-    # При q=1 и радиусе 0,8 вес очереди для перегрузки равен 0,10.
-    q = queue.get("mean_queue_packets", 0.0)
-    queue_weight = 0.25 * min(1.0, spectral_radius) * (q / (1.0 + q))
     weights = {"unknown": 1.0}
     mask_weights = {}
+    terms = {}
     for technique, score in scores.items():
-        weight = queue_weight if technique in QUEUE_TECHNIQUES else 0.0
+        queue_terms = _queue_terms(technique, queues, step_seconds, spectral_radius)
+        weight = math.fsum(queue_terms)
         mask_weights[technique] = {"sensor": 1.0 - weight, "queue": weight}
-        # Адамарово произведение (веса × признаки); суммируются две координаты.
-        support = (1.0 - weight) * score + weight
+        terms[technique] = {"sensor": (1.0 - weight) * score, "queue": queue_terms}
+        support = terms[technique]["sensor"] + weight
         # Заданные отношения правдоподобия [1/4, 4], одинаковые априорные веса.
         weights[technique] = (1.0 + 3.0 * support) / (1.0 + 3.0 * (1.0 - support))
     # Общий всплеск пакетов объясним также отражением, SYN или нагрузкой на
@@ -145,7 +165,7 @@ def _classify(row, step_seconds, spectral_radius):
     if winner is not None and weights[winner] <= max(value for key, value in weights.items() if key != winner):
         winner = None
     kind = "unknown_degradation_or_attack"
-    if winner == "T0831":
+    if winner in POWER_MASKS:
         kind = "power_attack"
     elif winner:
         kind = next(k for k in matching_kinds if TECHNIQUE_BY_KIND.get(k) == winner)
@@ -153,8 +173,9 @@ def _classify(row, step_seconds, spectral_radius):
         kind = match["kind"]
     return {
         **row, "kind": kind, "technique_id": winner, "mitre_technique_candidates": candidates,
-        **flood_fields(kind, signals.get("observed_ingress_count", 0.0)),
-        "technique_probabilities": probabilities, "hadamard_weights": mask_weights,
+        **flood_fields(kind, signals.get("observed_ingress_count", 0.0), signals.get("dns_response_ratio", 0.)),
+        "technique_probabilities": probabilities, "hadamard_weights": mask_weights, "hadamard_terms": terms,
+        "observation_count": len(history) + 1, "observed_values": match.get("observed_values", {}),
         "sensor_signature_kind": match.get("kind"), "sensor_mask_scores": scores,
         "mitre_tactic_id": MITRE_TACTICS_BY_TECHNIQUE.get(winner),
     }
@@ -169,9 +190,13 @@ def interpret_incident(evidence, *, step_seconds, spectral_radius):
     for stage, (label, techniques) in CHAIN_STAGES.items():
         for row in rows:
             if row["technique_id"] in techniques:
+                levels = [row["level"]] if row["level"] else []
+                if row["technique_id"] in POWER_MASKS and "L6" not in levels:
+                    levels.append("L6")
                 chain.append({
                     "stage": stage, "label_ru": label, "status": "hypothesis",
                     "step_index": row["step_index"], "level": row["level"],
+                    "evidence_levels": levels,
                     "target_id": row["target_id"], "technique_id": row["technique_id"],
                     "observed_values": row["signals"],
                 })

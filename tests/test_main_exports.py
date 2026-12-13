@@ -301,7 +301,18 @@ def test_yara_rule_matches_only_the_benign_fixture_and_clears_on_rerun(tmp_path:
         "status": "issued", "detected_step": 1, "issued_step": 2, "target_ids": ["M1_01"],
         "horizons": [], "interpretation": {"classifications": [
             {"target_id": "M1_01", "kind": "user_execution", "technique_id": "T1204"}]}}}
-    export_detection_rules(None, [snapshot], tmp_path)
+    from src.gnet9.detection_rules import USER_EXECUTION_FIXTURE
+
+    def marker(target, text):
+        return {"sensor_node_id": target, "sample_text": text}
+
+    snapshot["attacks"] = {"endpoint_file_observations": [
+        marker("other", USER_EXECUTION_FIXTURE), marker("M1_01", "unrelated")]}
+    future = {"step_index": 3, "attacks": {"endpoint_file_observations": [marker("M1_01", USER_EXECUTION_FIXTURE)]}}
+    export_detection_rules(None, [snapshot, future], tmp_path)
+    assert not (tmp_path / "gnet9.yar").exists()
+    detected = {"step_index": 1, "attacks": {"endpoint_file_observations": [marker("M1_01", USER_EXECUTION_FIXTURE)]}}
+    export_detection_rules(None, [detected, snapshot], tmp_path)
 
     report = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
     yara = report["yara"]
@@ -342,7 +353,8 @@ def test_cli_accepts_short_runs_and_step_duration_boundaries(seconds, mode):
 
 def test_cli_defaults():
     assert vars(parse_args([])) == {"steps": 30, "step_seconds": 2, "attacks": "none", "intensity": "medium",
-                                    "show_flows": False, "seed": 42, "attack_seed": 42}
+                                    "show_flows": False, "seed": 42, "attack_seed": 42,
+                                    "attack_origin": None, "attack_target": None}
 
 
 def test_random_seed_is_resolved_once_and_can_be_replayed(monkeypatch):
@@ -384,3 +396,17 @@ def test_show_flows_defaults_to_demo_and_accepts_explicit_overrides():
     assert (demo.steps, demo.step_seconds, demo.attacks, demo.intensity) == (60, 2, "overlap", "high")
     manual = parse_args(["--attacks", "none", "--steps", "4", "--show-flows", "--intensity", "low"])
     assert (manual.steps, manual.attacks, manual.intensity) == (4, "none", "low")
+
+
+@pytest.mark.parametrize("args", [
+    ["--attack-origin", "external"], ["--attack-target", "server"],
+    ["--attack-origin", "external", "--attack-target", "router", "--attacks", "none"],
+])
+def test_cli_rejects_incomplete_or_inactive_targeted_scenario(args):
+    with pytest.raises(SystemExit):
+        parse_args(args)
+
+
+def test_cli_targeted_scenario_uses_sequential_schedule_by_default():
+    args = parse_args(["--attack-origin", "subscriber", "--attack-target", "router"])
+    assert (args.attack_origin, args.attack_target, args.attacks) == ("subscriber", "router", "sequential")

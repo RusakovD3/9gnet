@@ -5,15 +5,17 @@ import json
 from pathlib import Path
 from uuid import NAMESPACE_OID, uuid5
 
-from .attacks import AttackKind, MITRE_TENSOR_MAPPINGS
+from .attacks import AttackKind, MITRE_TENSOR_MAPPINGS, USER_EXECUTION_FIXTURE
 from .constants import ATTACK_KIND_DISPLAY_NAMES
+from .decision_dialogue import describe_defense_cost, format_defense_options
 from .incident_forecast import issued_incident_cases
+from .target_objectives import format_target_objective
+from .source_origin import format_origin
 
 
 CLASSIFICATION_SOURCE = "incident_sensor_hypothesis"
 # Иллюстративный порог локального правила, SYN-пакетов к одному адресу за секунду.
 DEMO_SYN_THRESHOLD_PPS = 100
-USER_EXECUTION_FIXTURE = "GNET9_SYNTHETIC_USER_EXECUTION\ntechnique_id=T1204\n"
 
 
 def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[dict]]:
@@ -26,7 +28,17 @@ def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[
     has_user_execution_fixture = False
     cases = []
     pending = []
+    last_fixture_step = {}
+    updates = []
     for snapshot in snapshots:
+        for update in snapshot.get("incident_forecast", {}).get("classification_updates", ()):
+            updates.append({"incident_id": update["incident_id"],
+                "step": update["step_index"], "time_seconds": update["time_seconds"],
+                "techniques": [r.get("technique_id") for r in update["interpretation"]["classifications"]]})
+        step = snapshot.get("step_index")
+        for sample in snapshot.get("attacks", {}).get("endpoint_file_observations", ()):
+            if step is not None and sample.get("sample_text") == USER_EXECUTION_FIXTURE:
+                last_fixture_step[sample["sensor_node_id"]] = step
         pending = snapshot.get("incident_forecast", {}).get("pending_cases", [])
         for incident in issued_incident_cases(snapshot):
             position = {k: incident.get(k) for k in ("incident_id", "detected_step", "detected_time_seconds",
@@ -35,10 +47,12 @@ def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[
             recommendation = incident.get("recommendation", {})
             rules = []
             cases.append({**position, "target_ids": incident["target_ids"],
+                          "sla_observation": recommendation.get("sla_observation", {}),
                           "primary_action_ru": recommendation.get("primary_action_ru"),
                           "steps_ru": recommendation.get("steps_ru", []), "rules": rules,
                           "expected_consequences": incident["horizons"],
                           "metric_scope": incident.get("metric_scope"),
+                          "target_objectives": incident.get("target_objectives", []),
                           "ambiguous_observation": incident.get("ambiguous_observation", False),
                           "forcing_assumption": incident.get("forcing_assumption"),
                           "target_utilization_ids": incident.get("target_utilization_ids"),
@@ -57,6 +71,7 @@ def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[
                 kind = row.get("kind")
                 technique = row.get("technique_id")
                 observations.append({**position, "classification_source": CLASSIFICATION_SOURCE,
+                                     "origin_hypothesis": row.get("origin_hypothesis"),
                                      "ambiguous_observation": incident.get("ambiguous_observation", False),
                                      "target_id": target, "level": row.get("level"), "attack_kind": kind,
                                      "technique_id": technique, "technique_probabilities": row.get("technique_probabilities", {})})
@@ -70,10 +85,12 @@ def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[
                     sigma_selectors.add(selector)
                     rules.append({"format": "Sigma", "file": "gnet9.yml", "id": _sigma_id(*selector),
                                   "target_id": target})
-                if kind == AttackKind.USER_EXECUTION.value and technique == "T1204":
+                fixture_step = last_fixture_step.get(target)
+                if (kind == AttackKind.USER_EXECUTION.value and technique == "T1204" and fixture_step is not None
+                        and fixture_step in (position["detected_step"], position["issued_step"])):
                     has_user_execution_fixture = True
                     rules.append({"format": "YARA", "file": "gnet9.yar", "id": "gnet9_synthetic_user_execution",
-                                  "sample": "user_execution_fixture.txt", "target_id": target})
+                                  "sample": "user_execution_fixture.txt", "sample_step": fixture_step, "target_id": target})
                 if kind == AttackKind.SYN_FLOOD.value and technique == "T1499.001" and model is not None:
                     address = model.graph.nodes[target].get("ip_address") if target in model.graph else None
                     if address:
@@ -85,7 +102,7 @@ def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[
                 "reading_guide_ru": "План для оператора — soc_playbook.md. Найдите эпизод по incident_id. "
                                    "steps_ru перечисляет действия, rules — связанные правила. "
                                    "expected_consequences содержит прогноз на момент его выдачи.",
-                "incidents": cases,
+                "incidents": cases, "classification_updates": updates,
                 "pending_cases_at_end": pending}
     (directory / "soc_playbook.json").write_text(json.dumps(playbook, ensure_ascii=False, indent=2,
                                                            allow_nan=False) + "\n", encoding="utf-8")
@@ -131,11 +148,14 @@ def export_detection_rules(model, snapshots, directory: Path) -> dict[str, list[
         },
     }
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    (directory / "soc_playbook.md").write_text(_operator_playbook(cases, pending), encoding="utf-8")
+    (directory / "soc_playbook.md").write_text(_operator_playbook(cases, pending, updates), encoding="utf-8")
     return {case["incident_id"]: case["rules"] for case in cases}
 
 
-def _operator_playbook(cases, pending):
+def _operator_playbook(cases, pending, updates):
+    by_incident = {}
+    for update in updates:
+        by_incident.setdefault(update["incident_id"], []).append(update)
     lines = ["# План действий по инцидентам", "",
              "SOC — центр мониторинга безопасности. Решение принимает оператор. "
              "Каждая карточка содержит рекомендации, выданные в момент прогноза.", "",
@@ -144,12 +164,22 @@ def _operator_playbook(cases, pending):
              "Sigma ищет запись по признакам в журнале GNet9. YARA проверяет учебный файл-маркер. "
              "Suricata описывает сетевое оповещение для наблюдаемого адреса. "
              "В карточке перечислены только сформированные правила.", ""]
+    if cases:
+        lines += ["**Сигнал n → проверка на n+1 → прогноз → решение человека → сверка с замерами**", "",
+                  "Сначала проверьте услуги Gold, затем Silver и Bronze. Уточнения датчиков показаны "
+                  "со временем наблюдения и сохраняют исходную гипотезу выпуска.", "",
+                  "| Эпизод | Цель | Сигнал → выпуск, с | Техника при выпуске |", "|---|---|---:|---|"]
+        for case in cases:
+            tech = ", ".join(r.get("technique_id") or "не определена" for r in case["classifications"])
+            lines.append(f"| [{case['incident_id']}](#{case['incident_id']}) | {', '.join(case['target_ids'])} | "
+                         f"{case['detected_time_seconds']} → {case['issued_time_seconds']} | {tech or '—'} |")
+        lines.append("")
     if not cases:
         lines += ["За этот прогон система не выпустила плана действий по отдельному инциденту.", ""]
     for case in cases:
         targets = ", ".join(case["target_ids"])
         label = case["incident_id"] or "эпизод без идентификатора"
-        lines += [f"## {targets} · {label}", "",
+        lines += [f'<a id="{label}"></a>', "", f"## {targets} · {label}", "",
                   f"Сигнал — шаг {case['detected_step']} ({case['detected_time_seconds']} с). "
                   f"План выдан на шаге {case['issued_step']} ({case['issued_time_seconds']} с).", ""]
         hypotheses = [ATTACK_KIND_DISPLAY_NAMES.get(row.get("kind"), row.get("kind") or "не определена")
@@ -157,20 +187,51 @@ def _operator_playbook(cases, pending):
                       for row in case["classifications"]]
         if hypotheses:
             lines += ["**Гипотеза датчика.** " + ", ".join(dict.fromkeys(hypotheses)), ""]
+        stages = [" / ".join(step.get("evidence_levels", [])) + " · " + step["label_ru"]
+                  for step in case["kill_chain"] if step.get("status") == "hypothesis"]
+        if stages:
+            lines += ["Предполагаемые этапы по показаниям датчиков — " + ", ".join(stages) + ".", ""]
+        prior = [row.get("technique_id") for row in case["classifications"]]
+        for update in by_incident.get(case["incident_id"], ()):
+            if update["techniques"] != prior:
+                prior = update["techniques"]
+                names = ", ".join(t or "не определена" for t in prior)
+                lines += [f"Уточнение на шаге {update['step']} ({update['time_seconds']} с) — {names}.", ""]
+        for row in case["classifications"]:
+            if row.get("origin_hypothesis"):
+                lines += [format_origin(row), ""]
+        gold = next((t for t in case["sla_observation"].get("tiers", ()) if t.get("sla_grade") == "gold"), {})
+        if gold.get("sla_compliant_flow_count") is not None and gold.get("flow_count"):
+            lines += [f"**Gold при выпуске.** По сети выполнили SLA "
+                      f"{gold['sla_compliant_flow_count']} из {gold['flow_count']} потоков.", ""]
+        for obj in case["target_objectives"]:
+            dependencies = obj.get("dependencies", [])
+            total = sum(d["flow_count"] for d in dependencies)
+            count = sum(d["flow_count"] for d in dependencies if d["grade"] == "gold")
+            if total:
+                lines += [f"Через {obj['target_id']} проходит {count} Gold из {total} потоков.", ""]
+            breach = obj.get("first_forecast_breach_seconds")
+            if breach is not None:
+                lines += [f"Первое прогнозируемое нарушение на {obj['target_id']} — в {breach:g} с от начала опыта.", ""]
         if case["ambiguous_observation"]:
             lines += ["Несколько наблюдений могли относиться к разным воздействиям.", ""]
         steps = list(case["steps_ru"])
         first = case["primary_action_ru"] or next(iter(steps), None)
         if first:
             lines += [f"**Первое действие.** {first}", ""]
-        lines += ["<details>", "<summary>Все действия, затраты и правила</summary>", ""]
+        game = case["game_theory"]
+        cost = describe_defense_cost(game, case["recommended_action"])
+        if cost:
+            lines += [cost, ""]
+        lines += ["<details>", "<summary>Показатели, действия, затраты и правила</summary>", ""]
+        for obj in case["target_objectives"]:
+            lines += [format_target_objective(obj), ""]
         if first and first not in steps:
             steps.insert(0, first)
         lines += [f"{i}. {step}" for i, step in enumerate(steps, 1)]
-        costs = case["game_theory"].get("economics", {}).get("costs_by_action", {}).get(case["recommended_action"])
-        if costs and costs.get("capex_points") is not None and costs.get("opex_points") is not None:
-            lines += ["", f"Разовые затраты (CAPEX) — {costs['capex_points']:g}, "
-                      f"работа за горизонт прогноза (OPEX) — {costs['opex_points']:g} усл. ед."]
+        options = format_defense_options(game)
+        if options:
+            lines += ["", options]
         if case["source_confirmation_required"]:
             lines += ["", "Перед ограничением доступа подтвердите источник по журналам."]
         lines += ["", "**Правила для проверки**", ""]

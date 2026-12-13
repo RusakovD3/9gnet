@@ -14,9 +14,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.gnet9.dependency_forecast import DependencyForecast, RULE_VERSION
 from src.gnet9.route_stress import OPERATOR_VERSION, RouteStressMonitor, SIGNALS
 from src.gnet9.service_forecast import (
-    ServiceSLAForecaster, _score_window, baseline_operator_warnings, evaluate_service_forecasts,
+    ServiceSLAForecaster, _score_window, baseline_operator_warnings,
+    evaluate_service_forecasts,
 )
 from tools.forecast_experiment import compare_at_alarm_budget
 
@@ -131,12 +133,24 @@ def _add_digest(digest, view):
     digest.update(b"\n")
 
 
+def _dependency(info):
+    if not info.get("dependency_rule"):
+        return None
+    if info["dependency_rule"] != RULE_VERSION:
+        raise ValueError("Неизвестная версия межуровневого прогноза")
+    from src.gnet9.topology_builder import GNetBaselineBuilder
+    return DependencyForecast(GNetBaselineBuilder().build())
+
+
 def replay(path, forecaster=None):
     info = archive_info(path)
     if forecaster is None:
-        forecaster = ServiceSLAForecaster(info["step_seconds"], retain_trace=True)
-    return [forecaster.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=enabled)
-            for t, nominal, flows, enabled in observations(path, with_issue=True)]
+        forecaster = ServiceSLAForecaster(info["step_seconds"], retain_trace=True,
+                                             media_pulse=info.get("media_pulse", False))
+    forecaster.dependency = _dependency(info)
+    return [forecaster.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=enabled,
+                               sensor_observations=readings)
+            for t, nominal, flows, readings, enabled in observations(path, with_sensors=True, with_issue=True)]
 
 
 def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seconds=2, start_step=70,
@@ -152,7 +166,8 @@ def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seco
     info = {"format": "gnet9-flow-observations-v2", "step_seconds": step_seconds, "step_count": step_count,
             "scenario": scenario, "seed": seed, "vary_demand": vary_demand, "start_step": start_step,
             "demand_seed": demand_seed if vary_demand else None, "records_route_sensors": True,
-            "operator_version": OPERATOR_VERSION, "recorded_sensor_lag_steps": 0,
+            "dependency_rule": RULE_VERSION if step_seconds == 2 else None,
+            "operator_version": OPERATOR_VERSION, "media_pulse": True, "recorded_sensor_lag_steps": 0,
             "flow_static_fields": FLOW_STATIC, "flow_value_fields": FLOW_VALUES,
             "queue_value_fields": QUEUE_VALUES, "metric_static_fields": METRIC_STATIC,
             "metric_value_fields": METRIC_VALUES}
@@ -170,10 +185,15 @@ def record(path, *, scenario, seed, vary_demand=False, step_count=160, step_seco
                 writer = _Writer(stream)
                 issued_at = {}
 
-                def capture(model, flows, *, time_seconds, nominal=True, issue_forecast):
+                def capture(model, flows, *, time_seconds, nominal=True, issue_forecast, target_clients=(),
+                            sensor_observations=None):
                     issued_at[time_seconds] = nominal, issue_forecast
-                    view = original(model, flows, time_seconds=time_seconds, nominal=nominal, issue_forecast=issue_forecast)
-                    _add_digest(digest, view)
+                    view = original(model, flows, time_seconds=time_seconds, nominal=nominal,
+                                    issue_forecast=issue_forecast, target_clients=target_clients,
+                                    sensor_observations=sensor_observations)
+                    # Архив v2 воспроизводит общий прогноз потоков. Адресную выборку
+                    # для карточки инцидента определяет отдельный монитор целей.
+                    _add_digest(digest, {k: v for k, v in view.items() if k != "target_projections"})
                     return view
 
                 original_route = RouteStressMonitor.observe
@@ -248,20 +268,30 @@ def _operator_views(path, variants, *, baseline=False):
         raise ValueError("Для эксперимента нужны исходные кадры датчиков без сдвига.")
     monitors = {key: RouteStressMonitor(2, operator_version=key[0])
                 for key in dict.fromkeys([recorded, *variants.values()])}
-    forecaster = ServiceSLAForecaster(2)
+    # При сдвиге прогноз не должен получать текущие датчики из обычного ряда.
+    models = {lag: ServiceSLAForecaster(2, media_pulse=info.get("media_pulse", False),
+                                      dependency=_dependency(info))
+              for lag in {0, *(delay for version, delay in monitors if version == OPERATOR_VERSION)}}
     raw_digest, issued_digest = hashlib.sha256(), hashlib.sha256()
     series = {name: [] for name in variants}
     if baseline:
         series["baseline"] = []
     frames = observations(path, with_sensors=True, with_issue=True)
     for t, nominal, flows, sensors, enabled, delayed in _with_lagged_sensors(frames, 2):
-        raw = forecaster.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=enabled)
+        views = {lag: model.observe(flows, time_seconds=t, nominal=nominal, issue_forecast=enabled,
+                                    sensor_observations=delayed if lag else sensors)
+                 for lag, model in models.items()}
+        raw = views[0]
         _add_digest(raw_digest, _recorded_view(raw, info))
         issued = {key: monitor.observe(flows, delayed if key[1] else sensors, time_seconds=t,
                                        issue_forecast=enabled)["operator_warnings"]
                   for key, monitor in monitors.items()}
+        if info.get("media_pulse"):
+            for (version, lag), warnings in issued.items():
+                if version == OPERATOR_VERSION:
+                    issued[version, lag] = models[lag].operator_warnings(views[lag], warnings)
         _add_digest(issued_digest, issued[recorded])
-        common = {k: raw[k] for k in ("time_seconds", "step_seconds", "services", "onsets",
+        common = {k: raw[k] for k in ("time_seconds", "step_seconds", "services", "onsets", "forecast_enabled",
                                       "measurement_gaps", "left_censored_impairments")}
         for name, key in variants.items():
             series[name].append({**common, "warnings": issued[key]})

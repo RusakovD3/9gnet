@@ -1,5 +1,7 @@
 import pytest
 
+from src.gnet9.addressing import build_network_identities
+from src.gnet9.attack_signatures import match_attack_signature
 from src.gnet9.attacks import (
     MITRE_DEMO_ATTACKS,
     MITRE_T1110_001_ATTEMPTS_PER_SECOND,
@@ -10,6 +12,7 @@ from src.gnet9.attacks import (
 )
 from src.gnet9.constants import SUBSCRIBER_COUNT
 from src.gnet9.dynamics import DynamicsConfig, simulate_stationary_dynamics
+from src.gnet9.packet_simulator import _attack_packet_samples, simulate_packet_snapshot
 from src.gnet9.routing import path_uses_only_data_plane_transit
 from src.gnet9.topology_builder import GNetBaselineBuilder
 
@@ -366,3 +369,69 @@ def test_power_runtime_separates_ups_ride_through_from_cyber_shutdown() -> None:
             attack["observed_attack_induced_legitimate_dropped_packets"]
             + attack["non_attack_legitimate_dropped_packets"]
         )
+
+
+@pytest.mark.parametrize("origin", ["subscriber", "external"])
+@pytest.mark.parametrize("target,expected_role", [
+    ("subscriber", "mobile-subscriber"), ("router", "core-router"), ("server", "service-server"),
+])
+def test_controlled_scenario_changes_target_measurements_and_preserves_topology(origin, target, expected_role):
+    nodes, edges = set(MODEL.graph), set(MODEL.graph.edges)
+    config = DynamicsConfig(attack_scenario="sequential", attack_origin=origin, attack_target=target,
+                            attack_intensity="high", step_count=12)
+    catalog = attack_catalog(MODEL, config.attack_scenario, config=config)
+    first = catalog[0]["temporal"]["start_step"]
+    assert first > 4
+
+    def events_at(step):
+        return active_attack_events(MODEL, config.attack_scenario, step_index=step,
+                                    time_seconds=2 * step, step_seconds=2, config=config)
+
+    assert not events_at(0)
+    event, = events_at(first)
+    assert event["scenario_origin"] == origin and event["scenario_target"] == target
+    assert event["target_type"] == expected_role
+    route, = event["routes"]
+    source, dest = event["scenario_source_id"], event["target_id"]
+    assert source != dest and route[-1] == dest
+    assert path_uses_only_data_plane_transit(MODEL, route)
+    assert all(MODEL.graph.has_edge(a, b) for a, b in zip(route, route[1:]))
+    packet_snapshot = simulate_packet_snapshot(MODEL, step_index=first, time_seconds=2 * first,
+                                              step_seconds=2, attack_events=[event])
+    flow, = [item for item in packet_snapshot["flows"] if item["is_attack_traffic"]]
+    sample, = [item for item in packet_snapshot["packet_sample"] if item["application"] == "ATTACK_SYN"]
+    assert sample["ipv4"]["src_ip"] == flow["client_ip"]
+    assert any(item["attack_latency_penalty_ms"] > 0 for item in packet_snapshot["flows"]
+               if not item["is_attack_traffic"] and dest in item["route"])
+    if origin == "subscriber":
+        assert MODEL.graph.nodes[source]["level"] == "L1"
+        assert event["scenario_path"] == route and route[0] == source
+    else:
+        assert source not in MODEL.graph
+        assert MODEL.graph.nodes[route[0]]["role"] == "core-router"
+        assert event["scenario_path"] == [source, *route]
+        assert flow["operator_ingress_node"] == route[0]
+        assert flow["client_ip"].startswith("192.0.2.")
+    assert event["scenario_path"] == catalog[0]["scenario_path"]
+    observed = packet_snapshot["attack_state"]
+    observation, = observed["target_observations"]
+    assert observation["target_id"] == dest
+    assert observation["estimated_queue_utilization_percent"] > 0
+    reading, = observed["signature_observations"]
+    assert reading["sensor_node_id"] == dest
+    assert not any(key.startswith("scenario_") for key in reading["signals"])
+    assert match_attack_signature(reading["signals"])["kind"] == "syn_flood"
+    assert (nodes, edges) == (set(MODEL.graph), set(MODEL.graph.edges))
+
+
+def test_old_external_sample_requires_source_address_and_physical_route():
+    flow = {"transport": "TCP", "traffic_kind": "syn_flood", "route": ["C5", "C2"],
+            "external_reflector_traffic": True, "client_ip": None, "server_ip": None,
+            "flow_id": "example", "application": "ATTACK_SYN"}
+    identities = build_network_identities(MODEL)
+    assert _attack_packet_samples(flow, identities, MODEL, 1) == []
+    flow["client_ip"] = "192.0.2.3"
+    sample, = _attack_packet_samples(flow, identities, MODEL, 1)
+    assert sample["ipv4"]["src_ip"] == flow["client_ip"]
+    assert sample["ipv4"]["dst_ip"] == identities["C2"].ip
+    assert _attack_packet_samples(dict(flow, route=None), identities, MODEL, 1) == []

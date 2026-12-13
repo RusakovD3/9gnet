@@ -17,6 +17,17 @@ MITRE_AN0969_PACKET_RATE_PPS = 10_000
 MITRE_AN0988_VOLUME_BYTES = 1_000_000
 MITRE_AN0988_WINDOW_SECONDS = 300
 POWER_CONTROL_THRESHOLD = 0.18
+VOLTAGE_SAG_THRESHOLD = 0.02
+POWER_NOMINAL = {"ups_input_voltage_ratio": 1., "power_output_availability_ratio": 1.,
+                 "service_availability_ratio": 1., "host_powered_on": 1, "host_boot_in_progress": 0}
+POWER_FIELDS = set(POWER_NOMINAL) | {"power_control_anomaly_ratio", "power_voltage_sag_ratio",
+                                     "power_control_setpoint_mismatch_count"}
+POWER_MASKS = {
+    "T1529": {"host_powered_on_and_booting": [[0, 0], [1, 1]], "service_availability_ratio": 0,
+              "power_output_availability_ratio": 1, "minimum_exclusive_input_voltage_ratio": 1 - VOLTAGE_SAG_THRESHOLD},
+    "T0831": {"host_powered_on_and_booting": [[1, 0]], "service_availability_ratio": 1,
+              "minimum_power_control_setpoint_mismatch_count": 1},
+}
 # Длительность окна в секундах, стратегия и аналитика с примером настройки.
 MITRE_OBSERVATION_WINDOWS = {
     "T1046": (60, "DET0376", "AN1057"),
@@ -100,10 +111,12 @@ FLOOD_MECHANISMS = {
 }
 
 
-def flood_fields(kind: str, ingress_count: float) -> dict:
+def flood_fields(kind: str, ingress_count: float, dns_response_ratio: float = 0.) -> dict:
     mechanism = FLOOD_MECHANISMS.get(kind)
     if mechanism is None:
         return {}
+    if kind == "ddos" and .5 < dns_response_ratio <= 1:
+        mechanism = (mechanism[0], "отражённое усиление DNS")
     family = "ddos" if ingress_count >= 2 else "dos" if ingress_count == 1 else None
     label = {"dos": "DoS", "ddos": "DDoS"}.get(family, "Отказ в обслуживании")
     return {"attack_family": family, "attack_mechanism": mechanism[0],
@@ -118,6 +131,33 @@ def _signal(signals: dict, name: str) -> float:
     if name in ("authentication_failure_ratio", "established_channel_transfer_ratio") and not 0 <= value <= 1:
         return 0.0
     return value if math.isfinite(value) else 0.0
+
+
+def _power_scores(signals):
+    """Доступность, вход и выход ИБП — доли, состояния хоста — флаги 0/1.
+
+    Управляющий сигнал 0,36 даёт вес 1 при согласии независимых измерений.
+    Отсутствие данных об узле не означает его отключения.
+    """
+    control = _signal(signals, "power_control_anomaly_ratio")
+    if not POWER_CONTROL_THRESHOLD <= control <= 1:
+        return {}
+    state = [signals.get("host_powered_on"), signals.get("host_boot_in_progress")]
+    availability = signals.get("service_availability_ratio")
+    score = min(1., control / (2 * POWER_CONTROL_THRESHOLD))
+    for technique, mask in POWER_MASKS.items():
+        if state not in mask["host_powered_on_and_booting"] or availability != mask["service_availability_ratio"]:
+            continue
+        if technique == "T1529":
+            voltage = _signal(signals, "ups_input_voltage_ratio")
+            if (mask["minimum_exclusive_input_voltage_ratio"] < voltage <= 1.
+                    and _signal(signals, "power_voltage_sag_ratio") < VOLTAGE_SAG_THRESHOLD
+                    and signals.get("power_output_availability_ratio") == mask["power_output_availability_ratio"]):
+                return {technique: score}
+        elif (_signal(signals, "power_control_setpoint_mismatch_count")
+              >= mask["minimum_power_control_setpoint_mismatch_count"]):
+            return {technique: score}
+    return {}
 
 
 def _volume_window_steps(step_seconds: int) -> int:
@@ -226,6 +266,9 @@ def signature_catalog(*, step_seconds: int = DYNAMICS_STEP_SECONDS) -> dict:
         ],
         "minimum_values": SIGNATURE_MATRIX.tolist(),
         "hadamard_mask": SIGNATURE_MASK.astype(int).tolist(),
+        "power_masks": {"minimum_control_ratio": POWER_CONTROL_THRESHOLD,
+                        "maximum_exclusive_voltage_sag_ratio": VOLTAGE_SAG_THRESHOLD,
+                        "techniques": POWER_MASKS},
         "match_semantics": "minimum_observed_to_threshold_ratio_over_required_columns_at_least_one",
         "alternative_gate": {"exfiltration": {
             "replaces_required_column": "unusual_egress_bytes_per_second",
@@ -261,7 +304,7 @@ def match_attack_signature(signals: dict, *, history: list[dict | None] | None =
     power_control = _signal(signals, "power_control_anomaly_ratio")
     voltage_sag = _signal(signals, "power_voltage_sag_ratio")
     values[SIGNATURE_COLUMNS.index("power_observation_ratio")] = max(
-        power_control / POWER_CONTROL_THRESHOLD, voltage_sag / 0.02,
+        power_control / POWER_CONTROL_THRESHOLD, voltage_sag / VOLTAGE_SAG_THRESHOLD,
     )
     masked = (values / SIGNATURE_SCALE) * SIGNATURE_MASK
     if volume_exceeded:
@@ -276,21 +319,27 @@ def match_attack_signature(signals: dict, *, history: list[dict | None] | None =
     candidates = {kinds[index]: float(margins[index]) for index in matches}
     techniques = {TECHNIQUE_BY_KIND[kind] for kind in candidates if kind in TECHNIQUE_BY_KIND}
     scores = _weighted_scores(techniques, signals, history, step_seconds) if techniques else {}
+    power_scores = _power_scores(signals) if "power_attack" in candidates else {}
+    scores.update(power_scores)
+    by_kind = {**TECHNIQUE_BY_KIND, "power_attack": next(iter(power_scores), None)}
     ordered = sorted(candidates, key=lambda kind: (
         2 if kind not in {"dos", "ddos"} else 1 if kind == "ddos" else 0,
-        scores.get(TECHNIQUE_BY_KIND.get(kind), 1.0), candidates[kind],
+        scores.get(by_kind.get(kind), 1.0), candidates[kind],
     ), reverse=True)
     kind = ordered[0]
-    technique = TECHNIQUE_BY_KIND.get(kind)
+    technique = by_kind.get(kind)
     observed = {name: float(value) for name, value in zip(SIGNATURE_COLUMNS, values)
                 if name in SIGNATURE_LIMITS[kind]}
     if kind == "exfiltration":
         observed["observed_channel_volume_bytes"] = channel_bytes
+    elif kind == "power_attack":
+        observed.update({name: value for name, value in signals.items()
+                         if name in POWER_FIELDS and isinstance(value, (float, int)) and math.isfinite(value)})
     return {
         "kind": kind, "margin_ratio": round(candidates[kind], 6), "matching_kinds": ordered,
         "weighted_technique_id": technique,
         "weighted_score": round(scores[technique], 6) if technique else None,
         "weighted_technique_scores": {technique: round(score, 6) for technique, score in scores.items()},
-        **flood_fields(kind, _signal(signals, "observed_ingress_count")),
+        **flood_fields(kind, _signal(signals, "observed_ingress_count"), _signal(signals, "dns_response_ratio")),
         "observed_values": observed,
     }

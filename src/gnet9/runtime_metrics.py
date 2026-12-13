@@ -76,6 +76,9 @@ def network_runtime_metrics(model, flows: list[dict[str, Any]], events=(), *, de
     file_drop_fraction относится к пакетам передачи файлов, не числу файлов.
     """
     node_flows, edge_flows = defaultdict(list), defaultdict(list)
+    port_packets = defaultdict(int)
+    external_rx = {(port, node): defaultdict(int)
+                   for node, port in model.graph.nodes(data="external_port_id") if port}
     node_losses, edge_losses = defaultdict(list), defaultdict(list)
     for flow in flows:
         if flow.get("isolated") or flow.get("quarantined"):
@@ -89,8 +92,22 @@ def network_runtime_metrics(model, flows: list[dict[str, Any]], events=(), *, de
             edge_losses[edge].append(flow)
         for node in set(route + ([flow["service_node"]] if flow.get("service_node") else [])):
             node_flows[node].append(flow)
+        # Обратные пакеты проходят те же физические линии в другом направлении.
+        # Из трёх пакетов открытия TCP от клиента к серверу идут SYN и ACK.
+        reverse_packets = (int(flow.get("dns_responses", 0)) + int(flow.get("ack_segments", 0))
+                           + 2 * (int(flow.get("handshake_packets", 0)) // 3))
+        forward_packets = int(flow["packet_count"]) - reverse_packets
         for source, target in zip(route, route[1:]):
             edge_flows[tuple(sorted((source, target)))].append(flow)
+        wire_route = flow.get("wire_route", route)
+        for source, target in zip(wire_route, wire_route[1:]):
+            port_packets[source, target] += forward_packets
+            port_packets[target, source] += reverse_packets
+            # Конечный получатель моделирует адрес назначения в заголовке пакета.
+            if (source, target) in external_rx and forward_packets:
+                external_rx[source, target][wire_route[-1]] += forward_packets
+            if (target, source) in external_rx and reverse_packets:
+                external_rx[target, source][wire_route[0]] += reverse_packets
     active_by_node = defaultdict(set)
     endpoint_cpu_rise = defaultdict(float)
     for event in events:
@@ -160,20 +177,32 @@ def network_runtime_metrics(model, flows: list[dict[str, Any]], events=(), *, de
         file_drops = sum(int(f.get("observed_dropped_packets", 0)) for f in accounted if f.get("traffic_kind") == "ftp")
         # В штатном рукопожатии один SYN-ACK из трёх пакетов.
         syn_ack = sum(int(f.get("handshake_packets", 0)) // 3 for f in routed_flows)
+        syn = syn_ack + sum(int(f.get("syn_packets", 0)) for f in routed_flows)
+        ack = syn_ack + sum(int(f.get("ack_segments", 0)) for f in routed_flows)
         loss = max(_tensor_value(attrs, "loss_probability"), drops / max(packets, 1))
         reliability = float(attrs.get("reliability_ratio", 1.0 - loss))
-        values = (capacity, float(attrs.get("latency_ms", 0.0)), float(attrs.get("jitter_ms", 0.0)),
+        propagation = attrs.get("propagation_delay_ms", attrs.get("latency_ms", 0.))
+        values = (capacity, float(propagation), float(attrs.get("jitter_ms", 0.0)),
                   loss,
                   max(0.0, min(1.0, reliability)), offered_rate_mbps / max(capacity, 1e-9), offered_rate_mbps,
                   syn_ack / max(packets, 1), file_drops / max(file_packets, 1))
         edges.append({"source": source, "target": target, "metrics": dict(zip(EDGE_METRICS, values)),
+                      "port_packets": [port_packets[source, target], port_packets[target, source]],
                       "packet_count": packets, "observed_flow_drops": drops,
                       "exposed_end_to_end_flow_drops": sum(int(f.get("observed_dropped_packets", 0)) for f in routed_flows),
+                      "syn_to_ack_ratio": syn / ack if ack else None,
+                      "drop_fraction": drops / packets if packets else None,
+                      "propagation_origin": "configured" if "propagation_delay_ms" in attrs else "latency_proxy",
                       "jitter_origin": "configured" if "jitter_ms" in attrs else "not_configured",
                       "reliability_origin": "configured" if "reliability_ratio" in attrs else "observed_flow_survival_proxy",
                       "loss_origin": "configured_and_single_endpoint_accounting_proxy_not_physical_loss_location",
                       "file_drop_semantics": "file_transfer_packet_loss_not_complete_file_count"})
     result = {"representation": "attributed_multilayer_graph_observation",
+            "external_ports": [
+                {"source": port, "target": node, "port_packets": [port_packets[port, node], port_packets[node, port]],
+                 "rx_packets_by_destination": dict(destinations)}
+                for (port, node), destinations in external_rx.items()
+            ],
             "loss_accounting_semantics": "single_endpoint_proxy_not_physical_loss_localization",
             "attack_arrival_semantics": "positive_competing_packet_load_not_negative_cancellation",
             "file_drop_semantics": "file_transfer_packet_loss_not_complete_file_count",
@@ -191,6 +220,8 @@ def compact_runtime_state(state: dict[str, Any]) -> dict[str, Any]:
         return state
     result = dict(state)
     nodes, edges = result.pop("nodes"), result.pop("edges")
+    if all("port_packets" in edge for edge in edges):
+        result["edge_port_packets"] = [edge["port_packets"] for edge in edges]
     result.update(
         node_ids=[n["id"] for n in nodes],
         vertex_vectors=[list(n["metrics"].values()) for n in nodes],
@@ -199,11 +230,20 @@ def compact_runtime_state(state: dict[str, Any]) -> dict[str, Any]:
         edge_ids=[[e["source"], e["target"]] for e in edges],
         edge_vectors=[list(e["metrics"].values()) for e in edges],
         edge_observed_flow_drops=[e["observed_flow_drops"] for e in edges],
+        node_jitter_ms=[n["gelenbe_queue"]["jitter_ms"] for n in nodes],
+        node_destroyed_fractions=[n["gelenbe_queue"]["destroyed_fraction"] for n in nodes],
+        node_offered_loads=[n["gelenbe_queue"]["utilization_rho"] for n in nodes],
+        edge_jitter_available=[e["jitter_origin"] == "configured" for e in edges],
+        edge_propagation_configured=[e["propagation_origin"] == "configured" for e in edges],
+        edge_reliability_configured=[e["reliability_origin"] == "configured" for e in edges],
+        edge_syn_to_ack_ratios=[e["syn_to_ack_ratio"] for e in edges],
+        edge_drop_fractions=[e["drop_fraction"] for e in edges],
         metric_origins={"cpu_load_percent": "configured_or_queue_busy_estimate",
                         "negative_arrival_rate_pps": "observed_flow_loss_inference_at_single_accounting_endpoint",
                         "loss_probability": "configured_and_single_endpoint_accounting_proxy_not_physical_loss_location",
                         "reliability_ratio": "configured_or_packet_survival_proxy",
-                        "jitter_ms": "configured_or_zero_when_unspecified",
+                        "jitter_ms": "see_edge_jitter_available_zero_placeholder",
+                        "propagation_delay_ms": "configured_or_link_latency_proxy",
                         "buffer_memory_mib": "stationary_waiting_packets_times_mean_wire_packet_size_not_measured_ram",
                         "file_drop_fraction": "file_transfer_packet_loss"},
     )

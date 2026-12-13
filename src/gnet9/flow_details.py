@@ -1,9 +1,11 @@
 """Подписи и карточки сети; чтение наблюдений без рисования и новых решений."""
 
 from collections import Counter
+from math import sqrt
 from typing import Any
 
 from .chart_style import AMBER, BLUE, GREEN, MUTED, PURPLE, RED
+from .l1_d0sl import measured_sla_ratios
 from .constants import ACTION_DISPLAY_NAMES, ATTACK_KIND_DISPLAY_NAMES, SERVICE_DISPLAY_NAMES
 
 FLOW_SHORT_LABELS = {
@@ -115,21 +117,21 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
         state, color = "ОБНАРУЖЕН СИГНАЛ", AMBER
     elif status in {"active", "issued"}:
         state, color = "НАБЛЮДЕНИЕ ЗА ИНЦИДЕНТОМ", RED
-    elif attacks.get("active"):
+    elif any(value is not None and value < 1. for value in measured_sla_ratios(attacks).values()):
+        state, color = "НАБЛЮДАЕМОЕ ВОЗДЕЙСТВИЕ · НАРУШЕНИЕ SLA", AMBER
+    elif "incident_forecast" not in snapshot and attacks.get("active"):
         state, color = "НАБЛЮДАЕМОЕ ВОЗДЕЙСТВИЕ", RED
     else:
         state, color = "ШТАТНОЕ НАБЛЮДЕНИЕ", GREEN
-    ordinary = [f for f in flows if not f.get("is_attack_traffic")]
     carried = [f for f in flows if _flow_is_visible(f)]
     normal_rate = sum(float(f.get("wire_bytes", 0)) * 8 / max(float(f.get("interval_seconds", 1)), 1e-9) / 1e6
                       for f in carried if not f.get("is_attack_traffic"))
-    attack_rate = sum(float(f.get("wire_bytes", 0)) * 8 / max(float(f.get("interval_seconds", 1)), 1e-9) / 1e6
-                      for f in carried if f.get("is_attack_traffic"))
-    observed = [state, f"Нормальный трафик сети: {normal_rate:,.1f} Мбит/с",
-                f"Атакующий трафик: {attack_rate:,.1f} Мбит/с"]
+    observed = [state, f"Нормальный трафик сети: {normal_rate:,.1f} Мбит/с"]
     if "flows" not in snapshot.get("traffic", {}):
-        observed[1:3] = ["Нормальный трафик сети: нет подробных потоков",
-                         "Атакующий трафик: нет подробных потоков"]
+        observed[1] = "Нормальный трафик сети: нет подробных потоков"
+    if "active_case_ids" in incident:
+        observed.append(f"Активных сигналов · {len(incident['active_case_ids'])} · новых выпусков · "
+                        f"{len(incident.get('cases', []))}")
     classifications = incident.get("interpretation", {}).get("classifications", [])
     if classifications:
         kinds = list(dict.fromkeys(e["kind"] for e in classifications))
@@ -137,18 +139,21 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
                  "syn_flood": "SYN-флуд (неполные соединения)", "brute_force": "попытки входа",
                  "dns_flood": "перегрузка DNS-запросами", "application_flood": "тяжёлые запросы приложения",
                  "power_attack": "нарушение питания"}
-        observed.append("Гипотеза: " + ", ".join(names.get(kind, kind) for kind in kinds[:2]))
+        observed.append("Гипотеза: " + ", ".join(
+            names.get(kind, ATTACK_KIND_DISPLAY_NAMES.get(kind, "тип не определён")) for kind in kinds[:2]))
     elif step == 0:
         observed.append("t0: исправный эталон с рабочей нагрузкой")
     observed.append(f"Связей с потоком: {len(loads)} / {model.graph.number_of_edges()}")
 
     forecast = ["Наблюдение за сетью"]
     if status == "active":
-        forecast = ["Сигнал сохраняется", "Последний прогноз см. на шаге выдачи"]
+        updates = incident.get("classification_updates", ())
+        review = f"уточнений гипотез · {len(updates)}" if updates else "новой классификации нет"
+        forecast = [f"Сигнал сохраняется · {review}", "Сверка прогноза на вкладке «Тревоги и атаки»"]
     elif status == "pending":
-        forecast = [f"Сигнал на шаге {incident['detected_step']}", "Расчёт последствий на следующем шаге"]
+        forecast = [f"Сигнал на шаге {incident.get('detected_step', step)}", "Расчёт последствий на следующем шаге"]
     elif incident.get("status") == "issued":
-        forecast = [f"Сигнал на шаге {incident['detected_step']} · прогноз на шаге {incident['issued_step']}"]
+        forecast = [f"Сигнал на шаге {incident.get('detected_step', '—')} · прогноз на шаге {incident.get('issued_step', step)}"]
         if incident.get("target_ids"):
             forecast.append("Узлы наблюдения: " + ", ".join(incident["target_ids"][:3]))
         if incident.get("horizons"):
@@ -173,11 +178,15 @@ def _interactive_status_sections(snapshot, flows, loads, paused: bool, model):
     quality.append(f"Учтено в SLA: {accounted} · исключено: {excluded}")
     limited = sum(int(t.get("slo_limited_coverage_flow_count", 0)) for t in tiers.values())
     quality.append(f"Неполная оценка требований: {limited} потоков" if limited else "Показаны сохранённые оценки требований")
+    gap = snapshot.get("failure_distance", {})
+    if gap.get("distance") is not None:
+        state = "порог нарушен" if gap["compliant"] is False else "в пределах"
+        quality.append(f"Запас узла {gap['node_id']} · {gap['distance']:.1%} · {state}")
 
     recommendation = snapshot.get("arbitrator", {}).get("recommendation", {})
     steps = recommendation.get("steps_ru", [])
     actions = [recommendation.get("primary_action_ru") or (steps[0] if steps else "Продолжайте наблюдение."),
-               "Полный список: run_summary.md",
+               "План · detection_rules/soc_playbook.md",
                "Структура сети и маршруты фиксированы."]
 
     training = snapshot.get("training", {})
@@ -317,7 +326,7 @@ def _current_node_hover_text(model, node_id: str, snapshot) -> str:
         "service-server": "сервер", "service": "услуга", "arbitrator": "арбитратор",
         "mobile-subscriber": "мобильный абонент", "fixed-subscriber": "проводной абонент",
     }.get(attrs.get("role"), attrs.get("level", "объект модели"))
-    lines = [f"{node_id} · {role}",
+    lines = [f"{node_id} · {role} · {attrs.get('level', '—')}",
              f"ШАГ {snapshot.get('step_index', '—')} · t = {snapshot.get('time_seconds', '—')} с",
              f"IP: {attrs.get('ip_address', '—')}"]
     if not metrics:
@@ -327,20 +336,24 @@ def _current_node_hover_text(model, node_id: str, snapshot) -> str:
     def value(name, digits=2, factor=1.0):
         raw = metrics.get(name)
         return f"{float(raw) * factor:,.{digits}f}" if raw is not None else "—"
+    variance = metrics.get("delay_variance_ms2")
+    spread = f"{sqrt(variance):.2f} мс" if variance is not None and variance >= 0 else "нет данных"
     lines.extend([
         "ТЕКУЩИЕ ПОКАЗАТЕЛИ · расчёт модели",
         f"Обычное поступление: {value('normal_arrival_rate_pps', 1)} пак./с",
-        f"Атакующий поток: {float(attack_rate):,.1f} пак./с" if attack_rate is not None else "Атакующий поток: нет отдельной оценки",
         f"Уничтожение (эквивалент): {value('negative_arrival_rate_pps', 1)} пак./с",
         f"Обслуживание: {value('service_rate_pps', 1)} пак./с · занятость: {value('utilization_ratio', 1, 100)}%",
         f"Учётные потери: {value('destroyed_packet_fraction', 2, 100)}% · очередь: {value('mean_queue_packets')} пак.",
         f"Задержка очереди: {value('mean_delay_ms')} мс",
         f"Дисперсия задержки: {value('delay_variance_ms2')} мс²",
+        f"Стандартное отклонение задержки: {spread}",
         f"ЦП: {value('cpu_load_percent', 1)}% · буфер: {value('buffer_memory_mib', 4)} МиБ [оценки]",
     ])
     profiles = {code: name for name, code in state.get("attack_profiles", {}).items()}
     profile = profiles.get(metrics.get("attack_profile"))
-    if profile:
+    if "incident_forecast" not in snapshot and attack_rate is not None:
+        lines.append(f"Атакующий поток: {float(attack_rate):,.1f} пак./с")
+    if profile and "incident_forecast" not in snapshot:
         lines.append("Профиль: " + ATTACK_KIND_DISPLAY_NAMES.get(profile, {"normal": "обычный", "mixed": "смешанный"}.get(profile, profile)))
     own_flows = [f for f in snapshot.get("traffic", {}).get("flows", []) if f.get("client_node") == node_id and not f.get("is_attack_traffic")]
     if own_flows:

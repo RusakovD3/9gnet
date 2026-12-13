@@ -21,6 +21,7 @@ from .attacks import (
     active_attack_events,
     advance_power_runtime_state,
     attack_catalog,
+    validate_scenario_endpoints,
     weibull_parameters,
 )
 from .arbitrator import build_arbitrator_view, tensor_metrics
@@ -47,7 +48,12 @@ from .l1_d0sl import SLA_GRADE_WEIGHTS, weighted_sla_compliance
 from .packet_simulator import TRAFFIC_APPS, simulate_packet_snapshot
 from .routing import FixedTopologyRoutes
 from .runtime_metrics import LINK_LOAD_RATIO_ORIGIN, compact_runtime_state
-from .service_forecast import ServiceSLAForecaster, _score_window, evaluate_service_forecasts
+from .dependency_forecast import DependencyForecast, RULE_VERSION
+from .service_forecast import (
+    ServiceSLAForecaster, _score_window, evaluate_service_forecasts,
+)
+from .target_objectives import TargetObjectiveMonitor, failure_distance
+from .incident_analysis import observed_target_loads
 from .route_stress import RouteStressMonitor, evaluate_route_stress
 from .tensor_matrix import (
     build_tensor_matrix_view,
@@ -85,6 +91,8 @@ class DynamicsConfig:
     kalman_measurement_variance: float = DEFAULT_MEASUREMENT_VARIANCE
     attack_intensity: Literal["low", "medium", "high"] = "medium"
     normal_traffic_seed: int = 42
+    attack_origin: Literal["subscriber", "external", "router_local"] | None = None
+    attack_target: Literal["subscriber", "router", "server"] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -96,7 +104,7 @@ class DynamicsConfig:
 
 def simulate_stationary_dynamics(
     model: NetworkModel, config: DynamicsConfig | None = None, *, compact_traffic_history: bool = False,
-    detailed_flow_analysis: bool = True,
+    detailed_flow_analysis: bool = True, tensor_recorder=None,
 ) -> dict[str, Any]:
     """Return baseline or attacked snapshots using the compatibility API name."""
     config = config or DynamicsConfig()
@@ -106,8 +114,13 @@ def simulate_stationary_dynamics(
         raise ValueError(f"Cannot simulate dynamics from unhealthy baseline: {health['violation_count']} violations")
 
     snapshots: list[dict[str, Any]] = []
-    sla_forecaster = ServiceSLAForecaster(config.step_seconds, retain_trace=detailed_flow_analysis)
+    dependency = DependencyForecast(model) if config.step_seconds == 2 else None
+    sla_forecaster = ServiceSLAForecaster(config.step_seconds, retain_trace=detailed_flow_analysis,
+                                          dependency=dependency)
     route_monitor = RouteStressMonitor(config.step_seconds)
+    target_monitor = TargetObjectiveMonitor()
+    devices = {node for node, data in model.graph.nodes(data=True)
+               if data.get("level") == "L2" or data.get("role") == "service-server"}
     route_views = []
     impacts_by_flow = {}
     previous_impacts = set()
@@ -115,6 +128,9 @@ def simulate_stationary_dynamics(
     power_runtime_state: dict[str, dict[str, Any]] = {}
     routing = FixedTopologyRoutes(model)
     catalog = attack_catalog(model, config.attack_scenario, config=config)
+    # В кратком режиме снимки содержат только сводку. Неизменные поля читаются
+    # из отдельного шаблона, на который не записываются ни t0, ни наблюдения.
+    template = _tensor_state_snapshot(model) if config.snapshot_detail == "summary" else None
     reference_snapshot = _snapshot(
         model,
         config,
@@ -171,7 +187,7 @@ def simulate_stationary_dynamics(
                 step_index,
                 step_index * config.step_seconds,
                 power_runtime_state=power_runtime_state,
-                reference_tensor_state=reference_tensor_state,
+                template=template, reference_tensor_state=reference_tensor_state,
                 state_hausdorff_reference=state_hausdorff_reference,
                 routing=routing,
             )
@@ -186,6 +202,12 @@ def simulate_stationary_dynamics(
                 tensor_matrices,
                 include_values=config.snapshot_detail in {"full", "tensor"},
             )
+        traffic = snapshot.get("traffic", {})
+        runtime = traffic.get("network_state", {})
+        snapshot["failure_distance"] = failure_distance(
+            runtime, observed_target_loads(snapshot.get("attacks", {})) or {}, devices)
+        if tensor_recorder is not None and (step_index or config.include_t0):
+            tensor_recorder.observe(snapshot["time_seconds"], analysis_tensor_state, runtime)
         koopman_view = koopman_analyzer.analyze_step(
             model,
             snapshot["state_vector"],
@@ -193,26 +215,32 @@ def simulate_stationary_dynamics(
             attack_state=snapshot.get("attacks", {}),
             step_index=step_index,
             time_seconds=step_index * config.step_seconds,
-            runtime_state=snapshot.get("traffic", {}).get("network_state"),
+            runtime_state=runtime or None, flows=traffic.get("flows", ()),
             routing=routing,
         )
+        sla_started = perf_counter()
+        incident = koopman_view["incident_forecast"]
+        issue_forecast = incident["status"] == "issued"
+        sensors = snapshot.get("attacks", {}).get("signature_observations", ())
+        snapshot["service_sla_forecast"] = sla_forecaster.observe(
+            traffic.get("flows", ()), time_seconds=snapshot["time_seconds"], sensor_observations=sensors,
+            nominal=koopman_view["nominal_training"]["observation_eligible"], issue_forecast=issue_forecast,
+            target_clients={target for case in incident["cases"] for target in case["target_ids"]},
+        )
+        view = snapshot["service_sla_forecast"]
+        route_view = route_monitor.observe(traffic.get("flows", ()), sensors,
+                                           time_seconds=snapshot["time_seconds"], issue_forecast=issue_forecast)
+        view["operator_warnings"] = sla_forecaster.operator_warnings(view, route_view["operator_warnings"])
+        snapshot["service_sla_forecast"]["route_stress_warnings"] = route_view["warnings"]
+        target_projections = [w for w in view["warnings"] if w["method"] == "koopman"]
+        target_projections.extend(view.pop("target_projections", []))
+        target_projections.extend(view["operator_warnings"])
+        target_monitor.observe(model, snapshot, incident, target_projections)
         apply_koopman_to_arbitrator(
             snapshot,
             koopman_view,
             model=model,
         )
-        traffic = snapshot.get("traffic", {})
-        sla_started = perf_counter()
-        issue_forecast = snapshot["incident_forecast"]["status"] == "issued"
-        snapshot["service_sla_forecast"] = sla_forecaster.observe(
-            traffic.get("flows", ()), time_seconds=snapshot["time_seconds"],
-            nominal=koopman_view["nominal_training"]["observation_eligible"], issue_forecast=issue_forecast,
-        )
-        view = snapshot["service_sla_forecast"]
-        route_view = route_monitor.observe(traffic.get("flows", ()), snapshot.get("attacks", {}).get("signature_observations", ()),
-                                           time_seconds=snapshot["time_seconds"], issue_forecast=issue_forecast)
-        view["operator_warnings"] = route_view["operator_warnings"]
-        snapshot["service_sla_forecast"]["route_stress_warnings"] = route_view["warnings"]
         if detailed_flow_analysis and (step_index or config.include_t0):
             route_views.append(route_view)
         sla_compute_ms.append((perf_counter() - sla_started) * 1000)
@@ -257,8 +285,8 @@ def simulate_stationary_dynamics(
     if config.step_seconds == 2:
         issued = [{**v, "warnings": v["operator_warnings"]} for v in service_views]
         service_evaluation["operator_alert_evaluation"] = {
-            str(h): _score_window(issued, "operator", h)[0] for h in ((2, 10, 20) if detailed_flow_analysis else (2,))}
-        service_evaluation["operator_rule_version"] = route_monitor.operator_version
+            str(h): _score_window(issued, "operator", h)[0] for h in (2, 10, 20)}
+        service_evaluation["operator_rule_version"] = RULE_VERSION
     if detailed_flow_analysis:
         service_evaluation["route_stress"] = evaluate_route_stress(route_views, service_views)
         sla_forecaster.case_traces(service_evaluation)
@@ -321,7 +349,9 @@ def _attack_response_evaluation(snapshots: list[dict[str, Any]]) -> list[dict[st
         for event in snapshot.get("attacks", {}).get("events", []):
             record = records.setdefault(event["attack_id"], {
                 "attack_id": event["attack_id"], "kind": event["kind"], "target_id": event["target_id"],
-                **{key: event[key] for key in ("attack_family", "attack_mechanism", "attack_label_ru") if key in event},
+                **{key: event[key] for key in ("attack_family", "attack_mechanism", "attack_label_ru",
+                                              "scenario_origin", "scenario_target", "scenario_source_id", "scenario_path")
+                   if key in event},
                 "first_step": snapshot["step_index"], "last_step": snapshot["step_index"],
                 "maximum_hausdorff": 0.0, "maximum_koopman_risk": 0.0,
                 "maximum_lyapunov_pressure": 0.0,
@@ -813,6 +843,7 @@ def _snapshot(
     time_seconds: int,
     *,
     power_runtime_state: dict[str, dict[str, Any]] | None = None,
+    template: dict[str, Any] | None = None,
     reference_tensor_state: dict[str, Any] | None = None,
     state_hausdorff_reference: StateTensorHausdorffReference | None = None,
     routing: FixedTopologyRoutes | None = None,
@@ -852,7 +883,14 @@ def _snapshot(
             routing=routing,
         )
 
-    tensor_state = _tensor_state_snapshot(model)
+    if template is None:
+        tensor_state = _tensor_state_snapshot(model)
+    else:
+        levels = dict(template["by_level"])
+        for level in ("L0", "L1", "L2", "L6", "EDGE"):
+            levels[level] = [dict(item, metrics=item["metrics"].copy(), vector=item["vector"].copy())
+                             for item in levels[level]]
+        tensor_state = dict(template, by_level=levels)
     if traffic is not None:
         tensor_state = _apply_observed_tensor_overlay(model, tensor_state, traffic)
     observation = None if traffic is None else {
@@ -1341,6 +1379,7 @@ def _resilience_evaluation(
 
 def _validate_config(config: DynamicsConfig) -> None:
     validate_noise_variances(config.kalman_process_variance, config.kalman_measurement_variance)
+    validate_scenario_endpoints(config.attack_scenario, config.attack_origin, config.attack_target)
     if config.attack_interval_steps is not None and config.attack_interval_steps <= 0:
         raise ValueError("Интервал атак должен быть положительным")
     if config.attack_start_step is not None:

@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 from statistics import median_low
 
 import numpy as np
+from .attack_signatures import POWER_NOMINAL, signature_history_steps
 from .constants import CONSEQUENCE_METRICS
+from .forecast_window import slow_deficit
 from .incident_analysis import (capture_incident_evidence, distinct_sensor_readings, interpret_incident,
                                 observation_channel, target_saturation)
 
@@ -15,26 +17,40 @@ def measured_signatures(attack_state):
     if "signature_observations" not in attack_state:
         rows = [{"sensor_node_id": row.get("target_id"), "signals": row.get("sensor_signals")}
                 for row in attack_state.get("events", ())]
-    return [row for row in distinct_sensor_readings(rows or ()) if any(row["signals"].values())]
+    return [row for row in distinct_sensor_readings(rows or ())
+            if any(value != POWER_NOMINAL.get(name, 0.) for name, value in row["signals"].items())]
 
 
-def geometric_alarm(local, *, degraded):
+def geometric_alarm(local, *, degraded, flows=None):
     """Для анонимного сигнала нужны ущерб услуге и отклонение по обеим локальным мерам."""
     if not local or not degraded:
         return []
-    limit = local["innovation_chi_square_threshold"]
+    affected, links = set(), set()
+    for flow in flows or ():
+        if flow.get("is_attack_traffic") or flow.get("security_excluded_from_sla_accounting"):
+            continue
+        if flow.get("slo_evaluation", {}).get("compliant") is not False and not flow.get("observed_dropped_packets"):
+            continue
+        route = flow.get("route", ())
+        affected.update(route)
+        affected.update(flow.get(k) for k in ("client_node", "server_node", "service_node"))
+        links.update(frozenset(pair) for pair in zip(route, route[1:]))
     targets = set()
     for kind in ("vertices", "edges"):
         block = local[kind]
-        if block["hausdorff_mahalanobis_to_t0"] ** 2 <= limit:
-            continue
-        for row in block["top_deformed_entities"]:
-            if row["innovation_chi_square"] > limit:
-                entity = row["entity_id"]
-                if kind == "edges":
+        entities = block.get("joint_outlier_ids")
+        if entities is None:  # Прежние снимки содержали только первые пять объектов.
+            limit = local["innovation_chi_square_threshold"]
+            if block["hausdorff_mahalanobis_to_t0"] ** 2 <= limit:
+                continue
+            entities = [row["entity_id"] for row in block["top_deformed_entities"]
+                        if row["innovation_chi_square"] > limit]
+        for entity in entities:
+            if kind == "edges":
+                if flows is None or frozenset(entity) in links:
                     targets.update(map(str, entity))
-                else:
-                    targets.add(str(entity))
+            elif flows is None or entity in affected:
+                targets.add(str(entity))
     return sorted(targets)
 
 
@@ -44,6 +60,9 @@ class IncidentMonitor:
     active: dict = field(default_factory=dict)
     pending: dict = field(default_factory=dict)
     last_step: int | None = None
+    geometric_candidates: set = field(default_factory=set)
+    latest: dict = field(default_factory=dict)
+    review_history: dict = field(default_factory=dict)
 
     def observe(self, *, step, time, signatures, geometric_targets, local, runtime_state, model):
         if self.last_step is not None and step <= self.last_step:
@@ -51,6 +70,13 @@ class IncidentMonitor:
         if self.last_step is not None and step != self.last_step + 1:
             self.active.clear()
             self.pending.clear()
+            self.review_history.clear()
+        self.latest.clear()
+        # Без показаний датчика требуем повторения локального отклонения на
+        # той же цели. Единичное нарушение остаётся в статистике качества.
+        candidates = set(geometric_targets)
+        geometric_targets = sorted(candidates & self.geometric_candidates) if self.last_step == step - 1 else []
+        self.geometric_candidates = candidates
         self.last_step = step
         previous = self.active
         self.active = {}
@@ -82,10 +108,13 @@ class IncidentMonitor:
 
         def continue_observation(ids, row):
             if len(ids) == 1:
-                case = due.get(next(iter(ids)))
+                identifier, = ids
+                self.latest[identifier] = (time, row)
+                case = due.get(identifier)
                 if case and not case["report"]["ambiguous_observation"]:
                     prior, = case["evidence"]
-                    case["evidence"] = [{**row, "previous_signals": prior["signals"]}]
+                    case["evidence"] = [{**row, "previous_signals": prior["signals"],
+                                         "previous_queue_evidence": prior["queue_evidence"]}]
                     case["continued"] = True
 
         for channel, samples in sorted(channels.items()):
@@ -130,7 +159,7 @@ class IncidentMonitor:
             "target_ids": targets if issuing else sorted({target for target, _ in channels}),
             "pending_target_ids": sorted({t for case in pending for t in case["target_ids"]}),
             "horizons": [], "detection": None, "cases": cases, "pending_cases": pending,
-            "active_case_ids": sorted(active_ids),
+            "active_case_ids": sorted(active_ids), "geometric_candidates": sorted(candidates),
         }
         if self.pending:
             detection = {
@@ -149,6 +178,29 @@ class IncidentMonitor:
         report["detection"] = next(iter(due.values()))["detection"]
         return report, {"evidence": [row for entry in due.values() for row in entry["evidence"]],
                         "continued": any(entry["continued"] for entry in due.values()), "cases": list(due.values())}
+
+    def reassess(self, report, *, step_seconds):
+        """Уточнять гипотезу только при непрерывном однозначном наблюдении после выпуска."""
+        updates = report["classification_updates"] = []
+        prior = self.review_history
+        self.review_history = {}
+        limit = signature_history_steps(step_seconds) - 1
+        for identifier in sorted(self.latest.keys() & prior.keys()):
+            time, row = self.latest[identifier]
+            radius, history = prior[identifier]
+            interpretation = interpret_incident(
+                [{**row, "_history": history}], step_seconds=step_seconds, spectral_radius=radius,
+            )
+            updates.append({"incident_id": identifier, "step_index": row["step_index"],
+                            "time_seconds": time, "interpretation": interpretation})
+            self.review_history[identifier] = radius, [row, *history[:limit - 1]]
+        for case in report["cases"]:
+            identifier = case["incident_id"]
+            if identifier not in self.latest or case.get("ambiguous_observation"):
+                continue
+            row, = case["interpretation"]["classifications"]
+            first = {"signals": row["previous_signals"], "queue_evidence": row["previous_queue_evidence"]}
+            self.review_history[identifier] = case["spectrum"]["spectral_radius"], [self.latest[identifier][1], first]
 
 
 def _single_load(bounds):
@@ -287,7 +339,7 @@ def _target_load_projection(report, scope, ranges, previous, reference_cpu, rete
 def issue_consequences(report, due, *, names, reference, scales, current, previous, operator,
                        energy_matrix, revision, step_seconds, horizon_steps,
                        target_ranges=None, previous_target_ranges=None, server_reference_cpu=None, network_continued=None,
-                       unavailable_metrics=(), previously_unavailable_metrics=(), server_peak_histories=None):
+                       unavailable_metrics=(), previously_unavailable_metrics=(), server_peak_histories=None, window=None):
     """На нормированных координатах z[h+1] = K z[h] + u.
 
     При продолжающемся сигнале последний наблюдённый импульс u = z[n+1] − K z[n]
@@ -359,6 +411,14 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
     report["network_forcing_assumption"] = ("last_observed_disturbance_one_interval"
                                             if network_continued else "unforced_recovery")
     report["observation_cutoff_seconds"] = report["issued_time_seconds"]
+    paths = {}
+    if window is not None:
+        report["window"], paths = window
+    meta = report.get("window", {})
+    loss = "OBS.legitimate_loss_ratio"
+    delivery = "OBS.legitimate_delivery_ratio"
+    update_loss = (step_seconds == 2 and "loss_increment" in meta
+                   and loss in metrics and delivery in metrics)
     max_pressure = 0.
     for h in range(1, horizon_steps + 1):
         projected = block @ projected
@@ -369,7 +429,36 @@ def issue_consequences(report, due, *, names, reference, scales, current, previo
             projected[target_index] = (load - base[target_index]) / scale[target_index]
         sustained = block @ sustained + forcing
         free = block @ free
-        values = np.clip(base + projected * scale, 0., upper)
+        # Смесь читается на выходе. Подмешивание её в K на следующем
+        # шаге изменило бы и дальний прогноз за пределом окна.
+        estimate = projected.copy()
+        for name, path in paths.items():
+            if name not in metrics or h > len(path):
+                continue
+            idx = metrics.index(name)
+            size = report["window"]["sla_window_steps"].get(name)
+            weight = (size - h) / (size - 1) if size and size > 1 else 1.
+            estimate[idx] += weight * (path[h - 1] - estimate[idx])
+        values = np.clip(base + estimate * scale, 0., upper)
+        # На выходе SLA выделяем медленное восстановление только после
+        # двух плохих замеров. Обучение и свободный прогноз остаются общими.
+        for name in meta.get("sla_window_steps", {}):
+            if name not in metrics:
+                continue
+            idx = metrics.index(name)
+            deficit = -z[idx] * scale[idx]
+            correction = slow_deficit(deficit, -z_previous[idx] * scale[idx],
+                                      meta.get("service_count"), block[idx, idx], h)
+            available = max(0., values[idx] - (base[idx] - deficit))
+            values[idx] -= min(correction, available)
+        if update_loss:
+            idx = metrics.index(loss)
+            if h == 1:
+                front = base[idx] + (z[idx] + meta["loss_increment"]) * scale[idx]
+                transient = front - values[idx]
+                meta["first_loss_correction_ratio"] = float(transient)
+            values[idx] = np.clip(values[idx] + transient * .5 ** (h - 1), 0., 1.)
+            values[metrics.index(delivery)] = 1. - values[idx]
         sustained_values = np.clip(base + sustained * scale, 0., upper)
         free_values = np.clip(base + free * scale, 0., upper)
         row = dict(zip(metrics, map(float, values)))

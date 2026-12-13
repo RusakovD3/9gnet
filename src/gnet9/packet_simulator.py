@@ -661,8 +661,10 @@ def _attack_packet_samples(
     model: NetworkModel,
     limit: int,
 ) -> list[dict[str, Any]]:
-    route = list(flow["route"])
-    if not route or limit <= 0:
+    route = list(flow.get("route") or ())
+    external_source = flow.get("operator_ingress_node") or flow.get("external_reflector_traffic")
+    # Старый агрегат без внешнего адреса не позволяет восстановить заголовок.
+    if not route or limit <= 0 or (external_source and not flow.get("client_ip")):
         return []
     protocol = str(flow["transport"])
     is_syn = flow.get("traffic_kind") == "syn_flood"
@@ -691,16 +693,8 @@ def _attack_packet_samples(
         ),
         sequence_number=int(flow.get("sequence_base", 0)),
         tcp_flags="S" if is_syn else "PA" if protocol == "TCP" else None,
-        src_ip_override=(
-            str(flow.get("client_ip"))
-            if flow.get("external_reflector_traffic")
-            else None
-        ),
-        dst_ip_override=(
-            str(flow.get("server_ip"))
-            if flow.get("external_reflector_traffic")
-            else None
-        ),
+        src_ip_override=flow.get("client_ip") if external_source else None,
+        dst_ip_override=flow.get("server_ip") if external_source else None,
     )
     event["attack"] = {
         "attack_id": flow.get("attack_id"),

@@ -99,6 +99,16 @@ def test_reflected_ddos_distinguishes_query_initiators_from_response_ingress():
     assert any("Внешний участок" in line for line in alarm["evidence_lines"])
 
 
+@pytest.mark.parametrize("routes", [[], [["C5", "C2", "C1"]]])
+def test_external_scenario_card_labels_peer_and_operator_ingress(routes):
+    current = snapshot(2, events=[event("syn_flood", ingress_nodes=["C5"], routes=routes,
+        scenario_origin="external", scenario_source_id="EXT_PEER", external_segment_modeled=False)])
+    alarm, = build_security_dashboard([current], 0)["alarms"]
+    assert alarm["source_ids"] == ["EXT_PEER"]
+    assert alarm["routes"] == routes
+    assert any("C5" in line and "вход" in line.lower() for line in alarm["evidence_lines"])
+
+
 def test_past_impact_is_not_presented_as_current_after_availability_returns():
     snapshots = [snapshot(2, events=[event()], observations=[
         {"target_id": "C1", "service_availability_ratio": .5}]),

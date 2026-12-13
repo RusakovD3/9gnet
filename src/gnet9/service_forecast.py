@@ -13,6 +13,7 @@ from collections import defaultdict
 from math import isfinite
 from statistics import mean, median
 
+from .flow_pulse import DEPENDENCY_SOURCE, MediaPulse, SOURCE
 from .koopman import forecast_horizon_steps_for_sample_period
 
 
@@ -44,16 +45,38 @@ def operator_warnings(view):
     return baseline_operator_warnings(view)
 
 
+def combine_operator_warnings(view, route_warnings):
+    """На поток и критерий берём самое раннее пересечение, при равенстве — Купмана."""
+    if not view["forecast_enabled"]:
+        return []
+    issued = {_identity(w): w for w in route_warnings}
+    for w in view["warnings"]:
+        if w["method"] != "koopman" or w["forecast_source"] not in (SOURCE, DEPENDENCY_SOURCE):
+            continue
+        # На границе бюджета оставляем численный прогноз в отчёте,
+        # но не добавляем тревогу из-за разброса спроса в группе.
+        if -w["predicted_headroom"] <= w.get("demand_margin_kbps", 0.):
+            continue
+        key = _identity(w)
+        if key not in issued or w["horizon_seconds"] <= issued[key]["horizon_seconds"]:
+            issued[key] = dict(w, method="operator")
+    return list(issued.values())
+
+
+def _margin_path(margin, delta, coefficient, steps):
+    """Последовательность запасов: при 2 мс, −1 мс/шаг и a=1 даёт 1, 0, −1 мс."""
+    for step in range(1, steps + 1):
+        delta *= coefficient
+        margin += delta
+        yield step, margin
+
+
 def _crossing(margin, delta, coefficient, steps):
     """Первый дискретный шаг с отрицательным запасом и величина этого запаса."""
     if delta == 0 or coefficient == 0:
         return None
-    for step in range(1, steps + 1):
-        delta *= coefficient
-        margin += delta
-        if margin < -1e-9:
-            return step, margin
-    return None
+    return next(((step, x) for step, x in _margin_path(margin, delta, coefficient, steps)
+                 if x < -1e-9), None)
 
 
 def _identity(row):
@@ -117,7 +140,8 @@ def _route_delay_drift(flows, previous):
 class ServiceSLAForecaster:
     """Один анализатор на равномерно измеренный ряд. Обучение действует со следующего шага."""
 
-    def __init__(self, step_seconds, *, retain_trace=False, delivery_model=True, route_delay=True):
+    def __init__(self, step_seconds, *, retain_trace=False, delivery_model=True, route_delay=True, media_pulse=True,
+                 dependency=None):
         if step_seconds <= 0:
             raise ValueError("Период наблюдений должен быть положительным")
         self.step_seconds = step_seconds
@@ -132,20 +156,34 @@ class ServiceSLAForecaster:
         self.previous_offers = {}
         self.route_delay = route_delay
         self.previous_delay = {}
+        self.pulse = MediaPulse() if media_pulse and step_seconds == 2 else None
+        self.dependency = dependency
         self.trace = defaultdict(lambda: array("d")) if retain_trace else None
 
-    def observe(self, flows, *, time_seconds, nominal=True, issue_forecast=True):
+    def operator_warnings(self, view, route_warnings):
+        if self.dependency:
+            route_warnings = self.dependency.refine_route(route_warnings)
+        return combine_operator_warnings(view, route_warnings)
+
+    def observe(self, flows, *, time_seconds, nominal=True, issue_forecast=True, target_clients=(),
+                sensor_observations=None):
         """Собрать измерения и исправные пары. Прогноз разрешает вызывающий анализатор."""
         if self.last_time is not None and time_seconds != self.last_time + self.step_seconds:
             raise ValueError("Для пропущенного шага передайте пустые наблюдения")
         services, warnings, onsets, left_censored = {}, [], [], []
+        target_projections = []
         current, contributions = {}, defaultdict(lambda: [0., 0., 0])
         failed_any = False
         offers = {}
         delays = {}
         route_drift = {}
-        if issue_forecast and self.route_delay:
+        if self.pulse or (issue_forecast and self.route_delay):
             flows = tuple(flows)
+        pulse_paths = self.pulse.observe(flows, issue_forecast) if self.pulse else {}
+        if self.dependency:
+            pulse_paths.update(self.dependency.observe(flows, sensor_observations, time_seconds=time_seconds,
+                                                       issue_forecast=issue_forecast))
+        if issue_forecast and self.route_delay:
             route_drift = _route_delay_drift(flows, self.previous_delay)
         for flow in flows:
             if flow.get("security_excluded_from_sla_accounting"):
@@ -221,53 +259,96 @@ class ServiceSLAForecaster:
                               and offered is not None and offered > 0
                               and metric.get("budget_value") is not None
                               and stream in self.nominal_offers)
-                summary["identified_numeric_criteria"] += int(rate_model or (key not in route_drift and den > 1e-18))
-                if key in route_drift:
+                pulse = pulse_paths.get(key) if self.route_delay and self.delivery_model else None
+                use_drift = key in route_drift and not pulse
+                if self.pulse and use_drift:
+                    # Разброс времени не переносит общий наклон задержки.
+                    if criterion == "jitter_ms":
+                        use_drift = False
+                    elif criterion in ("conference_video_latency_ms", "conference_audio_latency_ms"):
+                        use_drift = flow.get("transport_queue", {}).get("utilization_rho", 0.) >= 1.
+                fitted = den > 1e-18 and not (self.pulse and not previous[2] and num < 0)
+                summary["identified_numeric_criteria"] += int(bool(pulse) or rate_model or (not use_drift and fitted))
+                if use_drift:
                     summary["route_drift_criteria"] = summary.get("route_drift_criteria", 0) + 1
-                if issue_forecast and passed and self.steps:
+                selected = flow_id in target_clients
+                if issue_forecast and (passed or selected) and self.steps:
                     # При отсутствии возбуждения оператор не идентифицирован.
                     methods = [("trend", 1.)]
-                    if rate_model or key in route_drift:
+                    if pulse or rate_model or use_drift:
                         methods.append(("koopman", None))
-                    elif den > 1e-18:
+                    elif fitted:
                         methods.append(("koopman", min(1., max(-1., num / den))))
                     for method, coefficient in methods:
                         forecast_budget = budget
                         pairs = count if method == "koopman" else None
                         origin = "healthy_margin_increment" if method == "koopman" else "last_margin_increment"
                         inputs = {}
-                        if coefficient is None and rate_model:
+                        path_margin, path_delta, path_coefficient = margin, delta, coefficient
+                        tolerance = 1e-9
+                        use_pulse = method == "koopman" and pulse is not None
+                        if use_pulse:
+                            forecast_budget = pulse.budget if pulse.budget is not None else budget
+                            origin = pulse.source
+                            inputs = {"observed_group_flows": pulse.peers, **(pulse.inputs or {})}
+                            if pulse.budget is not None:
+                                inputs["demand_margin_kbps"] = pulse.demand_margin
+                            pairs = None
+                            tolerance = 1e-6 if unit == "kbit/s" else 1e-9
+                        elif coefficient is None and rate_model:
                             average, pairs = self.nominal_offers[stream]
                             prediction, forecast_budget, efficiency = _delivery_projection(
                                 offered, value, average, metric["budget_value"])
-                            # Показания SLA округлены до шести знаков экспортёром.
-                            if prediction >= forecast_budget - 1e-6:
-                                continue
-                            n = 1
+                            path_margin, path_delta, path_coefficient = prediction - forecast_budget, 0., 0.
+                            tolerance = 1e-6  # точность экспортируемого битрейта
                             origin = "poisson_demand_delivery_koopman"
                             inputs = {"offered_kbps": offered, "nominal_offered_kbps": average,
                                       "delivery_efficiency": efficiency}
                         elif coefficient is None:
                             drift, peers = route_drift[key]
-                            crossing = _crossing(margin, -drift, 1., self.steps)
-                            if crossing is None:
-                                continue
-                            n, projected_margin = crossing
-                            prediction = budget - projected_margin
+                            path_delta, path_coefficient = -drift, 1.
                             origin = "shared_route_delay_translation"
                             inputs = {"route_drift_ms_per_step": drift, "observed_route_flows": peers}
                             pairs = None
+
+                        if selected and method == "koopman":
+                            # Тот же оператор и порог на каждом горизонте. Значения
+                            # фиксируются до применения результатов обучения этого шага.
+                            trajectory = (((n, sign * (pulse.value(n) - forecast_budget))
+                                           for n in range(1, self.steps + 1)) if use_pulse
+                                          else _margin_path(path_margin, path_delta, path_coefficient, self.steps))
+                            for n, headroom in trajectory:
+                                projected = max(0., forecast_budget + sign * headroom)
+                                if unit == "%":
+                                    projected = min(100., projected)
+                                target_projections.append({
+                                    "flow_id": flow_id, "service": service, "criterion": criterion,
+                                    "grade": grade, "server_node": flow.get("server_node"),
+                                    "target_time_seconds": time_seconds + n * self.step_seconds,
+                                    "predicted_value": projected, "predicted_budget": forecast_budget,
+                                    "compliant": sign * (projected - forecast_budget) >= -tolerance,
+                                    "forecast_source": origin, "coefficient_used": coefficient,
+                                    "training_pairs_used": pairs, **inputs,
+                                })
+                        if not passed:
+                            continue
+                        if use_pulse:
+                            crossing = next(((n, sign * (pulse.value(n) - forecast_budget)) for n in (1, 2)
+                                             if sign * (pulse.value(n) - forecast_budget) < -tolerance), None)
+                        elif coefficient is None and rate_model:
+                            crossing = (1, path_margin) if path_margin < -tolerance else None
                         else:
-                            crossing = _crossing(margin, delta, coefficient, self.steps)
-                            if crossing is None:
-                                continue
-                            n, projected_margin = crossing
-                            prediction = max(0., budget + sign * projected_margin)
-                        horizon = n * self.step_seconds
+                            crossing = _crossing(path_margin, path_delta, path_coefficient, self.steps)
+                        if crossing is None:
+                            continue
+                        n, projected_margin = crossing
+                        if use_pulse or not (coefficient is None and rate_model):
+                            prediction = max(0., forecast_budget + sign * projected_margin)
                         if unit == "%":
                             prediction = min(prediction, 100.)
-                        if sign * (prediction - forecast_budget) >= -1e-9:
+                        if sign * (prediction - forecast_budget) >= -tolerance:
                             continue
+                        horizon = n * self.step_seconds
                         warning = {
                             **info, "method": method, "issue_time_seconds": time_seconds,
                             "target_time_seconds": time_seconds + horizon, "horizon_seconds": horizon,
@@ -316,7 +397,8 @@ class ServiceSLAForecaster:
         return {"time_seconds": time_seconds, "step_seconds": self.step_seconds, "services": services,
                 "forecast_enabled": issue_forecast,
                 "warnings": warnings, "onsets": onsets, "measurement_gaps": gaps,
-                "left_censored_impairments": left_censored}
+                "left_censored_impairments": left_censored,
+                **({"target_projections": target_projections} if target_clients else {})}
 
     def case_traces(self, evaluation):
         """Сохранить физические измерения только в окрестности выбранных примеров."""
@@ -344,7 +426,7 @@ def _score_window(views, method, horizon, *, on_outcome=None):
     """Одна открытая тревога на поток и критерий, исход измеряется один раз."""
     pending = {}
     cases = dict.fromkeys(CASE_TYPES)
-    totals = dict.fromkeys(("onsets", "hits", "misses", "false_alarms", "censored",
+    totals = dict.fromkeys(("onsets", "onsets_in_issued_windows", "hits", "misses", "false_alarms", "censored",
                             "left_censored_impairments", "observed_seconds", "warning_seconds"), 0)
     by_service = {}
     leads, errors = [], []
@@ -362,6 +444,7 @@ def _score_window(views, method, horizon, *, on_outcome=None):
         sources.setdefault(source, dict.fromkeys(("hits", "false_alarms", "censored"), 0))[field] += 1
 
     last_observed = set()
+    last_issue = None
     for view in views:
         t = view["time_seconds"]
         for service in view["services"]:
@@ -384,6 +467,8 @@ def _score_window(views, method, horizon, *, on_outcome=None):
         for onset in view["onsets"]:
             service = onset["service"]
             count(service, "onsets")
+            if last_issue is not None and 0 < t - last_issue <= horizon:
+                count(service, "onsets_in_issued_windows")
             warning = pending.pop(_identity(onset), None)
             if warning is None:
                 count(service, "misses")
@@ -403,6 +488,8 @@ def _score_window(views, method, horizon, *, on_outcome=None):
                 pending.pop(key)
                 if cases["false_alarm"] is None:
                     cases["false_alarm"] = {**warning, "observed_through_seconds": t}
+        if view.get("forecast_enabled", True):
+            last_issue = t
         for warning in view["warnings"]:
             if warning["method"] == method and warning["horizon_seconds"] <= horizon:
                 pending.setdefault(_identity(warning), warning)
@@ -412,6 +499,8 @@ def _score_window(views, method, horizon, *, on_outcome=None):
         verified = row["hits"] + row["false_alarms"]
         row["precision"] = row["hits"] / verified if verified else None
         row["recall"] = row["hits"] / row["onsets"] if row["onsets"] else None
+        eligible = row["onsets_in_issued_windows"]
+        row["recall_in_issued_windows"] = row["hits"] / eligible if eligible else None
         duration = row["observed_seconds"]
         row["false_alarms_per_observed_hour"] = 3600 * row["false_alarms"] / duration if duration else None
         row["warning_occupancy_ratio"] = row["warning_seconds"] / duration if duration else None
@@ -468,7 +557,7 @@ def evaluate_service_forecasts(views, *, all_horizons=True):
             "methods": by_horizon.get(str(max_horizon), {}),
             "by_horizon_seconds": by_horizon, "cases": cases, "worst_service": worst, "by_service": by_service,
             "attribution": {"measurement": "required per-flow simulated SLO metrics and their effective limits",
-                            "signature": "none", "numeric_model": "Poisson demand and delivery efficiency for bitrate; "
+                            "signature": "none", "numeric_model": "Bounded media pulse at 2 s; Poisson demand and delivery efficiency for bitrate; "
                             "measured shared-route drift under packet loss; "
                             "healthy-pair delay-coordinate Koopman block for remaining numeric criteria",
                             "baselines": ["persistence", "trend"]},

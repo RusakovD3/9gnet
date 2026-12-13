@@ -111,7 +111,10 @@ def test_duplicate_sensor_delivery_updates_the_existing_observation_without_an_e
 ])
 def test_independent_power_evidence_survives_the_sensor_signature_ranking(probes, control, kind, technique):
     readings = [{"sensor_node_id": "C1", "signals": {"distinct_probed_services_count": probes,
-                                                     "power_control_anomaly_ratio": control}}]
+                                                     "power_control_anomaly_ratio": control,
+                                                     "power_control_setpoint_mismatch_count": 1,
+                                                     "service_availability_ratio": 1,
+                                                     "host_powered_on": 1, "host_boot_in_progress": 0}}]
     row, = sample(readings, .5)["classifications"]
     assert set(row["mitre_technique_candidates"]) == {"T0831", "T1046"}
     assert (row["kind"], row["technique_id"]) == (kind, technique)

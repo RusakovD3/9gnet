@@ -25,7 +25,7 @@ from .attack_signatures import (
     MITRE_T1110_001_ATTEMPTS_PER_SECOND, SIGNATURE_LIMITS, flood_fields,
 )
 from .models import NetworkModel
-from .constants import MINIMUM_COVARIANCE_SAMPLES, SLA_PRIORITY_ORDER
+from .constants import MINIMUM_COVARIANCE_SAMPLES, MONITORED_EXTERNAL_PORTS, OPERATOR_BORDER_ROUTERS, SLA_PRIORITY_ORDER
 from .routing import has_data_path, shortest_data_path
 from .service_catalog import LL_HLS_PIPELINE_DELAY_MS
 from .transport_queue import apply_transport_queues
@@ -38,6 +38,9 @@ MITRE_TACTICS_BY_TECHNIQUE = {
     "T1204": "TA0002", "T1041": "TA0010", "T1464": "TA0034",
 }
 BGP_ORIGIN_VALIDATION_REFERENCE = "https://www.rfc-editor.org/rfc/rfc6811.html"
+
+
+USER_EXECUTION_FIXTURE = "GNET9_SYNTHETIC_USER_EXECUTION\ntechnique_id=T1204\n"
 
 
 class AttackKind(str, Enum):
@@ -518,14 +521,15 @@ EXTENDED_DEMO_ATTACKS = (
 )
 
 _DISTRIBUTED_SYN = next(profile for profile in MITRE_DEMO_ATTACKS if profile.kind == AttackKind.SYN_FLOOD)
+SINGLE_SOURCE_SYN = replace(
+    _DISTRIBUTED_SYN, attack_id="DOS_SYN_ENDPOINT", name_ru="DoS (SYN flood)", ingress_nodes=("F3_39",),
+    temporal=AttackTemporalCharacteristics(38, 2, 1, "ramp-then-peak"),
+    technical=replace(_DISTRIBUTED_SYN.technical, source_count=1, initiator_count=1,
+                      traffic_origin_semantics="direct_from_listed_ingress_nodes"),
+    description_ru="Модельная перегрузка очереди неполных соединений одним источником.",
+)
 FLOOD_VARIANTS = (
-    replace(
-        _DISTRIBUTED_SYN, attack_id="DOS_SYN_ENDPOINT", name_ru="DoS (SYN flood)", ingress_nodes=("F3_39",),
-        temporal=AttackTemporalCharacteristics(38, 2, 1, "ramp-then-peak"),
-        technical=replace(_DISTRIBUTED_SYN.technical, source_count=1, initiator_count=1,
-                          traffic_origin_semantics="direct_from_listed_ingress_nodes"),
-        description_ru="Модельная перегрузка очереди неполных соединений одним источником.",
-    ),
+    SINGLE_SOURCE_SYN,
     _sensor_attack(
         "DOS_DHCP_SERVICE", "DoS (DHCP flood)", AttackKind.DHCP_FLOOD,
         "T1499.002", "Service Exhaustion Flood", "SRV_DATA", "service-server", 41,
@@ -547,6 +551,12 @@ MITRE_DEMO_STEP_COUNT = max(p.temporal.start_step + p.temporal.duration_steps - 
 CATALOG_STEP_SECONDS = 5
 MAX_PULSE_SECONDS = CATALOG_STEP_SECONDS * max(p.temporal.duration_steps for p in MITRE_DEMO_ATTACKS)
 WEIBULL_MODES = {"sequential", "overlap"}
+# Фиксированные участники шести сравнимых опытов в штатной топологии GNet9.
+SCENARIO_INGRESS = {"subscriber": "F3_39", "external": "C5", "router_local": "C5"}
+SCENARIO_TARGETS = {"subscriber": "M1_01", "router": "C1", "server": "SRV_MEDIA"}
+EXTERNAL_PEER_ID = "EXT_PEER"
+EXTERNAL_PEER_IP = "192.0.2.1"  # Условный адрес в диапазоне документации TEST-NET-1.
+
 # Среднее время ожидания (с) и доля пиковой нагрузки профиля.
 ATTACK_INTENSITIES = {"low": (24.0, 0.65), "medium": (12.0, 0.82), "high": (6.0, 1.0)}
 
@@ -645,7 +655,7 @@ POWER_BROWNOUT_RECHARGE_SECONDS = 60
 # В учебной топологии нет отдельного узла Internet/IXP. Эти маршрутизаторы
 # поэтому играют роль трёх независимых внешних границ оператора для отражённых
 # ответов. Это явное допущение сценария, а не утверждение о конкретной сети.
-REFLECTION_TRANSIT_INGRESS_CANDIDATES = ("C1", "C5", "C9")
+REFLECTION_TRANSIT_INGRESS_CANDIDATES = OPERATOR_BORDER_ROUTERS
 
 
 def attack_catalog(
@@ -689,6 +699,11 @@ def attack_catalog(
                 model,
                 str(item.get("target_id", "")),
             )
+    if catalog and getattr(config, "attack_origin", None):
+        item = catalog[0]
+        route = shortest_data_path(model, item["ingress_nodes"][0], item["target_id"]) if model is not None else None
+        for item in catalog:
+            item.update(_scenario_evidence(config.attack_origin, config.attack_target, route))
     if scenario == "predictive-demo" and not _custom_schedule(config):
         arrival_schedule = predictive_demo_mixed_schedule(
             seed=resolved_seed,
@@ -1120,6 +1135,23 @@ def _scenario_options(
     )
 
 
+def validate_scenario_endpoints(scenario: str, origin: str | None, target: str | None) -> None:
+    if origin is None and target is None:
+        return
+    if origin not in SCENARIO_INGRESS or target not in SCENARIO_TARGETS:
+        raise ValueError("Укажите вместе --attack-origin и --attack-target с допустимыми значениями")
+    if scenario not in WEIBULL_MODES:
+        raise ValueError("Для выбранных источника и цели нужен режим sequential или overlap")
+
+
+def _scenario_evidence(origin: str, target: str, route: list[str] | None) -> dict[str, Any]:
+    source_id = EXTERNAL_PEER_ID if origin == "external" else SCENARIO_INGRESS[origin]
+    evidence = {"scenario_origin": origin, "scenario_target": target, "scenario_source_id": source_id}
+    if route is not None:
+        evidence["scenario_path"] = [source_id, *route] if origin == "external" else list(route)
+    return evidence
+
+
 def weibull_parameters(mode: str, intensity: str) -> dict[str, Any]:
     """Время ожидания в секундах. При среднем 12 с и k=1,5 масштаб ≈13,29 с."""
     mean_wait, peak_fraction = ATTACK_INTENSITIES[intensity]
@@ -1138,13 +1170,25 @@ def weibull_parameters(mode: str, intensity: str) -> dict[str, Any]:
 
 @lru_cache(maxsize=8)
 def _weibull_profiles(mode: str, intensity: str, seed: int,
-                      step_seconds: int, step_count: int) -> tuple[AttackProfile, ...]:
+                      step_seconds: int, step_count: int, origin: str | None = None,
+                      target: str | None = None) -> tuple[AttackProfile, ...]:
     """Первые четыре перехода исправны. Продление окна не меняет его начало."""
     if step_seconds <= 0 or step_count < 0:
         raise ValueError("Для расписания нужны положительный шаг и неотрицательное число шагов")
     parameters = weibull_parameters(mode, intensity)
     waits = random.Random(seed)
     order = random.Random(f"profiles:{seed}")
+    catalog = MITRE_DEMO_ATTACKS
+    if origin is not None and target is not None:
+        target_id = SCENARIO_TARGETS[target]
+        # Одинаковая предложенная нагрузка при любом источнике. 75 000
+        # пакетов/с по 84 байта на линии дают 50,4 Мбит/с (допущение стенда).
+        technical = replace(SINGLE_SOURCE_SYN.technical, offered_rate_mbps=50.4, packet_rate_pps=75_000,
+                            traffic_origin_semantics="synthetic_peer_at_operator_ingress" if origin == "external"
+                                                     else "direct_from_listed_ingress_nodes")
+        catalog = (replace(SINGLE_SOURCE_SYN, attack_id="SYN_TARGET",
+                           target_id=target_id, target_type=_attack_target_type(None, target_id),
+                           ingress_nodes=(SCENARIO_INGRESS[origin],), technical=technical),)
     templates: list[AttackProfile] = []
     profiles: list[AttackProfile] = []
     clock = MINIMUM_COVARIANCE_SAMPLES * step_seconds
@@ -1154,7 +1198,7 @@ def _weibull_profiles(mode: str, intensity: str, seed: int,
         if start > step_count:
             return tuple(profiles)
         if not templates:
-            templates = list(MITRE_DEMO_ATTACKS)
+            templates = list(catalog)
             order.shuffle(templates)
         template = templates.pop()
         temporal = template.temporal
@@ -1177,9 +1221,12 @@ def _profiles_for_scenario(
     step_count: int,
     config: Any | None = None,
 ) -> tuple[AttackProfile, ...]:
+    origin = getattr(config, "attack_origin", None)
+    target = getattr(config, "attack_target", None)
+    validate_scenario_endpoints(scenario, origin, target)
     if scenario in WEIBULL_MODES:
         return _weibull_profiles(scenario, getattr(config, "attack_intensity", "medium"),
-                                 seed, step_seconds, step_count)
+                                 seed, step_seconds, step_count, origin, target)
     if scenario == "mitre-demo":
         profiles = MITRE_DEMO_ATTACKS
     elif scenario == "predictive-demo":
@@ -1866,6 +1913,11 @@ def active_attack_events(
             "effective_offered_rate_mbps": round(profile.technical.offered_rate_mbps * intensity, 4),
             "effective_packet_rate_pps": int(profile.technical.packet_rate_pps * intensity),
         }
+        if getattr(config, "attack_origin", None):
+            event.update(_scenario_evidence(config.attack_origin, config.attack_target, routes[0]))
+            # Пара peer–C5 задаёт место входа. Пропускная способность, очереди
+            # и задержки считаются только по физическим рёбрам графа оператора.
+            event["external_segment_modeled"] = config.attack_origin != "external"
         if profile.technical.sensor_peaks:
             sensor = {name: round(value * intensity, 6) for name, value in profile.technical.sensor_peaks}
             for name, value in sensor.items():
@@ -2044,6 +2096,7 @@ def advance_power_runtime_state(
                     str(event.get("target_type")), 45
                 ),
                 device_state="shutdown_command_executed",
+                host_powered_on=False,
             )
             # A successful shutdown is a discrete state change, not a gradual
             # voltage sag.  The scenario pulse controls when it happens; the
@@ -2057,6 +2110,17 @@ def advance_power_runtime_state(
         event["event_phase"] = "active_impact"
         event["is_recovery_effect"] = False
         event["power_runtime"] = runtime
+        # Отдельные показания ИБП, доступности услуги и состояния хоста.
+        # В канал датчика не попадают идентификаторы и названия фаз сценария.
+        event["sensor_signals"] = {
+            **event.get("sensor_signals", {}),
+            "ups_input_voltage_ratio": runtime["input_voltage_ratio"],
+            "power_voltage_sag_ratio": round(1.0 - runtime["input_voltage_ratio"], 6),
+            "power_output_availability_ratio": runtime["power_output_availability_ratio"],
+            "service_availability_ratio": runtime["service_availability_ratio"],
+            "host_powered_on": runtime["host_powered_on"],
+            "host_boot_in_progress": runtime["host_boot_in_progress"],
+        }
         effective_events.append(event)
         public_state[target_id] = runtime
 
@@ -2124,6 +2188,7 @@ def advance_power_runtime_state(
             recovery_progress_ratio=progress,
             recovery_duration_seconds=recovery_seconds,
             device_state=phase,
+            host_boot_in_progress=progress < .60,
         )
         entry["runtime"] = runtime
         public_state[target_id] = runtime
@@ -2174,6 +2239,8 @@ def _power_runtime_view(
     recovery_progress_ratio: float,
     recovery_duration_seconds: int,
     device_state: str,
+    host_powered_on: bool = True,
+    host_boot_in_progress: bool = False,
 ) -> dict[str, Any]:
     baseline = float(entry.get("baseline_energy_reserve_ratio", energy_reserve_ratio))
     return {
@@ -2183,6 +2250,8 @@ def _power_runtime_view(
         "failure_mode": entry.get("failure_mode"),
         "phase": phase,
         "device_state": device_state,
+        "host_powered_on": int(host_powered_on),
+        "host_boot_in_progress": int(host_boot_in_progress),
         "input_voltage_ratio": round(max(0.0, min(1.0, input_voltage_ratio)), 6),
         "power_output_availability_ratio": round(
             max(0.0, min(1.0, power_output_availability_ratio)), 6
@@ -2420,6 +2489,10 @@ def apply_attack_effects(
         "recovery_after_effect_active": bool(recovery_events),
         "recovery_after_effect_count": len(recovery_events),
         "events": events,
+        "endpoint_file_observations": [
+            {"sensor_node_id": event["target_id"], "sample_text": USER_EXECUTION_FIXTURE}
+            for event in intrusion_events if event["kind"] == AttackKind.USER_EXECUTION
+        ],
         "signature_observations": [
             {"sensor_node_id": event["target_id"], "signals": event["sensor_signals"],
              "value_origin": "synthetic_current_sensor_observation"}
@@ -3218,6 +3291,12 @@ def _build_attack_flows(
             if isinstance(target_identity, Mapping)
             else getattr(target_identity, "ip", None)
         )
+        external_peer = event.get("scenario_origin") == "external"
+        # На внешнем стыке путь дополнительно проходит через интерфейс оператора.
+        # Внутренние очереди и задержки по-прежнему относятся к route.
+        external_port = MONITORED_EXTERNAL_PORTS.get(source_node) if external_peer or is_reflection else None
+        if external_peer:
+            source_ip = EXTERNAL_PEER_IP
         packet_count = total_packets // len(routes) + (1 if index < total_packets % len(routes) else 0)
         wire_bytes = total_wire // len(routes) + (1 if index < total_wire % len(routes) else 0)
         raw_packet_count = raw_total_packets // len(routes) + (1 if index < raw_total_packets % len(routes) else 0)
@@ -3233,7 +3312,7 @@ def _build_attack_flows(
             "step_index": event["step_index"], "time_seconds": event["time_seconds"],
             "interval_seconds": event["interval_seconds"], "application": app,
             "transport": transport, "protocol_stack": ["IPv4", transport],
-            "client_node": source_node, "service_node": event["target_id"],
+            "client_node": EXTERNAL_PEER_ID if external_peer else source_node, "service_node": event["target_id"],
             "server_node": event["target_id"],
             "client_ip": (
                 f"198.51.100.{10 + index}"
@@ -3244,6 +3323,7 @@ def _build_attack_flows(
             "client_port": 0,
             "server_port": 53 if event["kind"] == "dns_flood" else 443 if event["kind"] == "application_flood" else 0,
             "packet_count": packet_count,
+            "syn_packets": packet_count if is_syn else 0,
             "payload_bytes": packet_count * payload_per_packet,
             "wire_bytes": wire_bytes,
             "raw_packet_count": raw_packet_count, "raw_wire_bytes": raw_wire_bytes,
@@ -3257,6 +3337,7 @@ def _build_attack_flows(
                 technical.get("on_wire_size_bytes") or l3_packet_bytes
             ),
             "route": route,
+            **({"wire_route": [external_port, *route]} if external_port else {}),
             "original_route": route,
             "reverse_route": list(reversed(route)),
             "hop_count": max(0, len(route) - 1),
@@ -3272,7 +3353,7 @@ def _build_attack_flows(
                 else "direct_attack_source_to_target"
             ),
             "external_reflector_traffic": is_reflection,
-            "operator_ingress_node": source_node if is_reflection else None,
+            "operator_ingress_node": source_node if is_reflection or external_peer else None,
             "spoofed_request_initiator_ids": (
                 list(event.get("ingress_nodes", [])) if is_reflection else []
             ),
@@ -3280,7 +3361,7 @@ def _build_attack_flows(
             "external_source_address_semantics": (
                 "RFC5737_TEST-NET-2_documentation_address_not_real_reflector"
                 if is_reflection
-                else "internal_modeled_identity"
+                else "RFC5737_TEST-NET-1_synthetic_peer" if external_peer else "internal_modeled_identity"
             ),
             "mitre_technique_id": event["mitre_technique_id"], "source_count": event["technical"]["source_count"],
         })

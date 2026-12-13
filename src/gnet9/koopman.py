@@ -12,13 +12,15 @@ import numpy as np
 
 from .kalman import DiagonalKalmanFilter, DEFAULT_PROCESS_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE
 from .local_observation import LocalObservationFilter, is_smoothable_metric
-from .incident_analysis import observed_node_metrics, observed_target_load_ranges
+from .incident_analysis import observed_node_metrics, observed_target_load_ranges, interpret_incident
+from .forecast_window import ForecastWindow
 from .incident_forecast import IncidentMonitor, ServerPeakHistory, geometric_alarm, issue_consequences, measured_signatures
 from .arbitrator import build_trigger_card, evaluate_defense_game
 from .l1_d0sl import measured_tier_compliance, sla_flow_count
 from .constants import SLA_PRIORITY_ORDER
 from .metrics import gold_threat_proximity_view
 from .routing import FixedTopologyRoutes
+from .source_origin import classify_origin, read_destination_counts, read_port_counts
 from .tensor_matrix import TensorKroneckerKoopman, TensorMatrixView, TensorLevelMatrix
 
 
@@ -171,6 +173,10 @@ class KoopmanOnlineAnalyzer:
     previous_unavailable_metrics: frozenset = frozenset()
     previous_time_seconds: int | None = None
     previous_target_ranges: dict[str, tuple[float, float]] | None = None
+    reference_port_counts: dict = field(default_factory=dict)
+    previous_port_counts: dict = field(default_factory=dict)
+    reference_destinations: dict = field(default_factory=dict)
+    previous_destinations: dict = field(default_factory=dict)
     server_reference_cpu: dict[str, float] = field(default_factory=dict)
     server_peak_histories: dict[str, ServerPeakHistory] = field(default_factory=dict)
     previous_analysis_operator_revision: int | None = None
@@ -183,6 +189,7 @@ class KoopmanOnlineAnalyzer:
     local_filter: LocalObservationFilter | None = None
     tensor_filters: dict[str, DiagonalKalmanFilter] = field(default_factory=dict)
     incident_monitor: IncidentMonitor = field(default_factory=IncidentMonitor)
+    window: ForecastWindow = field(default_factory=ForecastWindow)
 
     @classmethod
     def from_t0(
@@ -222,11 +229,13 @@ class KoopmanOnlineAnalyzer:
         return cls(
             metric_names=metric_names,
             server_reference_cpu=server_reference_cpu,
+            reference_port_counts=read_port_counts(runtime_state),
+            reference_destinations=read_destination_counts(runtime_state),
             server_peak_histories={node: ServerPeakHistory() for node in server_reference_cpu},
             kalman_filter=DiagonalKalmanFilter(len(metric_names),
                 process_variance=kalman_process_variance,
                 measurement_variance=kalman_measurement_variance),
-            local_filter=(LocalObservationFilter(runtime_state,
+            local_filter=(LocalObservationFilter(runtime_state, model=model, step_seconds=step_seconds,
                 process_variance=kalman_process_variance,
                 measurement_variance=kalman_measurement_variance)
                 if runtime_state is not None else None),
@@ -272,6 +281,7 @@ class KoopmanOnlineAnalyzer:
         time_seconds: int,
         runtime_state: dict[str, Any] | None = None,
         routing: FixedTopologyRoutes | None = None,
+        flows=None,
     ) -> dict[str, Any]:
         raw_current = np.asarray(state_vector["vector"], dtype=float)
         if (list(state_vector.get("metric_names", self.metric_names)) != self.metric_names
@@ -365,7 +375,7 @@ class KoopmanOnlineAnalyzer:
         deviation = _rms(z_current)
         operator_drift = _operator_drift(operator_used, self.ideal_operator)
         anonymous_targets = geometric_alarm(
-            local_observation, degraded=not healthy_quality and not sensor_targets and not recovery_observed,
+            local_observation, flows=flows, degraded=not healthy_quality and not sensor_targets and not recovery_observed,
         )
         incident, due = self.incident_monitor.observe(
             step=step_index, time=time_seconds, signatures=signatures, geometric_targets=anonymous_targets,
@@ -378,8 +388,17 @@ class KoopmanOnlineAnalyzer:
             previous_loads = {}
         for node, history in self.server_peak_histories.items():
             history.observe(current_loads.get(node), previous_loads.get(node))
+        current_ports = read_port_counts(runtime_state)
+        current_destinations = read_destination_counts(runtime_state)
+        self.window.observe(self.metric_names, z_current, unavailable, adjacent)
         if due:
-            rollout = dict(
+            # Все одновременные эпизоды используют один сетевой прогноз.
+            rows = interpret_incident(due["evidence"], step_seconds=self.step_seconds,
+                                      spectral_radius=float(max(abs(np.linalg.eigvals(operator_used)), default=0.)))
+            window = self.window.project(rows["classifications"], self.maximum_forecast_horizon_steps,
+                                         due["continued"])
+            window[0]["service_count"] = len(model.services)
+            rollout = dict(window=window,
                 names=self.metric_names, reference=self.reference_vector, scales=self.scale_vector,
                 current=z_current, previous=z_previous, operator=operator_used,
                 energy_matrix=lyapunov_matrix_used, revision=operator_revision_used,
@@ -398,8 +417,25 @@ class KoopmanOnlineAnalyzer:
                                  {"incident_id", "ambiguous_observation", "detection"}})
             else:
                 issue_consequences(incident, due, **rollout)
+            targets = [t for case in incident["cases"] for t in case["target_ids"]]
+            ambiguous_targets = {t for case in incident["cases"] for t in case["target_ids"]
+                                 if case["ambiguous_observation"] or targets.count(t) > 1}
+            origins = {}
+            for view in [*incident["cases"], incident]:
+                for row in view["interpretation"]["classifications"]:
+                    target = row["target_id"]
+                    if target not in origins:
+                        origins[target] = classify_origin(model.graph, target, self.reference_port_counts,
+                                                          self.previous_port_counts if adjacent else {},
+                                                          current_ports, self.step_seconds,
+                                                          ambiguous=target in ambiguous_targets,
+                                                          destination_frames=(self.reference_destinations,
+                                                                              self.previous_destinations,
+                                                                              current_destinations))
+                    row["origin_hypothesis"] = origins[target]
             if local_observation is not None:
                 self.local_filter.reset_after_forecast(local_observation)
+        self.incident_monitor.reassess(incident, step_seconds=self.step_seconds)
         horizon_forecasts = incident["horizons"]
         forecast_risk = incident.get("consequence_pressure", 0.)
         classifications = incident.get("interpretation", {}).get("classifications", [])
@@ -463,6 +499,7 @@ class KoopmanOnlineAnalyzer:
         transition_accepted = adjacent and self.previous_transition_was_nominal and nominal_now
         if transition_accepted:
             z_previous_for_update = self._normalize(self.previous_vector)
+            self.window.commit(step_index, self.metric_names, z_previous_for_update, z_current)
             self.nominal_observation_count += 1
             update_applied_for_next_step = self._update_observed_operator(
                 z_previous_for_update,
@@ -483,6 +520,8 @@ class KoopmanOnlineAnalyzer:
         self.previous_unavailable_metrics = unavailable
         self.previous_time_seconds = time_seconds
         self.previous_target_ranges = target_ranges
+        self.previous_port_counts = current_ports
+        self.previous_destinations = current_destinations
         self.previous_transition_was_nominal = nominal_now
         self.previous_analysis_operator_revision = operator_revision_used
         return {
@@ -807,6 +846,7 @@ def apply_koopman_to_arbitrator(
                 model, target_ids=view["target_ids"], threat_pressure=pressure,
                 matrix_koopman_pressure=matrix_pressure,
                 sla_tiers=attacks.get("sla_restoration", {}).get("tiers"),
+                target_objectives=view.get("target_objectives"),
                 forecast_horizons=view["horizons"], classifications=view["interpretation"]["classifications"],
                 horizon_seconds=analysis["prediction_horizon_seconds"],
             )
@@ -854,12 +894,7 @@ def _apply_game_recommendation(recommendation: dict, game: dict) -> None:
         lead = "По доступным данным нарушения SLA по классам не выявлены."
     else:
         lead = "Данных для оценки SLA по классам недостаточно."
-    instruction = {
-        "OBSERVE": "Сверьте показания датчика на следующих шагах.",
-        "VERIFY_INCIDENT": "Сверьте показатели потоков с журналами наблюдаемого узла.",
-        "RECOMMEND_REVIEW": "Сопоставьте потери и задержки с требованиями услуг и согласуйте меры защиты с дежурным SOC.",
-        "REVIEW_CONFIRMED_SOURCES": "Сопоставьте нагрузку с журналами и подтвердите источник до решения об ограничении доступа.",
-    }[action]
+    instruction = game["action_options"][action]["instruction_ru"]
     primary = f"{lead} {instruction}"
     higher_grades = order[:order.index(grade)] if grade else order
     missing = [g.title() for g in higher_grades if grades[g]["deficit"] is None and grades[g]["flow_count"] != 0]
@@ -886,6 +921,10 @@ def _apply_game_recommendation(recommendation: dict, game: dict) -> None:
         review = f"Для контроля качества услуг Gold проверьте узлы {', '.join(gold_targets)}."
         steps.append(review)
         recommendation["gold_path_review_ru"] = review
+    for plan_id in game["long_term_action_ids"]:
+        plan = game["action_options"][plan_id]
+        steps.append(f"План за пределами горизонта. {plan['instruction_ru']} "
+                     f"Ориентир готовности после согласования — {plan['lead_time_seconds']:g} с модели.")
     recommendation.update(action=action, selection_mode=game["selection_mode"], sla_priority=priority,
                           source_confirmation_required=True, primary_action_ru=primary,
                           steps_ru=steps + recommendation["steps_ru"])
